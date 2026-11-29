@@ -7,7 +7,9 @@ import numpy as np
 import pandas as pd
 
 from .data import number
-from .plot import PlotOptions, WaferPlot, infer_geometry, infer_wafer_geometry, prepare_surfaces
+from .map_style import MAP_STYLE_FIELDS
+from .plot import (PlotOptions, WaferPlot, infer_geometry, infer_wafer_geometry,
+                   map_layout, prepare_surfaces)
 
 
 @dataclass
@@ -30,6 +32,22 @@ class ArrayOptions:
     opacity: float = 1.0
     cmap_range: tuple | None = None
     point_decimals: int = 2
+    interpolation: str = "rbf"
+    fill_style: str = "smooth"
+    contour_levels: int = 9
+    contour_width: float = 0.5
+    contour_opacity: float = 0.9
+    contour_color: str = "contrast"
+    palette_style: str = "soft"
+    point_color: str = "black"
+    point_size: float = 5.0
+    point_opacity: float = 1.0
+    point_linewidth: float = 0.9
+    point_edge: str = "white"
+    boundary_style: str = "solid"
+    grid: bool = False
+    statistics: str = "summary"
+    statistics_position: str = "top"
 
 
 def prepare_array(frame, selection, options, progress=lambda *_: None, cancelled=lambda: False):
@@ -97,6 +115,8 @@ def prepare_array(frame, selection, options, progress=lambda *_: None, cancelled
                                        opacity=options.opacity, cmap_range=options.cmap_range,
                                        point_decimals=options.point_decimals,
                                        cmap=options.cmap, show_colorbar=options.show_colorbar)
+            for field in MAP_STYLE_FIELDS:
+                setattr(plot_options, field, getattr(options, field))
             scene = {"wafer": wafer, "label": selection.get("labels", {}).get(wafer, wafer),
                      "metric": metric, "layer": layer, "options": plot_options, "error": "",
                      "standard_mm": standard, "size_note": f"≈{standard} mm" if standard else ""}
@@ -207,17 +227,15 @@ def draw_array(figure, result, font_size=10):
     # with the plot font, otherwise larger tick labels push the outer Y label off
     # the canvas and the whole array looks off-centre.
     base_width, base_height = columns * 460, rows * 420 + 30
-    grow = max(0, font_size - 10)
-    left, right = 58 + 9 * grow, 78 + 6 * grow
+    left, right, top, bottom, wspace, hspace = map_layout(settings, font_size)
     # Bottom margin only needs to hold ticks and the X-axis label. Interpolation
     # details remain internal metadata rather than consuming plot space.
-    top, bottom = 70 + 9 * grow, 42 + 9 * grow
     figure.subplots_adjust(left=left / base_width, right=1 - right / base_width,
                            top=1 - top / base_height, bottom=bottom / base_height,
                            # The row titles sit above their axes, so larger fonts
                            # need a taller gap or they print over the axis label
                            # of the row above (visible in exported copies).
-                           wspace=.42 + .02 * grow, hspace=.28 + .055 * grow)
+                           wspace=wspace, hspace=hspace)
     artists = []
     for ax, scene in zip(axes.flat, result["scenes"]):
         if scene.get("skip"):

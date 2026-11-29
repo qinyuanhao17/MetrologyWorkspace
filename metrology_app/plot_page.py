@@ -18,7 +18,7 @@ from matplotlib import colormaps
 
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
-    QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
+    QGraphicsView, QHBoxLayout, QLabel, QMenu, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -28,6 +28,7 @@ from .appearance import (COLOR_MAP_OPTIONS, MAX_COPY_PIXELS, MAX_EXPORT_PIXELS,
                          screen_render_scale)
 from .color_range_bar import ColorRangeBar
 from .map_selector import MapSelector
+from .map_style import MAP_PRESENTATION_FIELDS, MAP_STYLE_FIELDS
 from .plot import auto_cmap_range
 from .settings import get_settings, save_settings
 from .plotting.identity_labels import measurement_caption
@@ -133,10 +134,15 @@ class PlotPage(QWidget):
         self.draw_button = QPushButton("Draw selected", objectName="primary")
         self.draw_button.clicked.connect(self.draw_maps)
         self.export_button = QPushButton("Export…")
-        self.export_button.setToolTip("Export a PNG at the selected resolution, or save an SVG or PDF.\n"
+        self.export_button.setToolTip("Export the grid or individual maps as PNG, SVG, or PDF.\n"
                                       "Axes, text, contours, and points remain vector graphics; the "
                                       "interpolated color field is embedded as an image.")
-        self.export_button.clicked.connect(self.export_image)
+        self.export_menu = QMenu(self.export_button)
+        self.export_grid_action = self.export_menu.addAction("Export grid…")
+        self.export_grid_action.triggered.connect(self.export_image)
+        self.export_individual_action = self.export_menu.addAction("Export individual maps…")
+        self.export_individual_action.triggered.connect(self.export_individual_maps)
+        self.export_button.setMenu(self.export_menu)
         self.export_button.setEnabled(False)
         self.copy_button = QPushButton("Copy PNG")
         self.copy_button.clicked.connect(self.copy_png)
@@ -212,7 +218,6 @@ class PlotPage(QWidget):
         _PLOT_PAGES.add(self)
         appearance.addWidget(self.point_decimals)
         appearance.addStretch()
-        header.addLayout(appearance)
         layout.addLayout(header)
         settings = QFrame(objectName="panel")
         controls = QVBoxLayout(settings)
@@ -287,8 +292,11 @@ class PlotPage(QWidget):
         options.addWidget(self.page_next)
         self.page_index = 0
         options.addStretch()
-        controls.addLayout(options)
-        layout.addWidget(settings)
+        from .wafer_map_controls import MapSettingsPanel
+        self.map_settings = MapSettingsPanel(self, appearance, coordinates)
+        header.addLayout(self.map_settings.navigation)
+        settings.deleteLater()
+        layout.addWidget(self.map_settings)
         self.stack = QStackedWidget()
         self.empty = QLabel(objectName="subtitle")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -484,7 +492,8 @@ class PlotPage(QWidget):
         """Follow the palette box: show the new palette and reset to its default slice."""
         name = self.color_map.currentData()
         self.color_range.set_colormap(colormaps[name])
-        self.color_range.set_range(*auto_cmap_range(name))
+        bounds = ((0., 1.) if self.palette_style.currentData() == "original" else auto_cmap_range(name))
+        self.color_range.set_range(*bounds)
         self.queue_plot_style()
 
     def color_range_changed(self, *_):
@@ -649,6 +658,10 @@ class PlotPage(QWidget):
                                    opacity=self.opacity.currentData() / 100,
                                    point_decimals=self.point_decimals.value(),
                                    cmap=self.color_map.currentData(), show_colorbar=self.scale_bar.isChecked())
+            for field, value in self._map_style_values().items():
+                setattr(options, field, value)
+            if options.interpolation == "cubic":
+                options.fill_edge = False
             cells = self.selector.selected_cells()
             if not cells:
                 raise ValueError("Select at least one map box before drawing.")
@@ -768,7 +781,21 @@ class PlotPage(QWidget):
                     opacity=self.opacity.currentData()/100, show_colorbar=self.scale_bar.isChecked(),
                     contour=self.contour.isChecked(), point_outline=self.point_outline.isChecked(),
                     labels=self.labels.isChecked(), points=self.points.isChecked(),
-                    point_decimals=self.point_decimals.value())
+                    point_decimals=self.point_decimals.value(),
+                    **self._map_style_values(presentation_only=True))
+
+    def _map_style_values(self, presentation_only=False):
+        fields = MAP_PRESENTATION_FIELDS if presentation_only else MAP_STYLE_FIELDS
+        values = {}
+        for name in fields:
+            control = getattr(self, name)
+            if isinstance(control, QComboBox):
+                values[name] = control.currentData()
+            elif isinstance(control, QCheckBox):
+                values[name] = control.isChecked()
+            else:
+                values[name] = control.value()
+        return values
 
     def _styled_result(self, result, fields):
         """Clone presentation options only; numerical surfaces/layers stay intact."""
@@ -978,7 +1005,7 @@ class PlotPage(QWidget):
     def queue_plot_style(self, *_):
         """Color changes reuse prepared surfaces instead of repeating interpolation."""
         self._queue_presentation(self.style_timer,
-            {'cmap', 'cmap_range', 'opacity', 'show_colorbar', 'contour', 'point_outline'})
+            {'cmap', 'cmap_range', 'opacity', 'show_colorbar', 'contour', 'point_outline'} | MAP_PRESENTATION_FIELDS)
 
     def _queue_presentation(self, timer, fields):
         base = self._pending_render['result'] if self._pending_render is not None else self._style_source
@@ -1015,7 +1042,8 @@ class PlotPage(QWidget):
         self.render_result(current)
 
     def apply_plot_style(self):
-        self._submit_presentation({'cmap', 'cmap_range', 'opacity', 'show_colorbar', 'contour', 'point_outline'})
+        self._submit_presentation({'cmap', 'cmap_range', 'opacity', 'show_colorbar', 'contour', 'point_outline'}
+                                  | MAP_PRESENTATION_FIELDS)
 
     def queue_overlay_visibility(self, *_):
         """Merge rapid value/point toggles into a single repaint."""
@@ -1162,6 +1190,62 @@ class PlotPage(QWidget):
                 self.status.setText(f"Exported {suffix[1:].upper()} with a {dpi} dpi color layer: {path}")
         except Exception as error:
             self.status.setText(f"Export failed: {error}")
+
+    def export_individual_maps(self):
+        if not self._export_ready():
+            return
+        from copy import deepcopy
+        from .wafer_map_export import map_stems, selected_batches, source_identities
+        from .wafer_map_export_ui import MapImageExportDialog, MapImageExportProgress
+
+        current = [scene for scene in self.result["scenes"] if not scene.get("skip")]
+        chosen = self.selector.selected_cells()
+        dialog = MapImageExportDialog(len(current), len(chosen), self,
+            folder=getattr(self, "_individual_export_folder", ""), allow_all=self.frame is not None and bool(chosen))
+        try:
+            if not dialog.exec():
+                return
+            scope, extension = dialog.scope.currentData(), dialog.format.currentData()
+            folder = dialog.folder.text().strip()
+        finally:
+            dialog.deleteLater()
+        if not self._export_ready():
+            return
+        self.apply_overlay_visibility()
+        chosen = self.selector.selected_cells()
+        self._individual_export_folder = folder
+        try:
+            selection = deepcopy(self.selection)
+            cached = {(scene["wafer"], scene["metric"]): dict(scene, options=replace(scene["options"]))
+                      for scene in self.result["scenes"] if not scene.get("skip")}
+            settings = replace(self.result["settings"])
+            selection["labels"] = {**selection.get("labels", {}),
+                                   **{scene["wafer"]: scene["label"] for scene in cached.values()}}
+            if scope == "current":
+                cells = list(cached)
+                batches = [dict(selection, cells=cells,
+                                wafers=list(dict.fromkeys(wafer for wafer, _ in cells)),
+                                metrics=list(dict.fromkeys(metric for _, metric in cells)))]
+                frame = None
+            else:
+                cells = chosen
+                batches = selected_batches(selection, cells, self.page_size.value())
+                frame = self.frame.copy()
+            identities = source_identities(self.frame, self.selection) if self.frame is not None else {}
+            ordered = [key for batch in batches for key in batch["cells"]]
+            stems = map_stems(ordered, selection["labels"], identities)
+            progress = MapImageExportProgress(frame, batches, settings, cached, stems, folder, extension,
+                self.identity_labels, int(self.font_size.currentText()), resolution_settings(self.resolution)[1], self)
+            try:
+                progress.exec()
+                report = progress.report
+                if report is not None:
+                    self.status.setText(f"{'Cancelled' if report['cancelled'] else 'Exported'} · "
+                        f"{len(report['exported'])} individual maps · {len(report['failed'])} failed · {folder}")
+            finally:
+                progress.deleteLater()
+        except Exception as error:
+            self.status.setText(f"Individual map export failed: {error}")
 
     def copy_png(self):
         if not self._export_ready():

@@ -7,7 +7,7 @@ import numpy as np
 from matplotlib.artist import Artist
 from matplotlib import rcParams
 from matplotlib import colormaps
-from matplotlib.colors import LinearSegmentedColormap, Normalize, to_rgba
+from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, Normalize, to_rgba
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
 from matplotlib.path import Path
@@ -46,6 +46,22 @@ class PlotOptions:
     opacity: float = 1.0
     cmap_range: tuple | None = None
     point_decimals: int = 2
+    interpolation: str = "rbf"
+    fill_style: str = "smooth"
+    contour_levels: int = 9
+    contour_width: float = 0.5
+    contour_opacity: float = 0.9
+    contour_color: str = "contrast"
+    palette_style: str = "soft"
+    point_color: str = "black"
+    point_size: float = 5.0
+    point_opacity: float = 1.0
+    point_linewidth: float = 0.9
+    point_edge: str = "white"
+    boundary_style: str = "solid"
+    grid: bool = False
+    statistics: str = "summary"
+    statistics_position: str = "top"
 
 
 class ValueLabels(Artist):
@@ -238,6 +254,41 @@ def contour_colour(cmap, low, high, level):
     return "#f2f2f2" if luminance < 0.45 else "#1b1b1b"
 
 
+def map_palette(options):
+    name = "coolwarm" if options.difference else options.cmap
+    bounds = options.cmap_range or ((0., 1.) if options.palette_style == "original" else (None, None))
+    return display_colormap(name, *bounds, lighten=0.0 if options.palette_style == "original" else .16)
+
+
+def map_levels(options, low, high):
+    if options.fill_style == "bands":
+        return np.linspace(low, high, options.contour_levels + 1)
+    levels = MaxNLocator(nbins=options.contour_levels).tick_values(low, high)
+    return levels[(levels >= low) & (levels <= high)]
+
+
+def map_norm(options, low, high):
+    return (BoundaryNorm(map_levels(options, low, high), 256, clip=True)
+            if options.fill_style == "bands" else Normalize(low, high))
+
+
+def map_statistics(values, mode):
+    if mode == "none":
+        return ""
+    text = f"Min {values.min():.5g}   Max {values.max():.5g}"
+    if mode == "extended":
+        return text + f"   Range {np.ptp(values):.5g}   STD {np.std(values, ddof=0):.5g}"
+    return text + f"   Mean {values.mean():.5g}"
+
+
+def map_layout(settings, font_size):
+    grow = max(0, font_size - 10)
+    bottom_stats = settings.statistics != "none" and settings.statistics_position == "bottom"
+    return (58 + 9*grow, 78 + 6*grow, 70 + 9*grow,
+            (72 if bottom_stats else 42) + 9*grow,
+            .42 + .02*grow, (.42 if bottom_stats else .28) + .055*grow)
+
+
 def infer_geometry(points):
     """Estimate a display circle in the input coordinate units."""
     xy = np.asarray(points, dtype=float)
@@ -299,8 +350,8 @@ def mirror_across_edge(points, values, geometry, inner_fraction=0.5):
     return np.vstack([points, images]), np.vstack([values, values[selected]])
 
 
-def interpolate_many(points, values, geometry, fill_edge=True, resolution=400, smoothing=0.0):
-    """Interpolate one or more value columns while sharing the same RBF solve."""
+def interpolate_many(points, values, geometry, fill_edge=True, resolution=400, smoothing=0.0, method="rbf"):
+    """Interpolate several value columns with the selected spatial model."""
     points = np.asarray(points, dtype=float)
     values = np.asarray(values, dtype=float)
     if values.ndim == 1:
@@ -310,9 +361,21 @@ def interpolate_many(points, values, geometry, fill_edge=True, resolution=400, s
         raise ValueError("圆心必须为有限数值，半径必须大于 0。")
     if len(points) < 3 or np.linalg.matrix_rank(points - points.mean(axis=0)) < 2:
         raise ValueError("连续图至少需要 3 个不共线的有效坐标。")
+    if method not in ("rbf", "cubic"):
+        raise ValueError("Choose RBF or Cubic interpolation.")
     xs = np.linspace(cx - radius, cx + radius, resolution)
     ys = np.linspace(cy - radius, cy + radius, resolution)
     gx, gy = np.meshgrid(xs, ys)
+    if method == "cubic":
+        try:
+            surface = griddata(points, values, (gx, gy), method="cubic")
+        except (QhullError, np.linalg.LinAlgError) as error:
+            raise ValueError("坐标无法组成二维插值网格，请检查数据。") from error
+        outside_circle = (gx - cx) ** 2 + (gy - cy) ** 2 > radius ** 2
+        masked = [np.ma.array(surface[..., index],
+                             mask=outside_circle | ~np.isfinite(surface[..., index]))
+                  for index in range(values.shape[1])]
+        return gx, gy, masked, ~np.isfinite(surface[..., 0]) & ~outside_circle
     try:
         if fill_edge:
             # One continuous spline over the whole wafer: the mirrored collar
@@ -352,9 +415,9 @@ def interpolate_many(points, values, geometry, fill_edge=True, resolution=400, s
     return gx, gy, masked, outside_hull & ~outside_circle
 
 
-def interpolate(points, values, geometry, fill_edge=True, resolution=400, smoothing=0.0):
-    """Smooth thin-plate RBF surface; values outside the sample hull are estimates."""
-    gx, gy, surfaces, edge = interpolate_many(points, values, geometry, fill_edge, resolution, smoothing)
+def interpolate(points, values, geometry, fill_edge=True, resolution=400, smoothing=0.0, method="rbf"):
+    """Selected spatial surface; RBF edge continuation is an estimate."""
+    gx, gy, surfaces, edge = interpolate_many(points, values, geometry, fill_edge, resolution, smoothing, method)
     return gx, gy, surfaces[0], edge
 
 
@@ -374,7 +437,8 @@ def prepare_surfaces(points, values, options):
     if np.any(np.linalg.norm(positions - center, axis=1) > options.radius + 1e-9):
         raise ValueError("Wafer boundary excludes samples. Increase diameter or adjust center.")
     gx, gy, surfaces, edge = interpolate_many(positions, values, (*center, options.radius),
-                                               options.fill_edge, options.resolution, options.smoothing)
+                                               options.fill_edge, options.resolution, options.smoothing,
+                                               options.interpolation)
     return [(positions, gx, gy, surface, edge) for surface in surfaces]
 
 
@@ -438,36 +502,45 @@ class WaferPlot:
         self.contours = None
         ax = axes
         self.axes = ax
-        palette = "coolwarm" if options.difference else options.cmap
-        cmap = display_colormap(palette, *(options.cmap_range or (None, None)))
+        cmap = map_palette(options)
+        norm = map_norm(options, low, high)
         # imshow gives a smooth surface; the mask and circle clip define the wafer.
-        image = ax.imshow(np.ma.masked_invalid(surface.data), origin="lower", cmap=cmap, norm=Normalize(low, high),
-                          extent=(gx.min(), gx.max(), gy.min(), gy.max()), interpolation="bilinear",
-                          alpha=float(options.opacity))
+        if options.fill_style == "bands":
+            image = ax.contourf(gx, gy, np.ma.clip(surface, low, high), levels=map_levels(options, low, high),
+                                cmap=cmap, norm=norm, alpha=float(options.opacity),
+                                corner_mask=True, algorithm="mpl2014")
+        else:
+            image = ax.imshow(np.ma.masked_invalid(surface.data), origin="lower", cmap=cmap, norm=norm,
+                              extent=(gx.min(), gx.max(), gy.min(), gy.max()), interpolation="bilinear",
+                              alpha=float(options.opacity))
         self.image = image
-        circle = Circle(center, radius, facecolor="none", edgecolor="#343b45", linewidth=0.8)
+        circle = Circle(center, radius, facecolor="none",
+                        edgecolor="none" if options.boundary_style == "hidden" else "#343b45",
+                        linewidth=0.8, linestyle="--" if options.boundary_style == "dashed" else "-")
         ax.add_patch(circle)
         image.set_clip_path(circle)
         self.circle = circle
         # Iso-lines make the interpolated surface readable as a topography. They
         # are built for every map and only toggled, so the Contour lines checkbox
         # repaints the overlays instead of rebuilding all maps.
-        levels = MaxNLocator(nbins=9).tick_values(low, high)
-        levels = levels[(levels >= low) & (levels <= high)]
+        levels = map_levels(options, low, high)
         if len(levels) >= 2:
             # Pick each line's own shade from the fill underneath it, so the
             # contours stay visible on the dark and the light ends of the map.
-            colours = [contour_colour(cmap, low, high, level) for level in levels]
+            colours = [cmap(norm(level)) if options.contour_color == "palette"
+                       else contour_colour(cmap, low, high, level) for level in levels]
             self.contours = ax.contour(gx, gy, surface, levels=levels, colors=colours,
-                                       linewidths=0.5, alpha=0.9, zorder=2)
+                                       linewidths=options.contour_width, alpha=options.contour_opacity,
+                                       corner_mask=True, algorithm="mpl2014", zorder=2)
             self.contours.set_visible(bool(options.contour))
-        if options.point_outline:
-            # A light ring keeps the measured symbols readable on the dark parts
-            # of the map; colouring them with the map palette would just hide them.
-            self.point_markers = ax.scatter(*positions.T, c="#101820", s=13,
-                                            linewidths=0.9, edgecolors="#f5f5f5", zorder=3)
-        else:
-            self.point_markers = ax.scatter(*positions.T, c="#101820", s=5, linewidths=0, zorder=3)
+        point_colour = (values if options.point_color == "palette" else
+                        "#dc2626" if options.point_color == "red" else "#101820")
+        point_palette = dict(cmap=cmap, norm=norm) if options.point_color == "palette" else {}
+        self.point_markers = ax.scatter(
+            *positions.T, c=point_colour, s=options.point_size, alpha=options.point_opacity,
+            linewidths=options.point_linewidth if options.point_outline else 0,
+            edgecolors=("#101820" if options.point_edge == "black" else "#f5f5f5"),
+            zorder=3, **point_palette)
         self.point_markers.set_visible(options.points)
         size = max(4.5, font_size * (0.55 if compact else 0.65))
         if len(values) > 100:
@@ -488,9 +561,19 @@ class WaferPlot:
         ax.set_xlabel(axis_names[0] + (" (view)" if transformed else ""), fontsize=label_size)
         ax.set_ylabel(axis_names[1] + (" (view)" if transformed else ""), fontsize=label_size)
         classification = " · ".join(subtitle.splitlines())
-        stats = f"Min {values.min():.5g}   Max {values.max():.5g}   Mean {values.mean():.5g}"
+        stats = map_statistics(values, options.statistics)
         heading = metric + ("  [A - B]" if options.difference else "")
-        set_panel_title(ax, heading, classification, stats, font_size)
+        set_panel_title(ax, heading, classification,
+                        stats if options.statistics_position == "top" else "", font_size)
+        if options.statistics_position == "bottom" and stats:
+            ax.annotate(stats, (.5, 0), xytext=(0, -43-max(0, font_size-10)*2),
+                        xycoords="axes fraction", textcoords="offset points",
+                        ha="center", va="top", fontsize=max(6, font_size-1), color="#17202a",
+                        annotation_clip=False)
+        if options.grid:
+            ax.grid(True, alpha=.3)
+        else:
+            ax.grid(False)
         ax.tick_params(direction="out", top=True, right=True, labelsize=tick_size, length=3)
         for spine in ax.spines.values():
             spine.set_visible(True)
@@ -516,7 +599,8 @@ class WaferPlot:
             self.colorbar.outline.set_linewidth(0.6)
             if size_note:
                 self.colorbar.ax.set_title(size_note, fontsize=tick_size, pad=5)
-        note = ("Spline over mirrored samples; no edge seam" if options.fill_edge else
+        note = ("Cubic interpolation; outside hull = no data" if options.interpolation == "cubic" else
+                "Spline over mirrored samples; no edge seam" if options.fill_edge else
                 "RBF interpolation; outside hull = no data")
         if not compact:
             ax.text(0, -0.13, note, transform=ax.transAxes, fontsize=tick_size, color="#666666")

@@ -12,7 +12,6 @@ from math import floor
 import numpy as np
 import contourpy
 import pyqtgraph as pg
-from matplotlib.colors import Normalize
 from matplotlib.path import Path
 from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
@@ -22,7 +21,8 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTransform
 from PyQt6.QtWidgets import QGraphicsView, QToolTip
 
-from .plot import ValueLabels, contour_colour, display_colormap
+from .plot import (ValueLabels, contour_colour, map_layout, map_levels, map_norm,
+                   map_palette, map_statistics)
 from .plotting.identity_labels import measurement_caption
 
 PAGE_ZOOM_PERCENTAGES = (1, 2, 5, 10, 15, 25, 50, 75, 100, 125, 150, 175, 200, 250, 300)
@@ -160,6 +160,7 @@ class WaferPanel(pg.GraphicsObject):
         self.identity_labels = {"pad": True, "lot": True}
         self.image = None
         self.contours = None
+        self.bands = None
         self.label_path = QPainterPath()
         self.drawn_indices = []
         self._pixel_positions = np.empty((0, 2))
@@ -194,14 +195,18 @@ class WaferPanel(pg.GraphicsObject):
 
     def update_palette(self):
         options = self.source["options"]
-        palette = "coolwarm" if options.difference else options.cmap
-        self.cmap = display_colormap(palette, *(options.cmap_range or (None, None)))
+        self.cmap = map_palette(options)
+        self.norm = map_norm(options, self.low, self.high)
+        self.point_colours = ([self.colour(rgba) for rgba in self.cmap(self.norm(self.values))]
+                              if options.point_color == "palette" else
+                              [QColor("#dc2626" if options.point_color == "red" else "#101820")] * len(self.values))
         data = self.source["surface"][3].data
-        self.rgba = self.cmap(Normalize(self.low, self.high)(np.ma.masked_invalid(data)), bytes=True)
+        self.rgba = self.cmap(self.norm(np.ma.masked_invalid(data)), bytes=True)
         # Qt's top row is Y-max; the numerical grid and export stay origin=lower.
         self.image.setImage(np.ascontiguousarray(self.rgba[::-1]), autoLevels=False)
         self.image.setOpacity(float(options.opacity))
-        colours = self.cmap(np.linspace(0, 1, 256))
+        self.image.setVisible(options.fill_style != "bands")
+        colours = self.cmap(self.norm(np.linspace(self.low, self.high, 256)))
         self.bar_colours = []
         for value, rgba in zip(np.linspace(0, 1, 256), colours):
             colour = QColor.fromRgbF(*rgba)
@@ -210,6 +215,7 @@ class WaferPanel(pg.GraphicsObject):
         if not self.bar_rect.isEmpty():
             self._prepare_bar()
         self.contours = None  # Re-colour iso-lines, retaining the original surface.
+        self.bands = None
         self.update()
 
     def set_geometry(self, box, font_size, *, template=None):
@@ -341,8 +347,8 @@ class WaferPanel(pg.GraphicsObject):
     def _prepare_contours(self):
         if self.contours is not None:
             return
-        levels = MaxNLocator(nbins=9).tick_values(self.low, self.high)
-        levels = levels[(levels >= self.low) & (levels <= self.high)]
+        options = self.source["options"]
+        levels = map_levels(options, self.low, self.high)
         self.contours = []
         if len(levels) < 2:
             return
@@ -354,7 +360,32 @@ class WaferPanel(pg.GraphicsObject):
             path = QPainterPath()
             for points, commands in zip(vertices, codes):
                 path.addPath(qt_path(points, commands))
-            self.contours.append((path, contour_colour(self.cmap, self.low, self.high, level)))
+            colour = (self.cmap(self.norm(level)) if options.contour_color == "palette"
+                      else contour_colour(self.cmap, self.low, self.high, level))
+            self.contours.append((path, colour))
+
+    def _prepare_bands(self):
+        if self.bands is not None:
+            return
+        _, gx, gy, surface, _ = self.source["surface"]
+        surface = np.ma.clip(surface, self.low, self.high)
+        generator = contourpy.contour_generator(x=gx, y=gy, z=surface,
+            name="mpl2014", corner_mask=True, fill_type="OuterCode")
+        levels = map_levels(self.source["options"], self.low, self.high)
+        self.bands = []
+        for low, high in zip(levels[:-1], levels[1:]):
+            # Match contourf's inclusion of flat areas at the minimum value.
+            lower = low-1 if low == levels[0] and surface.min() == low else low
+            vertices, codes = generator.filled(lower, high)
+            path = QPainterPath()
+            path.setFillRule(Qt.FillRule.OddEvenFill)
+            for points, commands in zip(vertices, codes):
+                path.addPath(qt_path(points, commands))
+            self.bands.append((path, self.cmap(self.norm((low+high)/2))))
+
+    @staticmethod
+    def colour(value):
+        return QColor(value) if isinstance(value, str) else QColor.fromRgbF(*value)
 
     @staticmethod
     def font(points, bold=False):
@@ -420,30 +451,58 @@ class WaferPanel(pg.GraphicsObject):
             painter.setPen(QPen(QColor("#303030"), .8*100/72))
             painter.drawRect(self.box)
             return
-        stats = f"Min {self.values.min():.5g}   Max {self.values.max():.5g}   Mean {self.values.mean():.5g}"
-        self.text(painter, stats, QRectF(rect.left()-35, title_bottom-line, rect.width()+70, line))
+        stats = map_statistics(self.values, options.statistics)
+        if options.statistics_position == "top":
+            self.text(painter, stats, QRectF(rect.left()-35, title_bottom-line, rect.width()+70, line))
+        elif stats:
+            y = rect.bottom() + (43+max(0, base-10)*2)*100/72
+            self.text(painter, stats, QRectF(rect.left()-35, y, rect.width()+70, line))
         painter.save()
         painter.setClipRect(rect)
         transform = self.data_transform()
+        if options.fill_style == "bands":
+            self._prepare_bands()
+            painter.save()
+            clip = QPainterPath()
+            clip.addEllipse(rect)
+            painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+            painter.setOpacity(options.opacity)
+            for path, colour in self.bands:
+                painter.fillPath(transform.map(path), self.colour(colour))
+            painter.restore()
+        if options.grid:
+            painter.setPen(QPen(QColor(100, 100, 100, 76), .8*100/72))
+            for value in self._ticks(options.center_x, self.settings.x):
+                x = transform.map(QPointF(value, options.center_y)).x()
+                painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            for value in self._ticks(options.center_y, self.settings.y):
+                y = transform.map(QPointF(options.center_x, value)).y()
+                painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
         if options.contour:
             self._prepare_contours()
-            painter.setOpacity(.9)
+            painter.setOpacity(options.contour_opacity)
             for path, colour in self.contours:
-                painter.setPen(QPen(QColor(colour), .5*100/72))
+                painter.setPen(QPen(self.colour(colour), options.contour_width*100/72))
                 painter.drawPath(transform.map(path))
             painter.setOpacity(1)
         if options.points:
-            diameter = np.sqrt(13 if options.point_outline else 5) * 100/72
-            painter.setPen(QPen(QColor("#f5f5f5"), .9*100/72) if options.point_outline else QPen(Qt.PenStyle.NoPen))
-            painter.setBrush(QColor("#101820"))
-            for position in self.positions:
+            diameter = np.sqrt(options.point_size) * 100/72
+            edge = "#101820" if options.point_edge == "black" else "#f5f5f5"
+            painter.setPen(QPen(QColor(edge), options.point_linewidth*100/72)
+                           if options.point_outline else QPen(Qt.PenStyle.NoPen))
+            painter.setOpacity(options.point_opacity)
+            for position, colour in zip(self.positions, self.point_colours):
+                painter.setBrush(colour)
                 painter.drawEllipse(transform.map(QPointF(*position)), diameter/2, diameter/2)
+            painter.setOpacity(1)
         if options.labels:
             painter.fillPath(self.label_path, QColor("#101820"))
         painter.restore()
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#343b45"), .8*100/72))
-        painter.drawEllipse(rect)
+        if options.boundary_style != "hidden":
+            style = Qt.PenStyle.DashLine if options.boundary_style == "dashed" else Qt.PenStyle.SolidLine
+            painter.setPen(QPen(QColor("#343b45"), .8*100/72, style))
+            painter.drawEllipse(rect)
         painter.setPen(QPen(QColor("#303030"), .8*100/72))
         painter.drawRect(rect)
         self._paint_axes(painter)
@@ -490,7 +549,17 @@ class WaferPanel(pg.GraphicsObject):
     def _prepare_bar(self):
         bar = self.bar_rect
         self.bar_gradient = QLinearGradient(bar.bottomLeft(), bar.topLeft())
-        self.bar_gradient.setStops(self.bar_colours)
+        if self.source["options"].fill_style == "bands":
+            levels = map_levels(self.source["options"], self.low, self.high)
+            stops = []
+            for low, high in zip(levels[:-1], levels[1:]):
+                colour = self.colour(self.cmap(self.norm((low+high)/2)))
+                colour.setAlphaF(self.source["options"].opacity)
+                start, end = (low-self.low)/(self.high-self.low), (high-self.low)/(self.high-self.low)
+                stops.extend(((float(start), colour), (float(max(start, end-1e-8)), colour)))
+            self.bar_gradient.setStops(stops)
+        else:
+            self.bar_gradient.setStops(self.bar_colours)
         # Matplotlib AutoLocator estimates two tick-font heights per Y interval.
         bins = int(np.clip(np.floor(bar.height()*.72/(max(5, self.font_size-2)*2)), 1, 9))
         levels = MaxNLocator(nbins=bins, steps=[1, 2, 2.5, 5, 10]).tick_values(self.low, self.high)
@@ -579,9 +648,7 @@ class WaferMapGrid(pg.GraphicsObject):
     @staticmethod
     def _layout_boxes(result, rect, font_size):
         rows, columns = result["shape"]
-        grow = max(0, font_size-10)
-        left, right, top, bottom = 58+9*grow, 78+6*grow, 70+9*grow, 42+9*grow
-        wspace, hspace = .42+.02*grow, .28+.055*grow
+        left, right, top, bottom, wspace, hspace = map_layout(result["settings"], font_size)
         width = (rect.width()-left-right)/(columns+(columns-1)*wspace)
         height = (rect.height()-top-bottom)/(rows+(rows-1)*hspace)
         return [QRectF(left+column*width*(1+wspace), top+row*height*(1+hspace), width, height)
@@ -685,6 +752,7 @@ class WaferMapGrid(pg.GraphicsObject):
                 image.setParentItem(panel)
                 image.setImage(prepared.image, autoLevels=False)
                 image.setOpacity(prepared.opacity())
+                image.setVisible(panel.source["options"].fill_style != "bands")
                 image.setRect(panel.axis_rect)
                 image.render()
                 prepared.setParentItem(None)

@@ -126,7 +126,18 @@ class _PlotViewBox(pg.ViewBox):
 class _ValueAxis(pg.AxisItem):
     """Unscaled Y axes show complete values, even on a large narrow range."""
 
+    def updateAutoSIPrefix(self):
+        if self.autoSIPrefix:
+            return super().updateAutoSIPrefix()
+        # PyQtGraph can recompute a multiplier when disabling SI prefixes.
+        # Clear both the tick multiplier and its prefix on every disabled update.
+        self.autoSIPrefixScale = 1.0
+        self.labelUnitPrefix = ""
+        self._updateLabel()
+
     def tickStrings(self, values, scale, spacing):
+        if self.logMode:
+            return super().tickStrings(values, scale, spacing)
         step = abs(spacing * scale)
         if self.autoSIPrefix or not isfinite(step) or step == 0:
             return super().tickStrings(values, scale, spacing)

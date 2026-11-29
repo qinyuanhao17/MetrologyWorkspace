@@ -4,12 +4,87 @@ from math import ceil, floor
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontMetrics
 
 from ..mark2_plotting import set_hierarchy_axis
 from ..wafer_metrics import MEAN_BIAS_AUTO_RANGE, METRIC_PLOTS
 from .interactive import InteractivePlotWidget, place_legend_above_frame
+
+
+class MetricPlotSettingsLink(QObject):
+    """Share menu settings while each plot retains its own pixel geometry."""
+
+    def __init__(self, small, enlarged):
+        super().__init__(enlarged)
+        self.small, self.enlarged = small, enlarged
+        self._applying = False
+        self._pending = None
+        self._timer = QTimer(self, singleShot=True)
+        self._timer.timeout.connect(self.flush)
+        self._copy_settings(small, enlarged)
+        self._last_settings = {plot: self._settings(plot) for plot in (small, enlarged)}
+        self._connections = []
+        for plot, changed in ((small, self._small_changed), (enlarged, self._enlarged_changed)):
+            for signal in (plot.getPlotItem().stateGroup.sigChanged, plot.view_box.sigStateChanged):
+                signal.connect(changed)
+                self._connections.append((signal, changed))
+
+    @staticmethod
+    def _copy_settings(source, target):
+        # Use the menu controls' own handlers. PlotItem.restoreState also
+        # reapplies unrelated FFT/decimation options to selection markers.
+        state = source.getPlotItem().saveState()
+        target.getPlotItem().stateGroup.setState(state)
+        target.view_box.setState(state["view"])
+
+    @staticmethod
+    def _settings(plot):
+        state = plot.getPlotItem().saveState()
+        view = state["view"]
+        # Auto padding and aspect-locked visible ranges depend on window size.
+        # Compare requested manual ranges, never those derived from geometry.
+        view.pop("viewRange", None)
+        view["targetRange"] = [None if auto is not False else limits
+                               for auto, limits in zip(view["autoRange"], view["targetRange"])]
+        return state
+
+    def _small_changed(self, *_args):
+        self._schedule(self.small, self.enlarged)
+
+    def _enlarged_changed(self, *_args):
+        self._schedule(self.enlarged, self.small)
+
+    def _schedule(self, source, target):
+        if not self._applying:
+            settings = self._settings(source)
+            if settings == self._last_settings[source]:
+                return
+            self._last_settings[source] = settings
+            self._pending = (source, target)
+            # WidgetGroup emits before PlotItem finishes applying a menu edit.
+            self._timer.start(0)
+
+    def flush(self):
+        self._timer.stop()
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        source, target = pending
+        if self._settings(source) == self._settings(target):
+            return
+        self._applying = True
+        try:
+            self._copy_settings(source, target)
+        finally:
+            self._last_settings = {plot: self._settings(plot) for plot in (source, target)}
+            self._applying = False
+
+    def close(self, *_args):
+        self.flush()
+        for signal, changed in self._connections:
+            signal.disconnect(changed)
+        self._connections.clear()
 
 
 class _MetricCategoryAxis(pg.AxisItem):

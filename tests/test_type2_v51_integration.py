@@ -202,6 +202,223 @@ class Type2V51IntegrationTests(unittest.TestCase):
         self.assertNotIn("Mark2 Offset", final)
         np.testing.assert_allclose(final["Evaluated Value"], final["Raw"])
 
+    def test_export_ref_menu_keeps_raw_order_and_rounds_only_compensated_cells(self):
+        from unittest.mock import patch
+
+        from openpyxl import load_workbook
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QCheckBox, QFileDialog, QMessageBox
+
+        from metrology_app.export_sheet_dialog import ExportSheetDialog
+
+        window = self.window
+        raw = self.raw.assign(THK=["10", "10", "10", "10", "", "10"])
+        ref = self.ref.assign(**{"REF THK": ["20.0123456", "21.0", "22.0", "23.0123456", "24.0"]})
+        config = deepcopy(self.config)
+        config["records"][4]["values"][1] = "No offset"
+        window.set_raw_frame(raw)
+        window.set_reference_frame(ref)
+        window._populate_mappings([ParameterMapping("THK", "REF THK", "THK"),
+                                   ParameterMapping("CD", "REF CD", "CD")])
+        window.group_controls.change("mark2", config)
+        window.card_source_controls._change(
+            mode="manual", manual=[["THK", "REF THK", "THK", 1., 0.]],
+            mark2_offset={"enabled": True, "field": "Wafer"})
+        window.run_analysis()
+        self.assertEqual([action.text() for action in window.export_menu.actions()],
+                         ["Export Excel", "Export wafer ID mapping…", "Export Mark2 Excel…", "Export REF…"])
+        window.export_menu.aboutToShow.emit()
+        self.assertTrue(window.export_ref_action.isEnabled())
+
+        def choose_parameters(dialog):
+            self.assertEqual(dialog.selected_sheets(), ["CD", "THK"])
+            dialog.sheets.item(0).setCheckState(Qt.CheckState.Unchecked)
+            checkbox = dialog.findChild(QCheckBox)
+            self.assertFalse(checkbox.isHidden())
+            self.assertTrue(checkbox.isEnabled())
+            self.assertFalse(checkbox.isChecked())
+            checkbox.setChecked(compensate)
+            dialog.accept()
+            return dialog.result()
+
+        with TemporaryDirectory() as directory:
+            for compensate in (False, True):
+                path = Path(directory) / f"ref-{compensate}.xlsx"
+                with patch.object(ExportSheetDialog, "exec", choose_parameters), \
+                     patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")), \
+                     patch.object(QMessageBox, "warning") as warning:
+                    window.export_ref_action.trigger()
+                warning.assert_not_called()
+                book = load_workbook(path)
+                try:
+                    sheet = book["REF"]
+                    self.assertEqual(sheet.max_row, 7)
+                    self.assertEqual(sheet.max_column, 1)
+                    self.assertEqual(sheet["A1"].value, "THK")
+                    values = [cell.value for cell in sheet["A"][1:]]
+                    if compensate:
+                        self.assertEqual(values, [8.9959, 10.9959, 10., 10.0082, "20.0123456", None])
+                        self.assertEqual(sheet["A2"].number_format, "0.0000")
+                        self.assertEqual(sheet["A6"].data_type, "s")
+                    else:
+                        self.assertEqual(values, ["22.0", "24.0", "21.0", "23.0123456", "20.0123456", None])
+                finally:
+                    book.close()
+
+    def test_export_ref_shows_why_offset_is_unavailable(self):
+        from unittest.mock import patch
+
+        from PyQt6.QtWidgets import QCheckBox, QLabel
+
+        from metrology_app.export_sheet_dialog import ExportSheetDialog
+
+        window = self.window
+        controls = window.card_source_controls
+
+        def inspect(dialog):
+            checkbox = dialog.findChild(QCheckBox)
+            self.assertEqual(checkbox.text(), "Apply Mark2 Offset to REF")
+            self.assertFalse(checkbox.isHidden())
+            self.assertFalse(checkbox.isEnabled())
+            self.assertTrue(any(reason in label.text() for label in dialog.findChildren(QLabel)))
+            return dialog.result()
+
+        with patch.object(ExportSheetDialog, "exec", inspect):
+            reason = "Enable By Mark2 Offset"
+            window.export_ref_dialog()
+            controls.offset_enabled.setChecked(True)
+            reason = "Select a Mark2 field"
+            window.export_ref_dialog()
+            controls.offset_field.setCurrentIndex(controls.offset_field.findData("Product"))
+            controls._change(mode="manual", manual=[])
+            reason = "No offsets are available"
+            window.export_ref_dialog()
+            window.result_mode.setCurrentText("Final")
+            window.set_raw_frame(self.raw)
+            reason = "Switch to Preview"
+            window.export_ref_dialog()
+
+    def test_metric_popouts_inherit_and_share_menu_settings_in_both_directions(self):
+        window = self.window
+        window.results_tabs.setCurrentWidget(window.wafer_groups_widget)
+        for action in window.metrics_chart_actions.values():
+            action.setChecked(True)
+        APP.processEvents()
+        group = window.plot_groups["CD"]
+
+        for key in ("wafer_mean", "wafer_mean_bias", "wafer_std"):
+            with self.subTest(metric=key):
+                small = group[key]
+                item = small.getPlotItem()
+                item.ctrl.logYCheck.setChecked(True)
+                item.ctrl.xGridCheck.setChecked(False)
+                item.ctrl.gridAlphaSlider.setValue(42)
+                small.view_box.invertY(True)
+                small.view_box.setMouseEnabled(x=False)
+                menu = small.view_box.getMenu(None)
+                menu.ctrl[1].minText.setText("-0.0001")
+                menu.ctrl[1].maxText.setText("0.0002")
+                menu.yRangeTextChanged()
+                small.enlargeRequested.emit()
+                dialog, enlarged = group["wafer_popouts"][key]
+                APP.processEvents()
+                self.assertTrue(dialog.isVisible())
+                self.assertTrue(enlarged.getPlotItem().ctrl.logYCheck.isChecked())
+                self.assertFalse(enlarged.getPlotItem().ctrl.xGridCheck.isChecked())
+                self.assertEqual(enlarged.getPlotItem().ctrl.gridAlphaSlider.value(), 42)
+                self.assertTrue(enlarged.view_box.state["yInverted"])
+                self.assertFalse(enlarged.view_box.state["mouseEnabled"][0])
+                np.testing.assert_allclose(enlarged.view_box.viewRange()[1], [-.0001, .0002])
+
+                enlarged.getPlotItem().ctrl.logYCheck.setChecked(False)
+                enlarged.getPlotItem().ctrl.xGridCheck.setChecked(True)
+                enlarged.view_box.invertY(False)
+                enlarged.setYRange(-.00005, .00008, padding=0)
+                APP.processEvents()
+                self.assertFalse(item.ctrl.logYCheck.isChecked())
+                self.assertTrue(item.ctrl.xGridCheck.isChecked())
+                self.assertFalse(small.view_box.state["yInverted"])
+                np.testing.assert_allclose(small.view_box.viewRange()[1], [-.00005, .00008])
+
+                # Changes while the window is already open also reach it.
+                small.setXRange(.2, .8, padding=0)
+                item.ctrl.yGridCheck.setChecked(False)
+                APP.processEvents()
+                np.testing.assert_allclose(enlarged.view_box.viewRange()[0], [.2, .8])
+                self.assertFalse(enlarged.getPlotItem().ctrl.yGridCheck.isChecked())
+
+                # Closing immediately after an edit must flush the queued change.
+                enlarged.getPlotItem().ctrl.gridAlphaSlider.setValue(27)
+                dialog.close()
+                self.assertEqual(item.ctrl.gridAlphaSlider.value(), 27)
+                small.enlargeRequested.emit()
+                dialog, enlarged = group["wafer_popouts"][key]
+                APP.processEvents()
+                self.assertEqual(enlarged.getPlotItem().ctrl.gridAlphaSlider.value(), 27)
+                np.testing.assert_allclose(enlarged.view_box.viewRange()[1], [-.00005, .00008])
+                dialog.close()
+                APP.processEvents()
+
+    def test_metric_popout_auto_ranges_remain_auto_after_resizing_and_data_refresh(self):
+        window = self.window
+        window.results_tabs.setCurrentWidget(window.wafer_groups_widget)
+        window.metrics_chart_actions["wafer_mean_bias"].setChecked(True)
+        APP.processEvents()
+        group = window.plot_groups["CD"]
+        small = group["wafer_mean_bias"]
+        small.view_box.enableAutoRange()
+        small.enlargeRequested.emit()
+        dialog, enlarged = group["wafer_popouts"]["wafer_mean_bias"]
+        enlarged.view_box.enableAutoRange()
+        for width in (500, 900):
+            dialog.resize(width, 400)
+            APP.processEvents()
+            APP.processEvents()
+            self.assertEqual(small.view_box.autoRangeEnabled(), [1., 1.])
+            self.assertEqual(enlarged.view_box.autoRangeEnabled(), [1., 1.])
+            self.assertFalse(enlarged._settings_link._timer.isActive())
+        window.metrics_value_combo.setCurrentIndex(window.metrics_value_combo.findData("card"))
+        APP.processEvents()
+        np.testing.assert_allclose(enlarged.listDataItems()[0].yData, small.listDataItems()[0].yData,
+                                   equal_nan=True)
+        self.assertEqual(enlarged.view_box.autoRangeEnabled(), [1., 1.])
+        self.assertLessEqual(enlarged.view_box.viewRange()[1][0], -.001)
+        self.assertGreaterEqual(enlarged.view_box.viewRange()[1][1], .001)
+        dialog.close()
+
+    def test_mean_bias_ticks_keep_actual_values_after_refresh_and_enlarging(self):
+        window = self.window
+        reference = self.raw[["Wafer ID", "Die Seq"]].rename(
+            columns={"Wafer ID": "Ref Wafer", "Die Seq": "Ref Die"})
+        reference["REF CD"] = [f"{float(value) - .05:.4f}" for value in self.raw["CD"]]
+        window.set_reference_frame(reference)
+        window.run_analysis()
+        window.metrics_value_combo.setCurrentIndex(window.metrics_value_combo.findData("raw"))
+        window.results_tabs.setCurrentWidget(window.wafer_groups_widget)
+        window.metrics_chart_actions["wafer_mean_bias"].setChecked(True)
+        APP.processEvents()
+        group = window.plot_groups["CD"]
+        for _ in range(3):
+            window._draw_wafer_metric_charts(group)
+            APP.processEvents()
+            plot = group["wafer_mean_bias"]
+            axis = plot.getAxis("left")
+            np.testing.assert_allclose(plot.listDataItems()[0].yData, .05)
+            self.assertEqual(axis.tickStrings([.05], axis.autoSIPrefixScale * axis.scale, .01), ["0.05"])
+        plot.enlargeRequested.emit()
+        dialog, enlarged = group["wafer_popouts"]["wafer_mean_bias"]
+        try:
+            window._draw_wafer_metric_charts(group)
+            APP.processEvents()
+            for plot in (group["wafer_mean_bias"], enlarged):
+                axis = plot.getAxis("left")
+                self.assertEqual(axis.autoSIPrefixScale, 1)
+                self.assertEqual(axis.tickStrings([.05], axis.autoSIPrefixScale * axis.scale, .01), ["0.05"])
+                np.testing.assert_allclose(plot.listDataItems()[0].yData, .05)
+        finally:
+            dialog.close()
+        pd.testing.assert_frame_equal(window.raw_model.document_frame(), self.raw)
+
     def test_mean_bias_auto_range_has_a_floor_but_manual_range_can_be_smaller(self):
         from metrology_app.plotting.wafer_metrics import WaferMetricPlot
 

@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, 
                             QComboBox, QDoubleSpinBox, QFileDialog, QMessageBox, QSpinBox)
 
 from .metadata_locks import is_metadata_column
+from .map_style import MAP_STYLE_FIELDS
 from .workspace_store import (EXTENSIONS, REQUIRED_FRAMES, WORKSPACE_LABELS, WorkspaceSnapshot, file_revision,
                               json_text, load_workspace, same_file, save_workspace, workspace_path)
 
@@ -195,6 +196,7 @@ CONTROL_NAMES = ("x_column", "y_column", "diameter", "color_map", "opacity", "la
                  "contour", "point_outline", "fill_edge", "shared", "scale_bar", "font_size",
                  "resolution", "columns", "min_rsq", "page_size", "axis_ratio", "axis_mode", "zoom", "expand_wafer_ids",
                  "show_statistics")
+CONTROL_NAMES += (*MAP_STYLE_FIELDS, "map_settings_expanded")
 
 
 def _key(value):
@@ -294,6 +296,8 @@ def restore_analysis_state(window, state):
         if page is None:
             continue
         controls = saved.get("controls", {})
+        if hasattr(page, "map_settings"):
+            controls = {**page.map_settings.defaults, **controls}
         if hasattr(page, "expand_wafer_ids"):
             controls = {"expand_wafer_ids": False, **controls}
         for field, value in controls.items():
@@ -310,6 +314,9 @@ def restore_analysis_state(window, state):
             elif isinstance(control, (QSpinBox, QDoubleSpinBox)):
                 control.setValue(value)
             control.blockSignals(False)
+        if hasattr(page, "map_settings"):
+            page.map_settings.tabs.setVisible(page.map_settings_expanded.isChecked())
+            page.map_settings.refresh_enabled()
         if "color_range" in saved:
             from matplotlib import colormaps
             page.color_range.blockSignals(True)

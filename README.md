@@ -1,6 +1,19 @@
 # Metrology Workspace
 
-Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Summarize REF** 七个工具。每次打开都会创建一个独立窗口，同一工具可以同时开多个实例；分析工作区支持窗口命名、勾选随 WKB 保存，Summarize REF 则直接导出汇总 Excel。当前版本为 **v5.1.0**，提供 Windows x64 Setup 和便携 ZIP，见 [发布说明](docs/releases/v5.1.0.md)。历史版本标签保持不变。
+文档更新：**2026-11-29**。以下操作说明以当前本地源码为准。
+
+Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Summarize REF** 七个工具。每次打开都会创建一个独立窗口，同一工具可以同时开多个实例；分析工作区支持窗口命名、勾选随 WKB 保存，Summarize REF 则直接导出汇总 Excel。版本文件 `VERSION` 仍为 **5.1.0**，本地源码已包含后续开发功能；已有 Windows 安装包和便携 ZIP 的功能范围以对应的[发布说明](docs/releases/v5.1.0.md)为准，不能仅凭版本号判断是否包含本文新增内容。
+
+## 当前源码更新概览
+
+- **Match Workbook**：Card 来源支持全部匹配数据、指定 Group／Mark2 标签或手动系数；Type2 Preview 可按 Mark2 标签额外补 Offset，并查看、复制 Offset 表。Mean Bias 自动纵轴至少覆盖 ±0.001，小图与放大图共享绘图设置。
+- **Wafer ID mapping**：增加 **Paste Wafer ID List…**，直接粘贴“原 Wafer ID／新 Wafer ID”两列；列表中未包含的 wafer 沿用原 ID。
+- **Workbook Export**：集中提供 Excel、Wafer ID mapping、Mark2 Excel 和 REF 导出。REF 可选择匹配参数，按 Raw Data 顺序输出；启用有效 Mark2 Offset 时可选 `REF − Offset`，补偿数值保留四位小数。
+- **Wafer Map**：绘图设置集中在可展开／收起的 **Plot settings** 中；RBF／Cubic 插值独立于连续渐变／分层填色，测点、等高线、边界和统计信息可配置。
+- **图片导出**：可导出整张地图阵列，或将当前页／全部已选地图逐张导出为 PNG、SVG、PDF。单图按 `Wafer_参数` 命名，重名时补充分组信息或数字后缀，保留已有文件。
+- **Spectra Viewer**：兼容已验证的新命名光谱与 Poi 位点；读取到 Poi 光谱时显示毫米 XY 列，并提供对所有光谱图共用的 X／Y 范围 Apply 控件。
+
+## 历史发布摘要
 
 v4.3.1 修复 Match Group / Wafer 导出中曲线、Wafer 标签和分界线不一致的问题：原生 Trend、Bias 与 Bias % 改为绑定单元格的 XY series，Show Wafer Group 的真实宽度会同步作用于数据；Wafer 标签保持各自 span 中心。单独 Group 页始终展示全部 Wafer，Match Wafer 改为不分页的一张完整图，数值轴只保留一个 Die Seq 标题，并在每个 Wafer 内按可用宽度生成密集刻度。完整 Undo、宽表粘贴/删除和多窗口阶段切换仍可能等待，不能把局部提速理解为整体流畅度全部达标。
 
@@ -10,7 +23,20 @@ v4.0.1 增加独立工具 **AutoWeighting Writer**（v4.0.0 安装包不含此�
 
 ## 运行
 
-项目已经提供 Anaconda 环境文件。首次使用时，在项目目录执行：
+当前本地开发使用项目根目录下的 `.venv`。在项目目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+若尚未创建虚拟环境，可先执行：
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+项目也提供 Anaconda 环境文件，可使用：
 
 ```powershell
 conda env create -f environment.yml
@@ -18,7 +44,7 @@ conda activate metrology-workspace
 python main.py
 ```
 
-本机环境位于 `C:\Users\Yuanhao Qin\.conda\envs\metrology-workspace`。在 VS Code 中选择该目录下的 `python.exe` 即可运行和调试。环境会独立安装 `requirements.txt` 中的依赖，不使用系统 Python 包。
+在 VS Code 中选择项目 `.venv\Scripts\python.exe` 或实际创建的 Conda 环境解释器进行运行和调试。依赖由 `requirements.txt` 和 `environment.yml` 管理。
 
 主窗口通常以约 1180 × 820 的尺寸居中打开；在小屏幕或高缩放比例下，会按任务栏以上的可用空间自动缩小。分析窗口依次错开，窗口变小时仍可通过滚动条查看内容。
 
@@ -68,7 +94,7 @@ Interaction references: [Planify](https://github.com/alainm23/planify) and
 
 ## Windows 便携版
 
-`v4.3.1` 提供新的 Windows 二进制包：[v4.3.1 Release](https://github.com/qinyuanhao17/MetrologyWorkspace/releases/tag/v4.3.1)。下载 `MetrologyWorkspace-Windows-x64-v4.3.1.zip` 后请完整解压，再双击 `MetrologyWorkspace.exe`，无需另装 Python；也可下载 `MetrologyWorkspace-Windows-x64-v4.3.1-Setup.exe` 安装到当前用户目录。`_internal` 文件夹必须和 EXE 放在同一目录；不要只复制 EXE。设置保存在 EXE 旁边的 `settings.yaml` 中，提醒事项使用上面说明的独立用户目录。更新前关闭旧版并备份自己的设置和数据；包内不附带用户数据。
+Windows 安装包和便携版的历史说明见 [v5.1.0 发布说明](docs/releases/v5.1.0.md)；更早的下载示例见 [v4.3.1 Release](https://github.com/qinyuanhao17/MetrologyWorkspace/releases/tag/v4.3.1)。使用对应版本的 Setup 安装，或将 ZIP 完整解压后双击 `MetrologyWorkspace.exe`，无需另装 Python。`_internal` 文件夹必须和 EXE 放在同一目录；不要只复制 EXE。设置保存在 EXE 旁边的 `settings.yaml` 中，提醒事项使用上面说明的独立用户目录。更新前关闭旧版并备份自己的设置和数据；包内不附带用户数据。本地源码新增功能需要使用更新后的源码或包含这些改动的构建。
 
 重新构建便携版：
 
@@ -104,7 +130,7 @@ KLA 结果按 PAD 分工作表；PMISH 有 `Pad name` 或 `PadName` 列时也按
 - **Groups → Data selection → Hide excluded rows in tables** 勾选并 Apply 后，Order / Reference / Raw Data 隐藏不参与分析的记录；取消勾选并 Apply 可恢复显示。此操作不删除源数据、不重新编号，也不改变原来的参与选择。子窗口选择 **Match Workbook selection** 时遵从相同显示规则；**Full data** 不沿用父级隐藏规则。
 - 隐藏/排序的表格中 **Ctrl+V** 按可见行映射到原始记录：允许只覆盖剩余可见行的一部分，超过范围会提示并阻止。隐藏行不被改动；若要整表替换或增加记录，请先恢复全部行。**Ctrl+Shift+V** 不允许绕过隐藏行保护。
 - 双击 Raw Data 卡片的标题或表格外空白处，可将同一编辑器悬浮；再次双击或关闭浮窗即还原。左上角图钉（Alt+P）切换仅在母窗口之上或本软件内部最上层，不置顶到其他软件之上。Raw 归属 Match Workbook，其他面板归属各自分析窗口。原表格、复制粘贴、Undo/Redo 和分析联动保持不变，不产生数据副本。
-- Wafer Map 的 **Opacity** 后有 **Decimals**，默认 2 位、范围 0–10，使用十进制四舍五入（负数临界值也远离零舍入）。该项只影响点值文字，不改测量值、插值或统计；与主窗口 **Settings → Point value decimals** 共用设置，不随 WKB 保存，旧 WKB 也不能覆盖主设置。
+- Wafer Map 的 **Plot settings → Measurement points → Value decimals** 默认 2 位、范围 0–10，使用十进制四舍五入（负数临界值也远离零舍入）。该项只影响点值文字，不改测量值、插值或统计；与主窗口 **Settings → Point value decimals** 共用设置，不随 WKB 保存，旧 WKB 也不能覆盖主设置。
 - Trend/Bias 的 Mean、样本 σ、Min、Max 在鼠标位于非数据点区域时自动显示；数据点处优先显示 Die、X、Y。此规则同样适用于 Correlation and Trend 子窗口及动态 Trend，不再占用图标题或单独的统计复选框。Group plots 的 **All-parameter Card** 与 **Group Card** 互斥选择，分别使用总图或当前组拟合的系数，不叠加校准。
 
 - 左侧表格支持单元格编辑、区域复制和粘贴、清空、撤销及重做。第一行始终作为字段名。
@@ -130,6 +156,10 @@ KLA 结果按 PAD 分工作表；PMISH 有 `Pad name` 或 `PadName` 列时也按
 这个表格用于整理绘图数据，不支持 Excel 公式、合并单元格或完整的 Excel 格式。
 
 ## Spectra Viewer
+
+**新命名与 Poi 光谱：** 支持已验证的新版本光谱身份命名，提取 Wafer、Lot、Tool、PAD 及量测位点。Die 光谱表示图形片上的 Die，Poi 光谱表示位置测量；Poi 的编号以 **Poi1、Poi2…** 显示在 Die 列，不虚构 FIELD X/Y。只要载入的光谱中存在 Poi，树表就显示 **X (mm)／Y (mm)** 两列；坐标取自可用的源信息，缺失时留空。
+
+**统一坐标范围：** 顶部提供 **X (nm)** 和 **Y** 的 Min／Max 输入框，共用一个 **Apply**。可以只填完整的一组范围，另一组留空时保持原范围；输入需为有限数值且 Min 小于 Max。点击 Apply 后作用于全部光谱面板及已打开的放大窗口，包含 Psi／Delta 的相应纵轴。窗口较宽时控件与顶部按钮同行，空间不足时收纳到 **Axes…** 弹出区，避免额外占用绘图区高度。
 
 Windows **v5.1.0** 提供 Setup 安装包和便携 ZIP，见 [发布说明](docs/releases/v5.1.0.md)。
 
@@ -175,7 +205,7 @@ Die Map 支持鼠标左键拖动框选，框内重合位点的全部光谱一起
 
 Mueller 横轴只显示自动生成的等间隔主刻度文字，保留次网格线与 tight 数据范围，缩放时重新选择间距。Die 标注使用固定的紧凑像素间距紧靠位点下方，不随晶圆直径向下一行偏移。树菜单在 All、Selected、BSL 三组之后显示分隔线，Unfold Tree 与 Delete Tree 之间不分隔。
 
-## Match Workbook（v2 开发中）
+## Match Workbook
 
 新建 Workbook 的设置页提供 **Workbook Type：Type1 / Type2**，默认 Type1。Type1 保留原有 KLA / NOVA / TEM 设置和按行位置配对；Type2 使用下面的组合 ID 匹配，不再选择仪器 Match Type，图表统一标为 Reference。类型在创建后固定，显示在 Workbook 窗口标题中，并随正式保存、另存为及恢复草稿保留；Preview/Final 共用该类型。缺少 `workbook_type` 字段的旧 `.wkb` / `.mwkb` 默认按 Type1 读取，打开时不改写原文件，下次保存时补入字段。
 
@@ -201,7 +231,9 @@ ID 内部按字段元组比较，避免字符串拼接冲突。身份文本保�
 
 导入后自动重新匹配并刷新统计和绘图。Reference 的匹配条件读取新 Wafer ID；Single-Wafer metrics、关联 Correlation / Wafer Map、Spectra Info、Selection Script 与 Excel 的分析内容也使用新 ID。原始 Raw Data 网格及 Excel 中附带的原始 Raw 数据保留旧 ID，Reference 原表不变；Mark2 标签及原有数据参与选择仍按原始记录关联。
 
-映射必须覆盖当前已粘贴的 Preview/Final Raw 记录；找不到记录时会提示检查包括 Lot ID 在内的八列，不混用未映射的旧 ID。重复原始身份、空新 ID、冲突映射会报错，失败的导入保留已有映射。映射随 wkb/mwkb 和恢复草稿保存；旧文件默认没有映射。**Reset wafer ID mapping** 清除映射并重新按原始 Wafer ID 计算，无须重新粘贴 Raw Data。
+上述八列身份格式的 Excel 映射必须覆盖当前已粘贴的 Preview/Final Raw 记录；找不到记录时会提示检查包括 Lot ID 在内的八列，不混用未映射的旧 ID。重复原始身份、空新 ID、冲突映射会报错，失败的导入保留已有映射。映射随 wkb/mwkb 和恢复草稿保存；旧文件默认没有映射。**Reset wafer ID mapping** 清除映射并重新按原始 Wafer ID 计算，无须重新粘贴 Raw Data。
+
+**Paste Wafer ID List…** 提供另一种简化输入：左侧显示两列示例，右侧表格可从 Excel 直接 Ctrl+V 粘贴原 Wafer ID 和新 Wafer ID，可带或不带示例表头。第一列忽略两端空白后不能重复，即使对应相同的新 ID 也会阻止 Apply 并指出重复行；不同原 ID 可以映射到同一个新 ID。每个非空行的两列都必须填写，整行空白会忽略。点击 **Apply** 替换当前映射，列表中未包含的 Raw wafer 自动保留原 ID。此入口会按当前已载入的 Preview／Final 源记录展开成现有身份映射，Raw 原始网格及 Lot 等其他身份字段保持不变。
 
 ### Type2：Mark2 多级横轴
 
@@ -213,6 +245,8 @@ Group settings 的 **Export Mark2 Excel…** 可导出已导入的完整分类�
 
 在 **Groups → Manage groups Mark2…** 勾选一个或多个标签，拖动设置从上到下“外层 → 内层”的层级顺序，再选择 **Source Raw table order**（保持 Raw 输入行顺序）或 **Selected hierarchy order**（按勾选层级逐级排序，同标签保留源行顺序）。点击 **OK** 后自动应用并刷新全部相关图表，无须额外点击 Apply；Cancel 保留原设置。启用 Mark2 时 Group settings 原有的 Trend order 不可选，排序统一在此窗口设置。层级排序中 Slot、Die 等纯数值按数值排序，产品编码保持文本语义。两种模式都只改变绘图顺序，原始 Ref/Raw 表和拟合所用记录不变。
 
+勾选 Mark2 后，Group settings 的 **Apply** 不要求先导入 Excel，可以先启用，再到 Mark2 表格粘贴并确认绑定。启用期间普通 **Manage groups…** 和 **Plot labels** 禁用，分类及多级横轴使用专用 Mark2 设置。
+
 启用后，All parameter plots、Single-wafer 的 Trend、Bias、Bias % 以及关联 Correlation and Trend 的 Trend 使用相同的多级横轴：最内层靠近曲线，外层居中显示连续标签跨度，灰色边界表示层级范围；密集文字会稀疏显示，缩放后显示更多标签。Match Original 和 Match Wafer 的 Excel 原生 Trend、Bias、Bias % 使用带标记的折线图。同一张表的图共用左侧可编辑的标签区域，按所选 Mark2 层级排列，最内层逐行复制原始 Die Seq。配置和导入的完整标签随 wkb/mwkb 正式保存及恢复草稿保留，无须再次导入。
 
 **Single-wafer metrics 的分类选择：** 页顶 **Classify by** 默认是 **Wafer only**，仅按 Wafer ID 合并数据，导入映射时使用映射后的 ID。**Wafer / Lot / PAD** 沿用原有身份规则。启用 Mark2 并应用后，可单选任一已导入的标签列（包括未勾选为 Trend 横轴层级的列），下拉项显示为 **Mark2 · 列名**。选择后，相同标签值的数据会归入一组，可跨 Wafer 合并；按该组有效 Ref/Raw 配对独立计算 Slope、Intercept、R² 和 Valid pairs，统计表及指标图立即更新。勾选 Draw 后显示该组的 Match、Trend、Bias、Bias %，沿用 Mark2 多级横轴。没有对应标签的记录显示在 `(No Mark2 label)` 组中。各分类的 Draw 勾选分别保留，分类选择和各组勾选随 wkb 与恢复草稿保存。此选择仅控制该 Tab 的统计与绘图。
@@ -221,9 +255,45 @@ Group settings 的 **Export Mark2 Excel…** 可导出已导入的完整分类�
 
 **Single-wafer metrics 的统计图**可通过页顶 **Statistics charts** 多选 R²、Slope、Mean、Mean Bias 和 STD，勾选项随 WKB 保存。折线横轴使用当前分类标签，横排放不下时改为竖排，仍太密时再抽稀。双击可在独立可缩放窗口中查看。**Values** 在原始 PMISH 和应用参数整体 Card 的 PMISH+Card 之间切换。Mean、Mean Bias 和 STD 使用同一批有效配对。Mean 和 STD 各显示量测、REF 两条线，STD 计算样本标准差。Slope 和 R² 仍按每组的原始 PMISH 与 REF 配对拟合。
 
+Mean、Mean Bias、STD 小图与双击打开的大图会继承并双向同步右键绘图设置，包括手动坐标范围、自动范围、网格、对数轴和轴反转；关闭后重新打开也沿用小图设置。Mean Bias 的自动 Y 范围至少覆盖 **−0.001～+0.001**，更大数据仍自动扩展；手动模式允许更小范围。Y 刻度按实际数值显示，已修复重复刷新时残留 SI 倍率导致 `0.05` 显示为 `50` 的问题。
+
 Mark2 空白分隔列右侧的自定义表头单独存放，不追加到 Raw Data 或 Reference，也不参与 Wafer 身份字段的自动识别，因此允许名为 **Wafer**、**Wafer ID** 或其他含 Wafer 的自定义标签。默认 **Wafer** 选项与 **Mark2 · Wafer** 以不同的内部值区分，导入无须因该名字报错。
 
 本地整合 v5.1.0 后，Workbook 内 **Spectra Info** 与 **Selection Script / Copy WKB Selection** 为 Type2 提供按配置组合 ID 对齐的 Reference；Ref/Raw 行数不同也可使用，未匹配的 Reference 保持空白。共享勾选状态的脚本仍按 Wafer ID / Lot ID / PAD Name / Die 识别光谱，重复身份的勾选冲突会明确报错。整合与验证记录见 [本地 v5.1.0 Type2 兼容验证](docs/validation/v5.1.0-type2-local-2026-11-04.md)。
+
+### Card setting：Card 来源与 Mark2 Offset
+
+Parameter mapping 下方的 **Card setting → Card source** 决定整体 Card 的来源，Type1／Type2 均可使用，Preview／Final 分别保留配置：
+
+| 选项 | 计算来源 |
+| --- | --- |
+| **All matched rows** | 当前参与分析、匹配成功且该参数数值有效的 Raw／REF 配对。 |
+| **Group / label** | 选择一个 Group，或在 Type2 中选择 Mark2 字段及标签值，例如 Tool → FCD12；仅用该范围的有效配对拟合整体 Card。 |
+| **Manual** | 点击 **Edit coefficients…** 按参数填写 Slope、Intercept，直接使用手动系数。 |
+
+拟合关系为 `REF = slope × Raw + intercept`，Card Value 为 `slope × Raw + intercept`。选择拟合来源只改变整体 Card 系数的来源，不把图和分析数据同时裁切到该来源。Preview 对当前参与分析的数据应用所得整体 Card；Final 的 Bias 仍直接使用 Final Raw，不再次叠加 Card。更改设置后需重新 Run analysis。
+
+**By Mark2 Offset** 仅在 Type2 的 **Preview**、Mark2 已启用且存在已应用标签记录时提供。勾选后选择一个 Mark2 字段，程序对该字段的每个标签、每个参数分别计算：
+
+```text
+Offset(标签, 参数) = mean(REF − (slope × Raw + intercept))
+补偿值 = slope × Raw + intercept + Offset
+Bias = 补偿值 − REF
+```
+
+均值使用当前参与分析且 Raw／REF 配对有效的记录，使各标签的 Mean Bias 接近 0；它叠加在整体 Card 后，不重新拟合整体 Card。Trend 选择 PMISH+Card 时和 Bias／Bias % 使用补偿值；Correlation 仍使用原始 Raw 与 REF。没有有效配对的标签不虚构 Offset，Final 不启用此功能。
+
+重新分析后，**View Offsets…** 可查看并复制“标签为行、参数为列”的表格，支持 Ctrl+C 和 **Copy All**。表格列等宽，不用最后一列填满窗口，超出宽度时横向滚动。Offset 显示和复制保留 **5 位小数**，内部计算仍保留完整精度。Card 来源、手动系数和 Preview Offset 设置随工作簿保存。
+
+### Export：Excel、身份映射、Mark2 与 REF
+
+Workbook 左上角 **Export** 菜单集中提供 **Export Excel…**、**Export wafer ID mapping…**、**Export Mark2 Excel…** 和 **Export REF…**；映射及 Mark2 的专用入口仍可使用，是否可导出取决于当前工作簿类型和数据。
+
+**Export REF…** 列出当前匹配参数，默认全选，可用 **All／None** 或逐项勾选。列按对应 Raw Data 列的顺序排列，导出行按当前 Raw Data 的原始顺序对齐：同一 REF 被多条 Raw 匹配时，分别输出到对应行；没有匹配 REF 的 Raw 行保留空白。导出为独立的 `.xlsx`，不改写工作簿中的 Reference。
+
+对话框始终显示 **Apply Mark2 Offset to REF**，默认不勾选；不可用时禁用并显示原因。只有 Type2 Preview 已启用 By Mark2 Offset、选择了有效字段并且能计算出 Offset 时才可勾选。开启后，具有有效 Offset 的数值按 **`REF − 该标签该参数的 Offset`** 输出，数值及 Excel 显示保留 **4 位小数**；没有可用 Offset 的单元格保留原值。不勾选时保留原始 REF 数值／文本，不统一舍入。
+
+Preview 的 Excel 原始 Raw 数据仍保留源值，Card／Offset 作用于相应的补偿列和 Trend／Bias 图。原生图按可见单元格显示，筛选隐藏数据行后，图表按其引用的可见数据更新。Type2 不再输出未被图表使用的 Source row／Axis label／Fit Y 辅助内容，仍保留原始 REF 及实际图表所需的隐藏数据。
 
 下述按行配对及 KLA/NOVA/TEM 分类描述适用于 Type1；其余共用编辑、绘图、保存与导出操作仍可使用。
 
@@ -236,7 +306,7 @@ Mark2 空白分隔列右侧的自定义表头单独存放，不追加到 Raw Dat
 
 从主窗口启动 Match Workbook 时，先选择 **New Workbook**、**Open Workbook** 或最近文件。最近列表每行显示“文件名 + 保存时间（文件修改时间）+ 所在目录”，单击即打开。**Open Workbook** 与最近文件都直接按文件里保存的 Match Type、Bias、Trend Y axes、倍率和原来的 tab 打开，不再经过设置页，打开后保持已保存状态；只有 **New Workbook** 需要确认 Analysis 设置：默认 KLA、Bias、Auto 10×、Preview，且至少选择一个 Bias 视图。旧文件两个 Bias 视图都不选时也能直接打开，之后可在 Analysis 菜单补选。取消不会留下空窗口。File 的 **New Workbook…**（Ctrl+N）与 **Open Workbook…**（Ctrl+O）遵循同一规则。Final 缺少输入时进入等待补数据的页面。Analysis 设置在 Preview/Final 间共用。
 5. 首次执行 **Run analysis** 后，Slope、Intercept、R²、Valid pairs 等结果直接显示在 Parameter mapping 的同一行。以后在 Raw Data 的 A1 粘贴新表或更改 Raw Data column 都会自动重新分析，不需要重复点击；Reference 与 Raw Data 都直接在网格中按 `Ctrl+V` 粘贴（只覆盖粘贴范围），`Ctrl+Shift+V` 才清空整表再粘贴；单元格编辑和 Delete 清空均可用 `Ctrl+Z` 撤销。Raw Data 暂时清空或缺少原参数列时，Reference 建立的映射仍会保留，界面会提示重新选择缺失的 Raw Data column。Slope 小于 0.9 或大于 1.1、R² 小于 0.9 时，值会以红色警示并说明阈值。Parameter mapping 里的 **Raw Data column** 下拉框不吃鼠标滚轮：滚轮只滚动页面，不会误改映射（其他下拉框仍是标准行为）。
-6. 结果区分为 **All parameter plots** 和 **Single-wafer metrics** 两个 tab。全部参数按纵向卡片显示，只有一个参数时也从结果区顶部开始；Match、Trend、Bias、Bias % 按当前选择排在同一横行。Match 固定为 510 × 330 px，Trend、Bias 和 Bias % 统一为 330 px 高并平分剩余宽度；四图同时显示时也会收进可见工作区，不需要横向滚动且不会互相重叠。绘图区上下对齐、四边同粗，Trend/Bias 不再重复显示 Wafer 轴标题。Trend 右上角的 **Card** 可在原始 PMISH 与加 Card 后的 PMISH 间切换。拖动参数卡标题时会显示半透明预览和淡入的插入位置；当前顺序会直接保留，不再占用空间显示 Reset。输入、映射和结果区之间的分隔线可以拖动；首次运行成功后，修改 Reference、当前模式的 Raw Data 或 Parameter mapping 会自动原位刷新，并保持分隔栏、滚动位置和参数顺序。Preview 与 Final 各自保留独立 Raw Data，切换模式不会清空另一侧数据或已有结果。当前模式对应的 **Open Preview/Final Wafer Map / Radius** 与 **Open Preview/Final Dynamic** 位于顶部右侧。
+6. 结果区包含 **All parameter plots** 和 **Single-wafer metrics**，开启普通分组后可使用 **Group plots**。全部参数按纵向卡片显示，只有一个参数时也从顶部开始。每个参数的 Match、Trend、Bias、Bias % 按当前开关显示；图块可通过标题条拖动重排或上下堆放，分隔条可调整宽度。Trend 右上角的 **Card** 可在原始 PMISH 与补偿值间切换。拖动参数卡标题可以调整整个参数模块顺序。输入、映射和结果区之间的分隔线可以拖动；首次分析后，有效的 Reference、当前 Raw Data 或 Parameter mapping 修改会自动更新分析，输入暂时无效时保留上一幅有效结果并提示。
 
 顶部右侧还提供 **Open Correlation and Trend**：它直接读取当前模式的 Reference 与 Raw Data，分别显示在两个数据页。Raw Data 保留全部原始列；Ref Data 用 parameter mapping 的参数名显示量测值，并把 Wafer ID、Lot ID、PAD Name 与 Die Seq 按行对齐 Raw Data。Correlation 只在 Reference 内部或 Raw Data 内部拟合，不做跨来源 correlation；所有 Reference 图先显示并使用橙色，随后是蓝色 Raw Data 图。Trend 使用相同的来源顺序与配色。
 
@@ -244,7 +314,7 @@ Mark2 空白分隔列右侧的自定义表头单独存放，不追加到 Raw Dat
 
 - **KLA / NOVA**：三个窗口可以同时打开，**Wafer Map / Radius** 与 **Correlation and Trend** 的 Data 会跟着 Match Workbook 的 Reference / Raw Data 同步刷新（Map 由 Raw Data 经 Card 推导，Correlation 直接读取 Ref/Raw）；一旦你在其中某个窗口里改过表格，该阶段就以你的修改为准，不再被覆盖。
 - **Dynamic 在任何模式下都是独立数据**：Preview 与 Final 打开时都只恢复它自己保存的 Dynamic 表（工作簿里没有就开空白），不会复制 Match Workbook 的 Raw/Map 数据，也不跟随它刷新；之后完全由你在 Dynamic 窗口里编辑，保存时按自己的表快照写回。
-- **TEM**：Map/Radius 也是 TEM 自己的独立表（Raw Data 变化时不会被刷新）；只有 **Correlation and Trend** 会跟随 Match Workbook 的 Ref / Raw 刷新。三个窗口可以同时打开，但**每个按钮最多一个窗口**——重复点同一个按钮不会开出第二个，而是把已有窗口带到前面并刷新它的数据。
+- **TEM**：Map/Radius 也是 TEM 自己的独立表（Raw Data 变化时不会被刷新）；只有 **Correlation and Trend** 会跟随 Match Workbook 的 Ref / Raw 刷新。三个工具可以同时打开，也可通过各自菜单新建多个命名窗口；重复选择同一个已命名入口会激活已有窗口，不创建重复实例。
 
 这种刷新**只换数据**：无论是改 Raw Data、改 Reference，还是改 Parameter mapping，子窗口都保持原样——
 
@@ -318,31 +388,59 @@ Dynamic 用于同一 wafer 上若干 Die 的重复测试。导入数据后，软
 基本流程如下：
 
 1. 在 Data 中勾选测量条目和参数。
-2. 切换到 **Wafer Maps**，确认 X、Y 坐标列。
+2. 切换到 **Wafer Maps**，展开 **Plot settings → Surface & coordinates**，确认 X、Y 坐标列及插值算法。
 3. 在方框阵列中拖动选择要绘制的组合。Ctrl 用于增减选择，Shift 用于扩选，**All** 和 **None** 可以全选或清空。
 4. 点击 **Draw selected**。只有选中的组合会参与计算，画布也只保留实际用到的行和列。
 
 Wafer Maps 成功绘制一次后会记住实际绘制的方框。此后**只有数值本身变化**时（粘贴、打开、单元格编辑）才会用新数据自动重绘并继续显示图，不再跳回方框选择页；如果 wafer 身份全部变化，则把上次绘制的参数应用到新的 wafer。只要方框选择或 Data 里的 Wafer/Parameters 勾选发生变化（增加或减少参数、增删测量条目），都不会自动重绘：页面回到方框选择页，需要重新选择组合并点击 **Draw selected** 才会绘制。这样参数一变就不会再拿旧方框直接出图。Radius Plot 独立记忆自己的上次方框，并采用同样的规则。
 
-从 Match Workbook 打开的 Wafer Map / Radius 与 Dynamic，Data 页的 Parameters 卡片里多一个 **Card** 勾选框：**默认不勾**，表格保持你载入/粘贴的原始数值；勾上后，`parameter mapping` 里那些参数会按各自的 Card（`slope × value + intercept`）参与绘图与统计。表格内容不会被改写，取消勾选即回到原始值。没从 Match Workbook 打开的独立窗口没有 Card 可套，该勾选框保持禁用。
+从 Match Workbook 打开的 Wafer Map / Radius 与 Dynamic，Data 页的 Parameters 卡片里多一个 **Card** 勾选框：**默认不勾**，表格保持你载入/粘贴的原始数值；勾上后，`parameter mapping` 里那些参数会按各自的 Card（`slope × value + intercept`）参与绘图与统计。Type2 Preview 已启用 By Mark2 Offset 且记录能够关联对应标签时，还会叠加该参数的标签 Offset；不能关联的独立数据不凭空绑定标签。表格内容不会被改写，取消勾选即回到原始值。没从 Match Workbook 打开的独立窗口没有 Card 可套，该勾选框保持禁用。
 
 坐标列优先匹配 `X(mm) / Y(mm)`，其次是 FIELD X/Y 和 X/Y，也可以手动指定。阵列中的行对应测量条目，列对应参数。同一个 Wafer ID 下，不同 PAD Name 会作为不同条目。
 
-每张图显示插值曲面、原始测点、点值、坐标轴和 Min/Max/Mean，不在阵列底部重复显示 RBF、边缘扩展或晶圆尺寸说明。默认色阶为 Turbo，也可以选择 Viridis、Plasma、Jet、Coolwarm 或 Spectral。**Colors** 两端的手柄用于裁剪调色板范围；拖动时只更新颜色，不重新计算 RBF。**Opacity** 只改变填色透明度，等值线和测点保持实心。
+### 收纳式绘图设置
 
-**Point values**、**Measurement points**、**Contour lines**、**Point outline** 和 **Scale bar** 可以单独开关。程序会复用已有插值结果，因此切换这些显示项不会改变当前缩放或滚动位置。在 18 张图的测试数据上，叠加层更新约为 0.05 秒；原来的完整重绘约为 1.2 秒。
+**Plot settings** 默认收起，点击可展开或收起整块设置，给下方地图腾出空间；**Select maps / Draw selected / Export… / Copy PNG / View** 和分页控件始终保留在外侧。设置区分为四页：
 
-每张图默认使用独立色阶。需要比较不同测量条目的绝对数值时，打开 **Shared scale / parameter**，让同一参数共用色阶。
+| 设置页 | 内容 |
+| --- | --- |
+| **Surface & coordinates** | X／Y 列、Diameter、独立的 Interpolation 选择、Fill edge、Shared scale / parameter。 |
+| **Fill & contours** | 连续／分层填色、层级数量、配色与色带范围、填色透明度、等高线及色条开关、线宽／透明度／颜色。 |
+| **Measurement points** | 测点及点值开关、黑色／红色／按数值着色、点大小与透明度、点值小数位、描边及其宽度／颜色。 |
+| **Layout & statistics** | 字体、导出分辨率、晶圆边界样式、坐标网格、统计项目和显示位置。 |
+
+插值算法与填色方式独立，可以任意搭配：
+
+- **RBF**：默认算法，使用薄板样条；支持现有插值平滑及 **Fill edge**。边缘补齐用外侧测点的径向镜像样本估计未测区域，该区域不是实测数据；关闭后测点凸包外留白。RBF 插值结果限制在实测 Min／Max 范围内。
+- **Cubic**：使用 cubic 插值，不外推，测点凸包外留白。选择后 **Fill edge** 禁用，切回 RBF 后恢复该选项；RBF 的平滑参数不作用于 Cubic。Cubic 的曲面可能在测点之间出现超出原始范围的值，颜色按当前色阶显示，源测量值不变。
+- **Continuous / Contour bands**：分别为连续渐变和分层等高填色；**Levels** 可设 5–30。层级数独立于是否显示 **Contour lines**，线宽、透明度和 **Contrast / Match palette** 也可单独设置。
+
+默认配色为 Turbo，可选择 Rainbow、Viridis、Plasma、Jet、Coolwarm 等。**Soft colors / Original colors** 选择柔和提亮或原始色带，切到 Original colors 时恢复完整色带；**Color range** 两端手柄用于裁剪范围。**Fill opacity** 只改变填色和色条透明度，线及测点使用各自的透明度。按数值着色的测点与填色使用同一套色阶，避免同值异色。
+
+每张图默认使用独立色阶。打开 **Shared scale / parameter** 后，同一绘图页内的同一参数共用色阶；逐张导出全部已选地图时仍沿用各分页的色阶规则。
 
 **Diameter** 设为 Auto 时，X(mm)/Y(mm) 坐标会识别 100、200 或 300 mm 标准晶圆。300 mm 晶圆的坐标范围固定为 -150 到 150 mm。其他坐标类型按数据范围估算，也可以手动输入直径。
 
-**Fill edge** 用外侧测点的径向镜像样本估计凸包之外的区域。该区域不是实测数据。关闭后，凸包外保持空白；开启后，结果仍限制在实测 Min/Max 范围内。
+统计信息可选择 **Min / Max / Mean**、**Min / Max / Range / STD** 或 **Hidden**，并选择 **Above map / Below map**。统计使用实际测量值，不使用插值网格；这里的 STD 为总体标准差（`ddof=0`），与 Single-wafer metrics 中的样本标准差口径不同。**Boundary** 可选 Solid／Dashed／Hidden，隐藏轮廓线不改变数据和圆形显示范围。
+
+配色、测点、等高线和统计等外观变化复用已准备的曲面；切换算法或边缘补齐需要重新计算。设置与展开状态随工作簿保存，旧文件缺少新设置时恢复原有 RBF／连续填色默认样式；**Value decimals** 继续使用全局点值小数位设置。在 18 张图的历史测试数据上，叠加层更新约为 0.05 秒；原来的完整重绘约为 1.2 秒，此记录不代表全部新增设置组合的耗时。
 
 Wafer Map 和 Radius 的屏幕图使用 PyQtGraph，图内不缩放、平移或点选；窗口仍可调整大小。**View** 支持适宽和 1% 到 300% 整页缩放。普通滚轮纵向滚动，Shift+滚轮横向滚动，Ctrl+滚轮按指针位置缩放整个拼图。**Resolution** 提供 Standard、High 和 Ultra，分别对应 200、300 和 400 dpi 的 Matplotlib PNG 输出。图像过大时，复制和导出会自动降低 DPI，避免耗尽剪贴板或内存。
 
-**Export…** 支持 PNG、SVG 和 PDF。SVG/PDF 中的坐标轴、标题、等值线、测点和 colorbar 刻度保持矢量；插值色面作为图像层嵌入。**Copy PNG** 会复制整个阵列，包括当前滚动区域之外的内容。
+### 整图与逐张图片导出
 
-同一测量条目中，只要坐标一致，多个参数会共用一次 RBF 矩阵求解。显示网格按图数自动调整：不超过 12 张时使用 400 × 400，不超过 48 张时使用 300 × 300，更大的阵列使用 200 × 200。插值平滑可以在 Settings 中选择 Off、Light、Medium 或 Strong。
+等待绘图和样式更新完成后，**Export…** 提供两个入口：
+
+- **Export grid…**：将当前页的整张地图阵列保存为 PNG、SVG 或 PDF。
+- **Export individual maps…**：选择 **Current page** 或 **All selected maps（all pages）**，再选择 PNG／SVG／PDF 和输出文件夹。每张图独立排版，包含标题、坐标轴、色条及当前启用的统计信息，沿用当前算法、点样式、配色、字体和导出分辨率。
+
+逐图文件名为 **`Wafer_参数.扩展名`**，例如 `C138_HIGH.png`。使用原始表中的 Wafer ID，而不是内部的测量分组键，保留 ID 的前导零。批次中同名的 wafer／参数会优先追加 LOT／PAD 信息；仍无法区分或目标目录已有同名文件时，依次追加 **`_1`、`_2`、`_3`**。文件名中的非法字符会替换，过长部分会截短，原有文件不会被覆盖。
+
+当前页直接复用已计算的曲面；其他分页按批次后台准备数据，逐图绘制与写出之间让界面处理事件。导出窗口显示进度，可点击 **Cancel**；取消后保留已经成功导出的图片，停止后续导出。无法绘制或写出的图会列入失败明细，其余图继续处理。导出不会切换当前地图页，也不改变选图、缩放、滚动或源数据。
+
+SVG／PDF 中的坐标轴、标题、等值线、测点和色条刻度保持矢量；连续渐变的色面作为图像层嵌入，分层填色使用等高区域。**Copy PNG** 仍复制当前页整张阵列，包括当前滚动区域之外的内容。
+
+同一测量条目中，只要坐标一致，RBF 模式下多个参数会共用一次矩阵求解。显示网格按图数自动调整：不超过 12 张时使用 400 × 400，不超过 48 张时使用 300 × 300，更大的阵列使用 200 × 200。RBF 插值平滑可以在 Settings 中选择 Off、Light、Medium 或 Strong。
 
 ## Radius Plot
 
@@ -409,6 +507,11 @@ metrology_app/             应用主包
   module_registry.py       工具注册信息和延迟创建工厂
   matching/                Card 拟合、按参数惰性结果和 WKB 存储
   matching_window.py       Reference-first 工作流、结果图和导出
+  card_source.py           Preview／Final Card 来源、手动系数及 Mark2 标签关联
+  card_source_ui.py        Card setting、手动系数和 Offset 表格
+  wafer_id_mapping.py      八列身份映射及两列 Wafer ID 列表展开
+  wafer_id_mapping_ui.py   Paste Wafer ID List 对话框
+  ref_export.py            按 Raw 顺序导出原始或减 Offset 的 REF
   dynamic.py               Dynamic Cycle 推断、透视表和样本 3σ
   dynamic_window.py        Dynamic 的 Data + analysis 窗口
   dynamic_page.py          Dynamic pivot 表和 3σ 柱图
@@ -426,6 +529,11 @@ metrology_app/             应用主包
   spectra_map.py           按 Wafer 分页的可点击测量点图
   plot.py                  单张 Wafer Map 插值和绘制
   array_plot.py            阵列数据准备、检查和布局
+  wafer_graphics.py        屏幕地图、分层填色、测点和统计绘制
+  map_style.py             可序列化的地图设置字段
+  wafer_map_controls.py    可展开／收起的地图设置区
+  wafer_map_export.py      逐图准备、命名、防覆盖和图片写出
+  wafer_map_export_ui.py   逐图导出选项、进度及取消
   map_selector.py          方框选择
   plot_page.py             Wafer Map 绘图区、后台插值和导出
   radius_page.py           Signed radius 绘图
@@ -442,6 +550,8 @@ tests/                     单元测试和 Qt 回归测试
 
 ## 验证
 
+现有全量测试仍以前一版本的测试为基础，尚未针对当前源码的全部新增功能和界面变化统一更新；下述覆盖说明及历史结果仅供参考。
+
 KLA/NOVA 的 TestFlag、可命名测头、可选自定义 Mark 分类、三表筛选及分组 Match/Trend 用法见 [分组分析说明](docs/plans/match-measurement-groups.md)。
 
 在项目目录运行：
@@ -452,4 +562,4 @@ conda run -n metrology-workspace python run_tests.py
 
 测试覆盖数据识别、编辑操作、插值、绘图、导出、窗口行为、Correlation/Trend 交互以及 Card Matching/WKB 工作流。`run_tests.py` 使用 scratch 设置与 recovery，避免覆盖用户的主题和 Open Recent 列表。开发过程中生成的截图和临时视觉检查文件不纳入项目。
 
-当前开发状态和 Skill 使用约定见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+历史开发背景和 Skill 使用约定见 [docs/HANDOFF.md](docs/HANDOFF.md)；该交接文档尚未同步本轮新增功能，当前源码操作说明以本文为准。

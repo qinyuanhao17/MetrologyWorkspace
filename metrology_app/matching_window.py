@@ -80,7 +80,7 @@ from .match_group_ui import CombinedGroupDialog, GroupControls, GroupPlotPage, P
 from .data_selection import DataSelectionDialog
 from .plotting import InteractivePlotWidget, place_legend_above_frame
 from .plotting.sequence_axis import SpanLabelAxis, space_wafer_plot
-from .plotting.wafer_metrics import WaferMetricPlot
+from .plotting.wafer_metrics import MetricPlotSettingsLink, WaferMetricPlot
 from .wafer_metrics import DEFAULT_METRIC_PLOTS, METRIC_PLOTS
 from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_statistics
 from .plotting.identity_labels import plot_label_options
@@ -6576,6 +6576,8 @@ class MatchingWindow(QMainWindow):
         group["wafer_popouts"][key] = (dialog, plot)
         dialog.finished.connect(lambda _result: group["wafer_popouts"].pop(key, None))
         self._update_wafer_metric_plot(group, key, plot)
+        plot._settings_link = MetricPlotSettingsLink(group[key], plot)
+        dialog.finished.connect(plot._settings_link.close)
         fit_window_to_screen(dialog, (960, 620), minimum=(420, 280))
         dialog.show()
 

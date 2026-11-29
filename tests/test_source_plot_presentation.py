@@ -18,6 +18,39 @@ APP = QApplication.instance() or QApplication([])
 
 
 class SourcePlotPresentationTests(unittest.TestCase):
+    def test_disabling_y_si_prefix_clears_existing_scale_on_repeated_updates(self):
+        widget = InteractivePlotWidget()
+        self.addCleanup(widget.deleteLater)
+        for name in ("left", "right"):
+            with self.subTest(axis=name):
+                axis = widget.getAxis(name)
+                axis.setLabel("Measurement", units="V")
+                axis.setRange(.04, .06)
+                axis.enableAutoSIPrefix(True)
+                self.assertEqual(axis.autoSIPrefixScale, 1000)
+                self.assertEqual(axis.labelUnitPrefix, "m")
+                for _ in range(3):
+                    axis.enableAutoSIPrefix(False)
+                    axis.updateAutoSIPrefix()
+                    self.assertEqual(axis.autoSIPrefixScale, 1)
+                    self.assertEqual(axis.labelUnitPrefix, "")
+                    self.assertEqual(axis.tickStrings([.05], axis.autoSIPrefixScale * axis.scale, .01),
+                                     ["0.05"])
+                axis.enableAutoSIPrefix(True)
+                self.assertEqual(axis.autoSIPrefixScale, 1000)
+                self.assertEqual(axis.labelUnitPrefix, "m")
+
+    def test_plain_y_axis_can_switch_to_logarithmic_ticks(self):
+        widget = InteractivePlotWidget()
+        self.addCleanup(widget.deleteLater)
+        plain_y_axes(widget)
+        widget.getPlotItem().ctrl.logYCheck.setChecked(True)
+        axis = widget.getAxis("left")
+        self.assertEqual(axis.tickStrings([0, 1, 2], 1, None), axis.logTickStrings([0, 1, 2], 1, None))
+        self.assertEqual(axis.tickStrings([0, 1], 1, 1), axis.logTickStrings([0, 1], 1, 1))
+        widget.getPlotItem().ctrl.logYCheck.setChecked(False)
+        self.assertEqual(axis.tickStrings([.05, .06], 1, .01), ["0.05", "0.06"])
+
     def test_plain_y_tick_format_preserves_small_large_and_negative_values(self):
         widget = InteractivePlotWidget()
         self.addCleanup(widget.deleteLater)
