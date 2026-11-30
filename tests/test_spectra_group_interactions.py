@@ -216,6 +216,55 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(levels.currentData(), 1)
         self.assertEqual([curve.key.category_value for curve in panel.groups], ["DOE"])
 
+    def test_clicking_a_folder_or_group_legend_selects_its_checked_spectra(self):
+        from dataclasses import replace
+        from pathlib import Path, PureWindowsPath
+
+        viewer, _ = self.viewer()
+        sources = tuple(replace(make_spectrum(die), path=Path(f"C:/batch/{folder}/{die}.sme"))
+                        for die, folder in enumerate(("First", "First", "Second", "First"), start=1))
+        first, second, other, unchecked = sources
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.set_spectrum_checks({unchecked.key: False})
+        marks = viewer.group_options
+        marks.add_named_mark({first.key, second.key, unchecked.key}, "DOE")
+        marks.add_named_mark({first.key}, "POR", append=True)
+        marks.add_named_mark({second.key}, "POR-", append=True)
+        viewer.show()
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        legend = viewer.legends["NCS"]
+
+        for mode, category in (("folder", str(PureWindowsPath("C:/batch/First"))), ("group", "DOE")):
+            with self.subTest(mode=mode):
+                viewer.set_color_mode(mode)
+                if mode == "group":
+                    levels = viewer.group_color_level_combo
+                    levels.setCurrentIndex(levels.findData(1))
+                viewer.select_spectrum_keys({other.key})
+                item = next(legend.item(i) for i in range(legend.count())
+                            if legend.item(i).data(Qt.ItemDataRole.UserRole).category_value == category)
+                legend.scrollToItem(item)
+                APP.processEvents()
+                QTest.mouseClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                 pos=legend.visualItemRect(item).center())
+                selected = {first.key, second.key}
+                self.assertEqual(panel.selected_keys, selected)
+                self.assertEqual(floating.panel.selected_keys, selected)
+                self.assertCountEqual(viewer.tree.selectedItems(), [viewer.spectrum_items[key] for key in selected])
+                self.assertTrue(item.isSelected())
+                self.assertTrue(item.font().bold())
+                self.assertEqual({source.key for source in viewer.checked_spectra()}, selected | {other.key})
+                key = item.data(Qt.ItemDataRole.UserRole)
+                self.assertFalse(viewer.channel_hidden(key))
+                QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                  pos=legend.visualItemRect(item).center())
+                self.assertTrue(viewer.channel_hidden(key))
+                QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                  pos=legend.visualItemRect(item).center())
+                self.assertFalse(viewer.channel_hidden(key))
+
     def test_die_map_menu_and_flag_entry_obey_configured_values(self):
         viewer, sources = self.viewer()
         viewer.select_spectrum_keys({sources[0].key})

@@ -685,7 +685,9 @@ class SpectraViewerWindow(QMainWindow):
             legend.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             legend.setSpacing(1)
             legend.setMinimumHeight(32)
-            legend.setToolTip("Scroll to browse channels. Double-click to hide or restore a channel. Right-click for Select Wafer, Select Channel, Show All or Hide All.")
+            legend.setToolTip("Click to select spectra. Double-click to hide or restore curves. "
+                              "Right-click for Select Wafer, Select Channel, Show All or Hide All.")
+            legend.itemClicked.connect(self._legend_clicked)
             legend.itemDoubleClicked.connect(self._legend_double_clicked)
             section.addWidget(legend, 1)
             legend_row.addWidget(section_widget)
@@ -2089,7 +2091,8 @@ class SpectraViewerWindow(QMainWindow):
             info = f"{self._analysis_mode}:{angle}:{label}"
             if item.data(Qt.ItemDataRole.UserRole + 2) != info:
                 item.setToolTip(
-                f"{label}\nDouble-click to hide or restore this wafer/channel in all plots.\n"
+                    f"{label}\nClick to select the checked spectra in this entry.\n"
+                    "Double-click to hide or restore these curves in all plots.\n"
                 f"Source: {key.spectrum_key or ' · '.join((key.wafer, key.lot, key.pad))}\n"
                 f"Angle 2: {angle}\n"
                 + ("3σ = 3 × sample SD (n−1), per Wafer/channel; n ≥ 2 at each exact wavelength."
@@ -2406,6 +2409,10 @@ class SpectraViewerWindow(QMainWindow):
             if source in self._pending_plot_updates:
                 continue
             window.sync_from(source)
+
+    def _legend_clicked(self, item: QListWidgetItem):
+        key = item.data(Qt.ItemDataRole.UserRole)
+        self.select_spectrum_keys(self._checked_keys.intersection(self._color_members.get(key, ())))
 
     def _legend_double_clicked(self, item: QListWidgetItem):
         key = item.data(Qt.ItemDataRole.UserRole)

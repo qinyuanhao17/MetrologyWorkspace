@@ -357,6 +357,12 @@ Feature: Review spectral measurements by wafer
       When the engineer clears the spectrum selection
       Then the legend highlights are also cleared
 
+    Scenario: Select spectra from a legend entry
+      Given the plot legend groups checked spectra by Folder or Group
+      When the engineer clicks a legend entry
+      Then its checked spectra are selected in the tree, main plots and floating plots
+      And the spectrum checks and curve visibility stay unchanged
+
     Scenario: Resize the plot layout
       Given several spectral plots are visible
       When the engineer drags a plot boundary
