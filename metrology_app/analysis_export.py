@@ -199,6 +199,7 @@ def plot_figure(plot):
     axis = figure.subplots()
     second_axes = {}
     values_by_axis = {}
+    y_limits = plot.get("y_limits")
     for index, series in enumerate(plot["series"]):
         color = "#" + _series_color(series, index)
         target = axis
@@ -219,7 +220,8 @@ def plot_figure(plot):
             target.bar(np.arange(len(data)) + (index - (count - 1) / 2) * .8 / count,
                        data["Y"], label=series["name"], color=color, width=.8 / count)
             target.set_xticks(np.arange(len(data)), data["X"].astype(str))
-            target.set_ylim(bottom=0)
+            if y_limits is None:
+                target.set_ylim(bottom=0)
         elif series.get("line", True):
             trend = plot.get("sheet") != "Correlation"
             target.plot(x, data["Y"],
@@ -234,7 +236,9 @@ def plot_figure(plot):
             target.scatter(x, data["Y"], s=25, color=color, edgecolors="none", label=series["name"])
     style_plot_axis(axis, title=plot["title"], xlabel=plot["x"], ylabel=plot["y"])
     for target, values in values_by_axis.items():
-        plot_axis_limits(target, values, bars=plot.get("kind") == "bar")
+        plot_axis_limits(target, values, bars=plot.get("kind") == "bar" and y_limits is None)
+        if target is axis and y_limits is not None:
+            target.set_ylim(*y_limits)
         if target is not axis:
             target.ticklabel_format(axis="y", style="plain", useOffset=False)
             target.tick_params(labelsize=10, colors="#334155")
@@ -310,6 +314,7 @@ def append_report(book, used, report, *, native=True, images=None, prefix=""):
         sheet.cell(row=start + 1, column=1, value=plot.get("notes", ""))
         chart = BarChart() if plot.get("kind") == "bar" else ScatterChart()
         chart.title, chart.x_axis.title, chart.y_axis.title = plot["title"], plot["x"], plot["y"]
+        y_limits = plot.get("y_limits")
         chart.width, chart.height = (MATCH_WIDTH_CM if title == "Correlation" else TREND_WIDTH_CM), PANEL_HEIGHT_CM
         row = start + 3
         secondary_axes = {}
@@ -362,7 +367,10 @@ def append_report(book, used, report, *, native=True, images=None, prefix=""):
             # Excel paints later series above earlier ones. Only the drawing
             # order changes; the detached source tables retain their row order.
             target.series.sort(key=lambda item: id(item) in reference_series)
-            chart_limits(target, values, bars=plot.get("kind") == "bar")
+            chart_limits(target, values, bars=plot.get("kind") == "bar" and y_limits is None)
+        if y_limits is not None:
+            chart.y_axis.scaling.min, chart.y_axis.scaling.max = y_limits
+            chart.x_axis.crosses = "min"
         if plot.get("kind") != "bar" and plot["series"]:
             chart_limits(chart, values_by_chart.get(chart, []),
                          _plotted_positions(plot))

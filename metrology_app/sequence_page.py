@@ -84,7 +84,7 @@ def find_column(frame, aliases):
 
 
 def format_die(value):
-    return f"{value:g}" if np.isfinite(value) else ""
+    return np.format_float_positional(value, trim="-") if np.isfinite(value) else ""
 
 
 def tick_spacing(extent, panel_pixels):

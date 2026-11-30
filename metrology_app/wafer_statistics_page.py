@@ -1,4 +1,4 @@
-"""Wafer-level Mean and Sigma bar charts for Correlation and Trend."""
+"""Wafer-level Mean and Sigma charts for Correlation and Trend."""
 from html import escape
 from math import ceil
 
@@ -8,15 +8,18 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFontMetrics
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
-from .appearance import panel_title_label
+from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE, panel_title_label
+from .measurements import wafer_identity_labels
 from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
-from .plotting.annotations import plain_matplotlib_y, plain_y_axes, set_plot_statistics
+from .plotting.annotations import attach_point_hover, plain_matplotlib_y, plain_y_axes, set_plot_statistics
 from .sequence_page import COMPARE_CONTROL_WIDTH, LINE_COLOR, SequencePage
-from .trend import overlay_spec
+from .trend import (
+    DEFAULT_WAFER_STATISTICS_PLOT_TYPE, ZOOMED_Y_AXIS_SUFFIX, overlay_spec, wafer_bar_zoom_range,
+)
 
 
 class WaferStatisticsPage(SequencePage):
-    """Wafer Mean/Sigma bar rows plus one pairwise Bias row per comparison."""
+    """Wafer Mean/Sigma rows plus one pairwise Bias row per comparison."""
 
     STATISTICS = (("mean", "Wafer Mean"), ("sigma", "Wafer Sigma"))
     BAR_WIDTH = .18
@@ -26,6 +29,8 @@ class WaferStatisticsPage(SequencePage):
     BIAS_COLOR = "#6b7280"
 
     def __init__(self):
+        self.plot_type = DEFAULT_WAFER_STATISTICS_PLOT_TYPE
+        self.zoom_bar_y_axis = False
         super().__init__(defer_initial_input=True)
         self.setObjectName("waferStatisticsPage")
         self.select_button.setToolTip("Select parameters whose wafer statistics should be drawn")
@@ -34,13 +39,29 @@ class WaferStatisticsPage(SequencePage):
         self.columns.setFixedWidth(54)
         self.columns.setEnabled(False)
         self.expand_wafer_ids.setToolTip(
-            "Increase horizontal spacing when many wafers produce crowded bar labels."
+            "Increase horizontal spacing when many wafers produce crowded labels."
         )
+
+    def set_plot_type(self, plot_type, *, redraw=True):
+        if self.plot_type != plot_type:
+            self.plot_type = plot_type
+            self._export_dirty = True
+            if redraw and (self.ready or self.background_render_pending):
+                self.draw_plot()
+
     def set_identity_labels(self, options):
         if self.identity_labels != options:
             self.identity_labels = dict(options)
             if self.ready:
                 self.draw_plot()
+
+    def set_zoom_bar_y_axis(self, enabled, *, redraw=True):
+        if self.zoom_bar_y_axis != enabled:
+            self.zoom_bar_y_axis = enabled
+            if self.plot_type == "bar":
+                self._export_dirty = True
+                if redraw and (self.ready or self.background_render_pending):
+                    self.draw_plot()
 
     def _panel_specs(self, metrics, groups):
         base = super()._panel_specs(metrics, groups)
@@ -120,11 +141,10 @@ class WaferStatisticsPage(SequencePage):
         labels = []
         primary_groups, comparison_groups = [], [[] for _ in comparisons]
         for key in keys:
-            group = primary_by_span.get(key)
-            if group is None:
-                group = next((mapping[key] for _source, _name, mapping in comparisons if key in mapping), None)
+            primary_group = primary_by_span.get(key)
+            group = primary_group or next(mapping[key] for _, _, mapping in comparisons if key in mapping)
             labels.append(self._category_label(group))
-            primary_groups.append(group)
+            primary_groups.append(primary_group)
             for target, (_source, _name, mapping) in zip(comparison_groups, comparisons):
                 target.append(mapping.get(key))
         return labels, primary_groups, comparison_groups
@@ -150,8 +170,14 @@ class WaferStatisticsPage(SequencePage):
                   for i, group in enumerate(primary)]
         pairs = [(group, (position - .5, position + .5)) for position, group in zip(x, groups)
                  if group is not None]
-        if not self.selection.get("show_group_labels") or not pairs:
+        if not pairs:
             return [], [], []
+        if not self.selection.get("show_group_labels"):
+            labels = wafer_identity_labels(
+                self.frame, [group["source_positions"] for group, _ in pairs], self.wafer_column,
+                show_pad=self.identity_labels["pad"], show_lot=self.identity_labels["lot"])
+            return [(start, end, label or self._category_label(group))
+                    for (group, (start, end)), label in zip(pairs, labels)], [], []
         bases = []
         for group, (start, end) in pairs:
             label = group["group_label"]
@@ -270,6 +296,7 @@ class WaferStatisticsPage(SequencePage):
         widget._statistic_bars = []
         all_statistics = []
         secondary_views = []
+        by_view = {}
         for definition, offset in zip(bar_definitions, offsets):
             values = definition["values"]
             color = definition["color"]
@@ -291,20 +318,25 @@ class WaferStatisticsPage(SequencePage):
                     color,
                 )
                 secondary_views.append(target)
-            bar = pg.BarGraphItem(
-                x=x + offset,
-                height=np.nan_to_num(values, nan=0.0),
-                width=self.BAR_WIDTH,
-                brush=pg.mkBrush(color),
-                pen=pg.mkPen(color),
-            )
-            target.addItem(bar)
-            widget.set_point_rows(bar, definition["rows"])
-            bar._statistic_bases = np.asarray(x, dtype=float)
-            bar._statistic_offset = float(offset)
-            widget._statistic_bars.append(bar)
-            legend.addItem(bar, series_label)
+            if self.plot_type == "line":
+                item = pg.PlotDataItem(x, values, connect="finite", pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
+                                       symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None)
+                target.addItem(item)
+                attach_point_hover(item, labels,
+                                   tip=lambda _x, value, wafer: f"{wafer}\nValue: {value:.12g}")
+                widget.set_point_rows(item.scatter, definition["rows"])
+            else:
+                item = pg.BarGraphItem(x=x + offset, height=np.nan_to_num(values, nan=0.0),
+                                       width=self.BAR_WIDTH, brush=pg.mkBrush(color), pen=pg.mkPen(color))
+                target.addItem(item)
+                widget.set_point_rows(item, definition["rows"])
+                item._statistic_bases = x
+                item._statistic_offset = float(offset)
+                widget._statistic_bars.append(item)
+            legend.addItem(item, series_label)
             all_statistics.append((series_label, values))
+            view = widget.getViewBox() if target is plot else target
+            by_view.setdefault(view, []).append(values)
             zero = pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen(
                 color, width=1, style=Qt.PenStyle.DotLine))
             target.addItem(zero, ignoreBounds=True)
@@ -325,20 +357,30 @@ class WaferStatisticsPage(SequencePage):
         view.setMouseMode(pg.ViewBox.RectMode)
         view.setXRange(.4, len(labels) + .6, padding=0)
         view.enableAutoRange(axis=pg.ViewBox.YAxis)
-        view.sigResized.connect(lambda *_args, target=widget: self._sync_statistic_bar_geometry(target))
-        view.sigXRangeChanged.connect(lambda *_args, target=widget: self._sync_statistic_bar_geometry(target))
+        if widget._statistic_bars:
+            view.sigResized.connect(lambda *_args, target=widget: self._sync_statistic_bar_geometry(target))
+            view.sigXRangeChanged.connect(lambda *_args, target=widget: self._sync_statistic_bar_geometry(target))
         for secondary in secondary_views:
             secondary.setMouseMode(pg.ViewBox.RectMode)
             secondary.setXLink(view)
             secondary.enableAutoRange(axis=pg.ViewBox.YAxis)
+        if widget._statistic_bars and self.zoom_bar_y_axis and plot_kind != "bias":
+            for target, axis in zip((view, *secondary_views), (left, *widget.secondary_axes)):
+                limits = wafer_bar_zoom_range(by_view[target])
+                if limits is not None:
+                    axis.setLabel(axis.labelText + ZOOMED_Y_AXIS_SUFFIX)
+                    axis.value_decimals = None
+                    target.setLimits(yMin=limits[0], yMax=limits[1])
+                    target.setYRange(*limits, padding=0)
         widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         grid.add_panel(container)
         self.plot_widgets.append(widget)
         self.panel_hosts.append(container)
-        timer = QTimer(widget, interval=0, singleShot=True)
-        timer.timeout.connect(lambda target=widget: self._sync_statistic_bar_geometry(target))
-        timer.start()
-        widget._bar_sync_timer = timer
+        if widget._statistic_bars:
+            timer = QTimer(widget, interval=0, singleShot=True)
+            timer.timeout.connect(lambda target=widget: self._sync_statistic_bar_geometry(target))
+            timer.start()
+            widget._bar_sync_timer = timer
 
     def _sync_statistic_bar_geometry(self, widget):
         """Keep bar width and centre spacing fixed in screen pixels."""
@@ -389,11 +431,14 @@ class WaferStatisticsPage(SequencePage):
         from .analysis_export import _series
 
         plots = []
+        lines = self.plot_type == "line"
         groups = self.view_groups or self.groups
         for panel in self.display_panel_specs():
             metric, source, statistic = panel["metric"], panel["source"], panel["statistic"]
             labels, primary_groups, comparison_groups = self._aligned_panel(panel, metric, groups)
             series = []
+            x = np.arange(1, len(labels) + 1) if lines else labels
+            metadata = {"Wafer": labels} if lines else {}
             plot_kind = panel.get("plot_kind", "statistic")
             if plot_kind == "bias":
                 comparison_index = panel["comparison_index"]
@@ -409,8 +454,8 @@ class WaferStatisticsPage(SequencePage):
                 )
                 title = f"{metric} · {panel['statistic_label']} Bias"
                 series.append(dict(_series(
-                    title, labels, compare_values - primary_values,
-                    line=False, markers=False,
+                    title, x, compare_values - primary_values,
+                    line=lines, markers=lines, **metadata,
                 ), color=self.BIAS_COLOR))
                 y_column = "Bias"
             else:
@@ -433,14 +478,20 @@ class WaferStatisticsPage(SequencePage):
                 for owner, name, selected, color in candidates:
                     values = self.statistic_values(name, statistic, selected)
                     series.append(dict(_series(
-                        self._legend_label(owner, name), labels, values,
-                        line=False, markers=False,
+                        self._legend_label(owner, name), x, values,
+                        line=lines, markers=lines, **metadata,
                     ), color=color))
                 title = f"{metric} · {panel['statistic_label']}"
                 y_column = statistic.title()
             plots.append({"sheet": "Wafer Mean and Sigma", "title": title,
-                          "kind": "bar", "x": "Wafer", "y": y_column,
+                          "kind": self.plot_type, "x": "Wafer", "y": y_column,
                           "series": series})
+            if lines:
+                plots[-1]["labels"] = labels
+            elif self.zoom_bar_y_axis and plot_kind != "bias":
+                limits = wafer_bar_zoom_range([entry["data"]["Y"] for entry in series])
+                if limits is not None:
+                    plots[-1].update(y=y_column + ZOOMED_Y_AXIS_SUFFIX, y_limits=limits)
         return plots
 
     def build_export_figure(self, panels, groups):
@@ -507,6 +558,7 @@ class WaferStatisticsPage(SequencePage):
                 np.arange(len(bars)) - (len(bars) - 1) / 2
             ) * self.BAR_STEP
             handles, secondary_axes = [], []
+            by_axis = {}
             for index, ((label, values, color), offset) in enumerate(zip(bars, offsets)):
                 target = axis
                 if index > 0:
@@ -519,14 +571,24 @@ class WaferStatisticsPage(SequencePage):
                         target.set_ylabel(label, color=color, fontsize=max(7, base - 1))
                         target.tick_params(axis="y", colors=color)
                         secondary_axes.append(target)
-                handles.append(target.bar(
-                    x + offset, np.nan_to_num(values, nan=0.0),
-                    width=self.BAR_WIDTH, color=color, label=label,
-                ))
-                plain_matplotlib_y(target, self.plot_decimals)
+                if self.plot_type == "line":
+                    handle, = target.plot(x, values, color=color, label=label, marker="o",
+                                          linewidth=TREND_LINE_WIDTH, markersize=TREND_MARKER_SIZE)
+                else:
+                    handle = target.bar(x + offset, np.nan_to_num(values, nan=0.0),
+                                        width=self.BAR_WIDTH, color=color, label=label)
+                handles.append(handle)
+                by_axis.setdefault(target, []).append(values)
             max_secondary = max(max_secondary, len(secondary_axes))
             axis.set_title(title, fontsize=base + 1, fontweight="semibold")
             axis.set_ylabel(title, fontsize=max(7, base - 1))
+            zoom = self.plot_type == "bar" and self.zoom_bar_y_axis and plot_kind != "bias"
+            for target, values in by_axis.items():
+                limits = wafer_bar_zoom_range(values) if zoom else None
+                plain_matplotlib_y(target, None if limits is not None else self.plot_decimals)
+                if limits is not None:
+                    target.set_ylim(*limits)
+                    target.yaxis.label.set_text(target.get_ylabel() + ZOOMED_Y_AXIS_SUFFIX)
             axis.set_xticks([])
             axis.tick_params(axis="x", bottom=False, labelbottom=False)
             axis.grid(axis="y", color="#d6d8dc", linewidth=.7)
@@ -536,7 +598,7 @@ class WaferStatisticsPage(SequencePage):
                             ncol=min(3, len(bars)))
             spans = self._bar_caption_spans(primary_groups, comparison_groups, x)
             captions.append((axis, spans))
-            if spans[1]:
+            if any(spans):
                 axis.set_xlim(-.6, len(labels) - .4)
             for start, _, _ in spans[1][1:]:
                 axis.axvline(start, color="#000000", linestyle="--", linewidth=2, zorder=0)
@@ -544,10 +606,10 @@ class WaferStatisticsPage(SequencePage):
                 spine.set_color("#c9ccd1")
         for axis in axes.flat[len(panels):]:
             axis.set_axis_off()
-        classified = any(bases for _, (_, bases, _) in captions)
+        has_captions = any(any(layers) for _, layers in captions)
         self.figure.subplots_adjust(left=.07, right=.91 if max_secondary else .98,
-                                    top=.94, bottom=.21 if classified else .12,
-                                    hspace=.52 if classified else .34,
+                                    top=.94, bottom=.21 if has_captions else .12,
+                                    hspace=.52 if has_captions else .34,
                                     wspace=.36 if max_secondary else .2)
         for axis, layers in captions:
             offset = base + 8

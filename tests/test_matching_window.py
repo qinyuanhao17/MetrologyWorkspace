@@ -140,7 +140,8 @@ class MatchingWindowTests(unittest.TestCase):
         APP.processEvents()
         for name in ("trend", "bias", "bias-percent"):
             plot = window.plot_groups["Depth"]["plots"][name]
-            axis = plot.getAxis("bottom")
+            self.assertEqual(plot.getAxis("bottom").labelText, "Die Seq")
+            axis = plot._wafer_axis
             for limits in ((.5, count + .5), (.5, 3.5), (.5, count + .5)):
                 # Typed captions are wider; give each of the three plots room
                 # for the full metadata, while keeping the dense view narrow.
@@ -4299,7 +4300,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertFalse(plots["bias"].getAxis("left").autoSIPrefix)
         self.assertFalse(plots["bias-percent"].getAxis("left").autoSIPrefix)
         self.assertEqual(
-            plots["trend"].getAxis("bottom")._tickLevels,
+            plots["trend"]._wafer_axis._tickLevels,
             [[(1.0, "W1"), (2.0, "W2"), (3.0, "W3")]],
         )
 
@@ -5069,7 +5070,11 @@ class MatchingWindowTests(unittest.TestCase):
         self.window.run_analysis()
         workspace = self.window.open_correlation_workspace()
         menus = {action.text(): action.menu() for action in workspace.analysis_menu.actions() if action.menu()}
-        self.assertEqual(set(menus), {"Trend Y Axes", "Mean/Sigma Y Axes"})
+        self.assertEqual(set(menus), {"Wafer Mean / Sigma Plot Type", "Trend Y Axes", "Mean/Sigma Y Axes"})
+        bar, line = [action for action in menus["Wafer Mean / Sigma Plot Type"].actions()
+                     if action.actionGroup()]
+        self.assertTrue(bar.isChecked())
+        line.trigger()
         self.assertNotIn("Trend Y axes", [action.text() for action in self.window.analysis_menu.actions()])
         trend, stats = workspace.sequence_page, workspace.wafer_statistics_page
         self.assertTrue(trend.axis_mode.isHidden())
@@ -5092,6 +5097,7 @@ class MatchingWindowTests(unittest.TestCase):
                 self.assertEqual(restored.sequence_page.axis_ratio_limit(), 2.75)
                 self.assertEqual(restored.wafer_statistics_page.axis_mode_value(), "dual")
                 self.assertEqual(restored.wafer_statistics_page.axis_ratio_limit(), 4.125)
+                self.assertEqual(restored.wafer_statistics_page.plot_type, "line")
                 self.assertEqual(restored.plot_decimal_places.value(), 4)
                 reopened._close_stage_windows()
             finally:
@@ -5108,7 +5114,7 @@ class MatchingWindowTests(unittest.TestCase):
             self.assertEqual(workspace.plot_decimal_places.value(), 3)
             self.assertEqual(
                 [action.text() for action in workspace.analysis_menu.actions() if action.menu()],
-                ["Trend Y Axes", "Mean/Sigma Y Axes"],
+                ["Wafer Mean / Sigma Plot Type", "Trend Y Axes", "Mean/Sigma Y Axes"],
             )
         finally:
             workspace.document.force_close = True

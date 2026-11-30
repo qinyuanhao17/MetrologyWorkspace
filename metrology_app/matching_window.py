@@ -27,7 +27,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QAction, QActionGroup, QBrush, QColor, QDrag, QKeySequence, QPainter,
-    QFontMetrics, QPalette, QPixmap, QShortcut,
+    QFontMetrics, QFontMetricsF, QPalette, QPixmap, QShortcut,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -77,7 +77,7 @@ from . import dynamic_grr
 from .analysis_windows import LABELS as WINDOW_LABELS, scope_parts, validate_windows, window_entries, window_metadata
 from .data import inspect_table, trim_trailing_blank_rows
 from .excel_export import write_workbook
-from .trend import MAGNITUDE_RATIO_LIMIT, parse_unit
+from .trend import MAGNITUDE_RATIO_LIMIT, ZOOM_BAR_Y_AXIS, parse_unit
 from .diagnostics import get_logger
 from .matching import MATCH_TYPES, MAX_ROWS, MatchWorkbook, ParameterMapping, extrema_sample_indices
 from .match_groups import copy_group_state, group_state, row_ids, stage_rows_align, trim_match_raw_tail
@@ -87,7 +87,7 @@ from .match_group_ui import (CombinedGroupDialog, GroupControls, GroupPlotPage, 
                              draw_group_trend, refresh_group_wafer_labels, set_group_axes)
 from .data_selection import DataSelectionDialog
 from .plotting import InteractivePlotWidget, place_legend_above_frame
-from .plotting.sequence_axis import SpanLabelAxis, space_wafer_plot
+from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis, space_wafer_plot
 from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_statistics
 from .plotting.identity_labels import plot_label_options
 from .settings import (
@@ -928,6 +928,7 @@ class MatchingWindow(QMainWindow):
               "group_plots": self.group_plot_page.selection_state(),
               "plot_layouts": capture(self._plot_layout_states),
               "wafer_statistics_plot_type": self.match_statistics_page.plot_type,
+              "wafer_statistics_zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
               "plot_labels": capture(self._plot_label_options),
               "filename_fields": dict(self._filename_fields),
               "raw_legend": self._raw_legend,
@@ -1052,6 +1053,9 @@ class MatchingWindow(QMainWindow):
         self._statistics_state = {tuple(key): bool(value) for key, value in snapshot.states.get("match_ui", {}).get("statistics", [])}
         self._plot_layout_states = plot_layouts
         self.set_wafer_statistics_plot_type(statistics_plot_type, refresh_identity=False)
+        self.set_wafer_statistics_zoom_bar_y_axis(
+            ui.get("wafer_statistics_zoom_bar_y_axis") is True, refresh_identity=False,
+        )
         self._single_wafer_checks = {stage: deepcopy(checks.get(stage, {})) for stage in ("preview", "final")}
         self._wafer_panel_states = {stage: deepcopy(wafer_states.get(stage, {})) for stage in ("preview", "final")}
         self._wafer_panel_choice = None
@@ -1337,6 +1341,10 @@ class MatchingWindow(QMainWindow):
             action.triggered.connect(lambda _checked, mode=plot_type: self.set_wafer_statistics_plot_type(mode))
             wafer_plot_type_menu.addAction(action)
             self.wafer_statistics_plot_actions[plot_type] = action
+        wafer_plot_type_menu.addSeparator()
+        self.wafer_statistics_zoom_action = wafer_plot_type_menu.addAction(ZOOM_BAR_Y_AXIS)
+        self.wafer_statistics_zoom_action.setCheckable(True)
+        self.wafer_statistics_zoom_action.triggered.connect(self.set_wafer_statistics_zoom_bar_y_axis)
         self.match_type_menu = self.analysis_menu.addMenu("Match Type")
         self.match_type_group = QActionGroup(self)
         self.match_type_group.setExclusive(True)
@@ -1489,9 +1497,11 @@ class MatchingWindow(QMainWindow):
                         data = result.group_series(block["parameter"], block.get("group_key", "all"), trend=True)
                         set_group_axes(plot, result, data, show_wafers=block.get("show_wafers"))
                 else:
-                    axis = plot.getAxis("bottom")
+                    axis = getattr(plot, "_wafer_axis", None)
                     if isinstance(axis, SpanLabelAxis):
-                        axis.spans = result.measurement_spans(show_pad=options["trend"]["pad"], show_lot=options["trend"]["lot"])
+                        axis.spans = result.measurement_spans(
+                            show_pad=options["trend"]["pad"], show_lot=options["trend"]["lot"],
+                            collect_wafers=result is self.result and self._trend_collects_wafers())
                         axis.setToolTip(" · ".join(label for _, _, label in axis.spans))
                         axis.refresh()
         for child in self._stage_windows:
@@ -5771,6 +5781,13 @@ class MatchingWindow(QMainWindow):
     def set_wafer_statistics_plot_type(self, plot_type, *, refresh_identity=True):
         self.match_statistics_page.set_plot_type(plot_type)
         self.wafer_statistics_plot_actions[plot_type].setChecked(True)
+        self.wafer_statistics_zoom_action.setEnabled(plot_type == "bar")
+        if refresh_identity:
+            self.document.refresh_identity()
+
+    def set_wafer_statistics_zoom_bar_y_axis(self, enabled, *, refresh_identity=True):
+        self.match_statistics_page.set_zoom_bar_y_axis(enabled)
+        self.wafer_statistics_zoom_action.setChecked(enabled)
         if refresh_identity:
             self.document.refresh_identity()
 
@@ -5886,31 +5903,13 @@ class MatchingWindow(QMainWindow):
                 collect_wafers=collect)
         except ValueError:
             measurement_spans = []
-        if measurement_spans:
-            # Reserve the same footer in every primary panel. Zooming restores
-            # Lot/PAD without shifting the frames or exposing an axis title.
-            lines = max(2, max(label.count("\n") + 1 for _, _, label in measurement_spans))
-            plots["match"].getAxis("bottom").setHeight(lines * QFontMetrics(plots["match"].font()).height() + 12)
-            spans_key = tuple(measurement_spans)
-            for name in ("trend", "bias", "bias-percent"):
-                plot = plots.get(name)
-                if plot is None:
-                    continue
-                previous = plot.getAxis("bottom")
-                signature = (spans_key, lines, plot.font().key())
-                if (isinstance(previous, SpanLabelAxis)
-                        and getattr(plot, "_span_axis_signature", None) == signature):
-                    # Same wafers and font: the existing axis already renders
-                    # these ticks; rebuilding it on every redraw was pure cost.
-                    continue
-                axis = SpanLabelAxis(measurement_spans, font=plot.font(), reserve_lines=lines)
-                axis.setPen(previous.pen())
-                axis.setTextPen(previous.textPen())
-                axis.enableAutoSIPrefix(False)
-                plot.setAxisItems({"bottom": axis})
-                plot.setLabel("bottom", "")
-                plot._span_axis_signature = signature
-                axis.refresh()
+        if not grouped:
+            axis_title = str(die_column) if die_column is not None else ""
+            die_ticks = tuple(enumerate(dies_all, 1)) if axis_title else ()
+            if die_column is None and len(data) and ("source_raw" in group or not measurement_spans):
+                axis_title = "Measurement order"
+                die_ticks = tuple((position, str(position)) for position in range(1, len(data) + 1))
+            self._set_ungrouped_sequence_axes(plots, axis_title, die_ticks, measurement_spans)
 
         match_plot = plots["match"]
         valid = np.isfinite(raw) & np.isfinite(reference)
@@ -6046,6 +6045,48 @@ class MatchingWindow(QMainWindow):
             else:
                 self._draw_wafer_metrics(parameter, group)
         self._expand_parameter_group(group)
+
+    @staticmethod
+    def _set_ungrouped_sequence_axes(plots, title, ticks, spans):
+        # Reserve the same footer in every panel so the Match and sequence
+        # frames stay aligned while Lot/PAD captions adapt to the zoom.
+        font = plots["trend"].font()
+        font_height = QFontMetricsF(font).height()
+        die_height = 2 * font_height + 12 if title else 0
+        lines = max(2, max((caption.count("\n") + 1 for _, _, caption in spans), default=0))
+        caption_height = lines * font_height + 12 if spans else 0
+        plots["match"].getAxis("bottom").setHeight(die_height + caption_height)
+        signature = (title, ticks, tuple(spans), font.key())
+        for name in ("trend", "bias", "bias-percent"):
+            plot = plots.get(name)
+            if plot is None or getattr(plot, "_span_axis_signature", None) == signature:
+                continue
+            previous = plot.getAxis("bottom")
+            bottom = DieSequenceAxis(ticks, font=font)
+            bottom.setPen(previous.pen())
+            bottom.setTextPen(previous.textPen())
+            bottom.enableAutoSIPrefix(False)
+            plot.setAxisItems({"bottom": bottom})
+            plot.setLabel("bottom", title)
+            bottom.setHeight(die_height)
+            bottom.refresh()
+            caption_axis = getattr(plot, "_wafer_axis", None)
+            layout = plot.getPlotItem().layout
+            if caption_axis is None:
+                caption_axis = SpanLabelAxis(spans, font=font, reserve_lines=lines)
+                caption_axis.setTextPen(bottom.textPen())
+                caption_axis.setPen(pg.mkPen(QColor(0, 0, 0, 0)))
+                layout.addItem(caption_axis, 4, 1)
+                caption_axis.linkToView(plot.getViewBox())
+                plot._wafer_axis = caption_axis
+            else:
+                caption_axis.spans = list(spans)
+                caption_axis.reserve_lines = lines
+                caption_axis.setStyle(tickFont=font)
+                caption_axis.setToolTip(" · ".join(label for _, _, label in spans))
+            caption_axis.setVisible(bool(spans))
+            caption_axis.refresh()
+            plot._span_axis_signature = signature
 
     def _decorate_sequence_plots(self, group, data=None):
         if "annotation_data" not in group:
@@ -6405,42 +6446,12 @@ class MatchingWindow(QMainWindow):
             detail.update(source_reference=reference, source_raw=raw, signature=signature)
             details[label] = detail
             self._draw_parameter_group(parameter, detail)
-            self._single_wafer_tick_labels(detail)
             detail["card"].setFixedHeight(54 + detail["plot_scroll"].height())
         for label in selected:
             if label in details:
                 group["wafer_detail_layout"].removeWidget(details[label]["card"])
                 group["wafer_detail_layout"].addWidget(details[label]["card"])
                 details[label]["card"].show()
-
-    def _single_wafer_tick_labels(self, detail):
-        raw = detail["source_raw"]
-        column = detail["result"].die_column
-        labels = [str(v) for v in raw[column]] if column is not None else [str(i + 1) for i in range(len(raw))]
-        for name in ("trend", "bias", "bias-percent"):
-            plot = detail["plots"].get(name)
-            if plot is None:
-                continue
-            def refresh(*_, target=plot):
-                low, high = target.getViewBox().viewRange()[0]
-                width = max(1., target.getViewBox().sceneBoundingRect().width())
-                metrics = QFontMetrics(target.font())
-                start, end = max(0, int(np.ceil(low)) - 1), min(len(labels) - 1, int(high) - 1)
-                count = min(max(0, end - start + 1), max(1, int(width / 55)))
-                indices = np.unique(np.linspace(start, end, count, dtype=int)) if count else []
-                ticks, previous_edge = [], -float("inf")
-                for i in indices:
-                    x = (int(i) + 1 - low) * width / max(1e-9, high - low)
-                    half = metrics.horizontalAdvance(labels[i]) / 2
-                    if x - half >= max(0, previous_edge + 8) and x + half <= width:
-                        ticks.append((int(i) + 1, labels[i]))
-                        previous_edge = x + half
-                target.getAxis("bottom").setTicks([ticks])
-            plot.setLabel("bottom", str(column) if column is not None else "Measurement order")
-            plot.getAxis("bottom").setHeight(40)
-            plot.getViewBox().sigResized.connect(refresh)
-            plot.getViewBox().sigRangeChanged.connect(refresh)
-            refresh()
 
     def _refresh_wafer_ticks(self, parameter, _view_box=None):
         """Redraw the row-number ticks of one single-wafer card, if it has data."""

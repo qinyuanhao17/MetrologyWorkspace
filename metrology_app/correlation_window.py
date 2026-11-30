@@ -23,6 +23,7 @@ from .match_groups import GroupPlan, row_ids, participation_source_keys
 from .sequence_page import SequencePage
 from .wafer_statistics_page import WaferStatisticsPage
 from .sheet import DuplicateHeaderBanner, SheetModel, SheetView, clipboard_rows
+from .trend import DEFAULT_WAFER_STATISTICS_PLOT_TYPE, WAFER_STATISTICS_PLOT_TYPES, ZOOM_BAR_Y_AXIS
 from .widgets import WaferColumnButton
 from .window import (
     CheckMenu, MainWindow as DataWorkspaceWindow, choices, label,
@@ -174,6 +175,20 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def _build_chart_analysis_menu(self):
         self.analysis_menu = self.menuBar().addMenu("Analysis")
+        plot_types = self.analysis_menu.addMenu("Wafer Mean / Sigma Plot Type")
+        choices = QActionGroup(plot_types)
+        choices.setExclusive(True)
+        self.wafer_statistics_plot_actions = {}
+        for plot_type, label in WAFER_STATISTICS_PLOT_TYPES.items():
+            action = QAction(label, choices, checkable=True)
+            action.setChecked(plot_type == self.wafer_statistics_page.plot_type)
+            action.triggered.connect(lambda _checked, mode=plot_type: self.set_wafer_statistics_plot_type(mode))
+            plot_types.addAction(action)
+            self.wafer_statistics_plot_actions[plot_type] = action
+        plot_types.addSeparator()
+        self.wafer_statistics_zoom_action = plot_types.addAction(ZOOM_BAR_Y_AXIS)
+        self.wafer_statistics_zoom_action.setCheckable(True)
+        self.wafer_statistics_zoom_action.triggered.connect(self.set_wafer_statistics_zoom_bar_y_axis)
         self.trend_y_axes_menu = self.analysis_menu.addMenu("Trend Y Axes")
         statistics_axes_menu = self.analysis_menu.addMenu("Mean/Sigma Y Axes")
         for menu, page in ((self.trend_y_axes_menu, self.sequence_page),
@@ -218,6 +233,21 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.analysis_menu.addSeparator()
         self.analysis_menu.addAction(action)
 
+    def set_wafer_statistics_plot_type(self, mode, *, redraw=True):
+        if not isinstance(mode, str) or mode not in WAFER_STATISTICS_PLOT_TYPES:
+            mode = DEFAULT_WAFER_STATISTICS_PLOT_TYPE
+        self.wafer_statistics_plot_actions[mode].setChecked(True)
+        self.wafer_statistics_zoom_action.setEnabled(mode == "bar")
+        self.wafer_statistics_page.set_plot_type(mode, redraw=redraw)
+        if redraw:
+            self.document.identity_timer.start()
+
+    def set_wafer_statistics_zoom_bar_y_axis(self, enabled, *, redraw=True):
+        self.wafer_statistics_zoom_action.setChecked(enabled)
+        self.wafer_statistics_page.set_zoom_bar_y_axis(enabled, redraw=redraw)
+        if redraw:
+            self.document.identity_timer.start()
+
     def _set_plot_decimals(self, value):
         for page in (self.sequence_page, self.wafer_statistics_page):
             page.plot_decimals = value
@@ -227,11 +257,6 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def configure_workbook_owner(self, owner, scope):
         super().configure_workbook_owner(owner, scope)
-        index = self.tabs.indexOf(self.wafer_statistics_page)
-        if index >= 0:
-            if self.tabs.currentIndex() == index:
-                self.tabs.setCurrentIndex(max(0, index - 1))
-            self.tabs.setTabVisible(index, False)
         self.copy_reference_from_wkb_action.setVisible(True)
         self.data_menu.removeAction(self.reference_selection_action)
         self.reference_selection_action.setVisible(False)
@@ -1354,6 +1379,8 @@ class CorrelationWindow(DataWorkspaceWindow):
             "trend_axis_local": True,
             "mean_sigma_axis_ratio": self.wafer_statistics_page.axis_ratio_limit(),
             "mean_sigma_axis_mode": self.wafer_statistics_page.axis_mode_value(),
+            "wafer_statistics_plot_type": self.wafer_statistics_page.plot_type,
+            "wafer_statistics_zoom_bar_y_axis": self.wafer_statistics_page.zoom_bar_y_axis,
             "plot_decimal_places": self.plot_decimal_places.value(),
         }
         for source, picker in (("reference", self.reference_die_picker), ("raw", self.die_picker)):
@@ -1399,6 +1426,10 @@ class CorrelationWindow(DataWorkspaceWindow):
         if "reference" not in state and "raw" not in state:
             super().restore_selection(state)
             return
+        self.set_wafer_statistics_plot_type(state.get("wafer_statistics_plot_type"), redraw=False)
+        self.set_wafer_statistics_zoom_bar_y_axis(
+            state.get("wafer_statistics_zoom_bar_y_axis") is True, redraw=False,
+        )
         self._apply_selection_state(state)
         self.update_plan()
         if state.get("trend_axis_local") or "trend_axis_mode" in state or "trend_axis_ratio" in state:

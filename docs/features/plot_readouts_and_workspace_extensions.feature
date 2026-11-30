@@ -51,6 +51,23 @@ Feature: Read literal plotted values and reopen workspaces safely
     Then every bar keeps the same pixel width and centre spacing
     And the exported figure omits the duplicate wafer ticks and axis title
 
+  # Automation: WaferStatisticsTests.test_analysis_menu_switches_statistics_to_lines_and_restores_the_choice
+  Scenario: Change the Correlation and Trend Wafer Mean / Sigma plot type
+    Given Wafer Mean / Sigma plots are drawn in Correlation and Trend
+    When the engineer selects Line with Markers from the Analysis menu
+    Then the same statistics and wafer captions appear as lines with markers
+    And reopening the saved workspace restores that plot type
+
+  # Automation: MatchWaferStatisticsTests.test_zoom_bar_y_axis_focuses_on_measurements_and_restores_after_reopen
+  # Automation: WaferStatisticsTests.test_bar_zoom_preserves_values_in_the_plot_and_xlsx
+  Scenario: Read small changes in Wafer Mean and Sigma bars
+    Given Bar is selected in the Wafer Mean / Sigma Plot Type menu
+    When the engineer checks Zoom Bar Y Axis
+    Then the Y axis fits the Mean or Sigma values and identifies itself as zoomed
+    And the displayed and exported measurements keep their original values
+    And Bias keeps its existing scale
+    And reopening the saved workspace restores the setting
+
   # Automation: PlotPointSelectionTests.test_analysis_pages_register_and_preview_the_same_source_point
   # Automation: PlotPointSelectionTests.test_wafer_maps_and_radius_paint_the_shared_linked_preview_ring
   Scenario: Follow one selected measurement across linked plots

@@ -173,7 +173,7 @@ class ParameterPlotArea(DockArea):
             if name == "match":
                 continue
             plot = dock.widgets[0]
-            spans = getattr(plot.getAxis("bottom"), "spans", ())
+            spans = getattr(getattr(plot, "_wafer_axis", None), "spans", ())
             if hasattr(plot, "_group_tick_data"):
                 spans = [*plot._group_tick_data[1], *plot._group_tick_data[2]]
             width = 0

@@ -103,7 +103,7 @@ class TrendOrderWindowTests(unittest.TestCase):
         trend = window.plot_groups["P"]["plots"]["trend"]
         reference = next(curve for curve in trend.listDataItems() if curve.name() != "PMISH")
         self.assertEqual(reference.yData.tolist(), [3., 15., 5., 11., 7., 13., 9., 17.])
-        self.assertEqual([(start, end) for start, end, _ in trend.getAxis("bottom").spans],
+        self.assertEqual([(start, end) for start, end, _ in trend._wafer_axis.spans],
                          [(.5, 2.5), (2.5, 4.5), (4.5, 6.5), (6.5, 7.5), (7.5, 8.5)])
         bias = window.plot_groups["P"]["plots"]["bias"].listDataItems()[0]
         self.assertEqual(bias.yData.tolist(), before["Bias"].iloc[[0, 6, 1, 4, 2, 5, 3, 7]].tolist())
@@ -137,7 +137,7 @@ class TrendOrderWindowTests(unittest.TestCase):
             self.assertEqual([(start, end) for start, end, _ in plot._wafer_axis.spans],
                              [(-.5, 1.5), (1.5, 3.5), (3.5, 5.5), (5.5, 6.5), (6.5, 7.5)])
             self.assertEqual([label for _, _, label in plot._wafer_axis.spans],
-                             [label for _, _, label in self.window.plot_groups["P"]["plots"]["trend"].getAxis("bottom").spans])
+                             [label for _, _, label in self.window.plot_groups["P"]["plots"]["trend"]._wafer_axis.spans])
         assert_copied_workbook_raw(child.raw_model.frame(), self.raw)
 
     def test_reordering_redraws_nonconstant_bias_and_bias_percent(self):

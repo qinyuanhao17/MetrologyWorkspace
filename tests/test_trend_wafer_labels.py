@@ -18,6 +18,44 @@ APP = QApplication.instance() or QApplication([])
 
 
 class TrendWaferLabelTests(unittest.TestCase):
+    def test_ungrouped_trend_and_bias_show_die_ticks_with_wafer_captions(self):
+        parent = self.parent
+        raw = self.raw.assign(**{"Die Seq": [9876501, 9876517, 9876530, 9876558, 9876573, 9876591] * 2})
+        parent.set_raw_frame(raw)
+        parent.percent_bias.setChecked(True)
+        parent.run_analysis()
+        parent.resize(1800, 900)
+        parent.show()
+        APP.processEvents()
+        child = parent.open_correlation_workspace()
+        child._set_checked_values(child.parameter_list, ["CD", "CD Bias", "CD Bias %"])
+        child.update_plan()
+        page = self.draw_child(child)
+        raw_plots = [plot for plot in page.plot_widgets
+                     if plot.getAxis("left").labelText.startswith("Raw Data")]
+        self.assertEqual({plot.getAxis("left").labelText for plot in raw_plots},
+                         {"Raw Data · CD", "Raw Data · CD Bias", "Raw Data · CD Bias %"})
+        plots = parent.plot_groups["CD"]["plots"]
+        expected = {str(die) for die in raw["Die Seq"]}
+        workbook_plots = [plots[name] for name in ("trend", "bias", "bias-percent")]
+        for plot in workbook_plots + raw_plots:
+            with self.subTest(plot=plot.getAxis("left").labelText):
+                axis = plot.getAxis("bottom")
+                self.assertEqual(axis.labelText, "Die Seq")
+                ticks = axis._tickLevels[0]
+                self.assertTrue(ticks)
+                self.assertLessEqual({label for _, label in ticks}, expected)
+                for position, label in ticks:
+                    row = int(position) - (1 if plot in workbook_plots else 0)
+                    self.assertEqual(label, str(raw["Die Seq"].iat[row]))
+                self.assertIn("W001", plot._wafer_axis.toolTip())
+        page.ensure_export_figure()
+        for axis in page.figure.axes:
+            if axis.get_ylabel() in {"Raw Data · CD", "Raw Data · CD Bias", "Raw Data · CD Bias %"}:
+                labels = [text.get_text() for text in axis.get_xticklabels()]
+                self.assertTrue(labels)
+                self.assertLessEqual(set(labels), expected)
+
     def test_expand_checkbox_uses_the_same_expand_wafers_name(self):
         child = self.parent.open_correlation_workspace()
         self.assertEqual(self.parent.expand_wafer_ids.text(), "Expand Wafers")
@@ -46,7 +84,7 @@ class TrendWaferLabelTests(unittest.TestCase):
             return next(item for item in trend.listDataItems() if item.name() == "PMISH")
 
         def identity_lines():
-            axis = trend.getAxis("bottom")
+            axis = trend._wafer_axis
             return [label.splitlines()[0] for _, _, label in axis.spans]
 
         curve = pmish()
@@ -62,7 +100,7 @@ class TrendWaferLabelTests(unittest.TestCase):
         self.assertIs(pmish(), curve, "Expansion must keep the drawn Trend curve")
         np.testing.assert_array_equal(curve.yData, collected)
         self.assertEqual(identity_lines(), ["W1", "W1", "W2", "W2"])
-        self.assertEqual([label.splitlines()[1] for _, _, label in trend.getAxis("bottom").spans],
+        self.assertEqual([label.splitlines()[1] for _, _, label in trend._wafer_axis.spans],
                          ["LOT: L1", "LOT: L2", "LOT: L1", "LOT: L2"])
         self.assertEqual(parent.result.group_plan.state["trend_order"], "original",
                          "Expansion is a display choice; the saved Trend order stays")
@@ -102,7 +140,7 @@ class TrendWaferLabelTests(unittest.TestCase):
         page.expand_wafer_ids.click()
         APP.processEvents()
         for plot in plots:
-            axis = getattr(plot, "_wafer_axis", None) or plot.getAxis("bottom")
+            axis = plot._wafer_axis
             metrics = QFontMetricsF(axis.style.get("tickFont") or plot.font())
             caption_budget = sum(max(metrics.horizontalAdvance(line) for line in label.splitlines()) + 16
                                  for _, _, label in axis.spans)
@@ -379,8 +417,8 @@ class TrendWaferLabelTests(unittest.TestCase):
         for name in ("trend", "bias", "bias-percent"):
             plot = group["plots"][name]
             self.assertEqual(tuple(plot.listDataItems()), curves[name])
-            self.assertEqual([label for _, label in plot.getAxis("bottom")._tickLevels[0]],
-                             [label for _, _, label in plot.getAxis("bottom").spans])
+            self.assertEqual([label for _, label in plot._wafer_axis._tickLevels[0]],
+                             [label for _, _, label in plot._wafer_axis.spans])
         control.click()
         APP.processEvents()
         self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)

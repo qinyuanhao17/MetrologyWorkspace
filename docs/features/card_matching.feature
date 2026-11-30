@@ -475,7 +475,12 @@ Feature: Build a card matching workbook
       And the accepted arrangement is saved with the Match Workbook
       And Mean and Sigma use the current Reference and Raw measurement rows
       And Bias uses the current Match Bias values
-      And opening a Correlation and Trend child window does not show the Wafer Mean / Sigma tab
+
+    # Automation: MatchWaferStatisticsTests.test_correlation_child_shows_and_draws_wafer_statistics_without_reference.
+    Scenario: Review Wafer Mean and Sigma in a Correlation and Trend child window
+      Given the engineer opens Correlation and Trend from a Match Workbook with Raw Data
+      When the engineer selects a Raw Data parameter in Wafer Mean / Sigma
+      Then the child window draws its Wafer Mean and Wafer Sigma even if Ref Data is empty
 
     # Automation: MatchWaferStatisticsTests.test_grouped_statistics_only_show_wafer_captions_for_checked_groups.
     Scenario: Control Wafer captions by group on the statistics plots

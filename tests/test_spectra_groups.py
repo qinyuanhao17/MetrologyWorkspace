@@ -150,8 +150,8 @@ class SpectraGroupTests(unittest.TestCase):
         state['mark_rows'] = {'New':[row_ids(raw)[0]]}
         saved, report = copied_groups(raw, pd.DataFrame({'TestFlag':[1,0]}), state, spectra)
         labels = display_groups(spectra, saved)
-        self.assertEqual(labels[spectra[0].key], {'mark':'Old','group':'Old GRR'})
-        self.assertEqual(labels[spectra[1].key], {'mark':'New','group':'New Accuracy'})
+        self.assertEqual(labels[spectra[0].key], {'mark':'Old','head':'GRR','group':'Old GRR'})
+        self.assertEqual(labels[spectra[1].key], {'mark':'New','head':'Accuracy','group':'New Accuracy'})
         self.assertNotIn(spectra[2].key, labels)
         self.assertEqual(report, {'matched':2,'unmatched':1})
         self.assertEqual(state['mark_rows'], {'New':[row_ids(raw)[0]]})

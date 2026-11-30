@@ -217,6 +217,69 @@ class MatchWaferStatisticsTests(unittest.TestCase):
         window.run_analysis(apply_groups=False)
         self.assertEqual(captions_for(window), [((0.5, 1.5, "POR"), (1.5, 3.5, "New"))] * 8)
 
+    def test_zoom_bar_y_axis_focuses_on_measurements_and_restores_after_reopen(self):
+        self.load(second=False)
+        window = self.window
+        values = [841., 843., 845., 842., 844., 846.]
+        window.set_raw_frame(window.raw_model.frame().assign(CD=values))
+        window.set_reference_frame(pd.DataFrame({"CD Reference": [842., 844., 846., 844., 846., 848.]}))
+        configure_match_fixture(window, ParameterMapping("CD", "CD Reference", "CD"))
+        window.run_analysis()
+
+        def controls(owner):
+            menu = next(action.menu() for action in owner.analysis_menu.actions()
+                        if action.text() == "Wafer Mean / Sigma Plot Type")
+            return {action.text(): action for action in menu.actions() if not action.isSeparator()}
+
+        menu = controls(window)
+        zoom = menu["Zoom Bar Y Axis"]
+        self.assertTrue(zoom.isCheckable())
+        self.assertFalse(zoom.isChecked())
+
+        def draw(owner):
+            page = owner.match_statistics_page
+            owner.results_tabs.setCurrentWidget(page)
+            page.render()
+            return page.plots_by_parameter["CD"]
+
+        mean, _, bias, _ = draw(window)
+        mean.getViewBox().autoRange()
+        self.assertLessEqual(mean.getViewBox().viewRange()[1][0], 0.)
+        bias_range = bias.getViewBox().viewRange()[1]
+        zoom.trigger()
+        mean, _, bias, _ = draw(window)
+        mean.getViewBox().autoRange()
+        low, high = mean.getViewBox().viewRange()[1]
+        self.assertTrue(840. < low < 843. <= 846. < high < 850.)
+        self.assertIn("Zoomed Y Axis", mean.getAxis("left").labelText)
+        self.assertEqual(mean.getAxis("left").tickStrings([843., 843.0001], 1., .0001),
+                         ["843.0000", "843.0001"])
+        self.assertEqual(bias.getViewBox().viewRange()[1], bias_range)
+        np.testing.assert_array_equal(mean._statistics_bars[1].opts["height"], [843., 844.])
+        menu["Line with Markers"].trigger()
+        self.assertFalse(zoom.isEnabled())
+        self.assertTrue(zoom.isChecked())
+        self.assertNotIn("Zoomed Y Axis", draw(window)[0].getAxis("left").labelText)
+        menu["Bar"].trigger()
+        self.assertTrue(zoom.isEnabled())
+        self.assertIn("Zoomed Y Axis", draw(window)[0].getAxis("left").labelText)
+        with TemporaryDirectory() as folder:
+            path = window.save_workbook(Path(folder) / "zoom.mwkb")
+            reopened = MatchingWindow()
+            reopened.document.force_close = True
+            try:
+                reopened.load_workbook(path)
+                self.assertTrue(controls(reopened)["Zoom Bar Y Axis"].isChecked())
+                self.assertIn("Zoomed Y Axis", draw(reopened)[0].getAxis("left").labelText)
+            finally:
+                reopened.close()
+                reopened.deleteLater()
+
+        zoom.trigger()
+        mean = draw(window)[0]
+        mean.getViewBox().autoRange()
+        self.assertLessEqual(mean.getViewBox().viewRange()[1][0], 0.)
+
     def test_statistics_follow_trend_order_and_label_single_wafer_matrix_rows(self):
         self.load(second=False)
         window = self.window
@@ -227,7 +290,7 @@ class MatchWaferStatisticsTests(unittest.TestCase):
         window.run_analysis()
         menu = next(action.menu() for action in window.analysis_menu.actions()
                     if action.text() == "Wafer Mean / Sigma Plot Type")
-        bar, line = menu.actions()
+        bar, line = [action for action in menu.actions() if action.actionGroup()]
         self.assertTrue(bar.isChecked())
         page = window.match_statistics_page
         page.render()
@@ -325,7 +388,7 @@ class MatchWaferStatisticsTests(unittest.TestCase):
         self.assertEqual(page.rendered_parameters, ("CD",))
         self.assertEqual(set(page.plots_by_parameter), {"CD"})
 
-    def test_match_child_windows_hide_the_wafer_statistics_tab(self):
+    def test_correlation_child_shows_and_draws_wafer_statistics_without_reference(self):
         self.load(second=False)
         self.window.run_analysis()
         self.window.results_tabs.setCurrentIndex(0)
@@ -334,9 +397,24 @@ class MatchWaferStatisticsTests(unittest.TestCase):
             index for index in range(child.tabs.count())
             if child.tabs.tabText(index) == "5. Wafer Mean / Sigma"
         )
-        self.assertFalse(child.tabs.isTabVisible(index))
         child.document.force_close = True
-        child.close()
+        self.assertTrue(child.reference_model.document_frame().empty)
+        self.assertTrue(child.tabs.isTabVisible(index))
+        child.tabs.setCurrentIndex(index)
+        page = child.wafer_statistics_page
+        page.selector.selectAll()
+        page.draw_plot()
+        self.assertTrue(page.ready, page.status.text())
+        self.assertEqual(len(page.plot_widgets), 2)
+        mean = page.plot_widgets[0].listDataItems()[0]
+        self.assertIsInstance(mean, pg.BarGraphItem)
+        np.testing.assert_array_equal(mean.opts["height"], [3., 4.])
+        plot_type = next(action.menu() for action in child.analysis_menu.actions()
+                         if action.text() == "Wafer Mean / Sigma Plot Type")
+        next(action for action in plot_type.actions() if action.text() == "Line with Markers").trigger()
+        line = page.plot_widgets[0].listDataItems()[0]
+        self.assertIsInstance(line, pg.PlotDataItem)
+        np.testing.assert_array_equal(line.yData, [3., 4.])
 
     def test_single_wafer_metrics_plots_have_draggable_saved_layout(self):
         self.load(second=False)

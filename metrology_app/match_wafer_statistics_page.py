@@ -4,7 +4,7 @@ from html import escape
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QFontMetricsF, QPalette
 from PyQt6.QtWidgets import (
     QFrame, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -16,6 +16,10 @@ from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_sta
 from .plotting.parameter_layout import ParameterPlotArea
 from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis
 from .measurements import wafer_identity_labels
+from .trend import (
+    DEFAULT_WAFER_STATISTICS_PLOT_TYPE, WAFER_STATISTICS_PLOT_TYPES,
+    ZOOMED_Y_AXIS_SUFFIX, wafer_bar_zoom_range,
+)
 
 
 def _wafer_value_tip(label, row, value):
@@ -46,8 +50,8 @@ class MatchWaferStatisticsPage(QWidget):
 
     layout_changed = pyqtSignal(str, object)
 
-    PLOT_TYPES = {"bar": "Bar", "line": "Line with Markers"}
-    DEFAULT_PLOT_TYPE = "bar"
+    PLOT_TYPES = WAFER_STATISTICS_PLOT_TYPES
+    DEFAULT_PLOT_TYPE = DEFAULT_WAFER_STATISTICS_PLOT_TYPE
     BAR_WIDTH_PIXELS = 20
     BAR_STEP_PIXELS = 25
     Y_DECIMALS = 3
@@ -63,6 +67,7 @@ class MatchWaferStatisticsPage(QWidget):
         self.label_options = {"pad": True, "lot": True}
         self.raw_legend = ""
         self.plot_type = self.DEFAULT_PLOT_TYPE
+        self.zoom_bar_y_axis = False
         self._dirty = True
         self._render_timer = QTimer(self, interval=0, singleShot=True)
         self._render_timer.timeout.connect(self.render)
@@ -129,6 +134,14 @@ class MatchWaferStatisticsPage(QWidget):
             self._dirty = True
             if self.isVisible():
                 self._render_timer.start()
+
+    def set_zoom_bar_y_axis(self, enabled):
+        if enabled != self.zoom_bar_y_axis:
+            self.zoom_bar_y_axis = enabled
+            if self.plot_type == "bar":
+                self._dirty = True
+                if self.isVisible():
+                    self._render_timer.start()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -444,15 +457,34 @@ class MatchWaferStatisticsPage(QWidget):
             limit = max(limit, 1.0 if limit == 0 else limit * 1.08)
             view.disableAutoRange(axis=pg.ViewBox.YAxis)
             view.setYRange(-limit, limit, padding=0)
+        elif bars and self.zoom_bar_y_axis:
+            limits = wafer_bar_zoom_range(values)
+            if limits is not None:
+                plot.setLabel("left", title + ZOOMED_Y_AXIS_SUFFIX, color="#30343b")
+                plot.getAxis("left").value_decimals = None
+                view.setLimits(yMin=limits[0], yMax=limits[1])
+                view.setYRange(*limits, padding=0)
         plot._statistics_bars = bars
         if bars:
-            view.sigResized.connect(lambda *_args, target=plot: self._sync_bar_geometry(target))
-            view.sigXRangeChanged.connect(lambda *_args, target=plot: self._sync_bar_geometry(target))
+            view.sigResized.connect(self._sync_bar_geometry_from_signal)
+            view.sigXRangeChanged.connect(self._sync_bar_geometry_from_signal)
             timer = QTimer(plot, interval=0, singleShot=True)
-            timer.timeout.connect(lambda target=plot: self._sync_bar_geometry(target))
+            timer.timeout.connect(self._sync_bar_geometry_from_signal)
             timer.start()
             plot._statistics_sync_timer = timer
         return plot
+
+    @pyqtSlot()
+    def _sync_bar_geometry_from_signal(self):
+        sender = self.sender()
+        if isinstance(sender, QTimer):
+            plot = sender.parent()
+        elif isinstance(sender, pg.ViewBox):
+            plot = sender.getViewWidget()
+        else:
+            return
+        if isinstance(plot, InteractivePlotWidget):
+            self._sync_bar_geometry(plot)
 
     def _sync_bar_geometry(self, plot):
         view = plot.getViewBox()

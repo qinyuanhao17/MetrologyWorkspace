@@ -1,4 +1,4 @@
-"""Wafer Mean / Sigma is a two-column bar view inside Correlation and Trend."""
+"""Wafer Mean / Sigma is a two-column statistics view inside Correlation and Trend."""
 
 import os
 import unittest
@@ -122,6 +122,120 @@ class WaferStatisticsTests(unittest.TestCase):
             panel = {**primary, "comparisons": ((source["name"], metric),) * 2}
             compare = page._comparison_colours(panel)
             self.assertEqual(len(set((source["color"], *compare))), 3)
+
+    def test_ungrouped_statistics_display_wafer_lot_and_pad_captions(self):
+        window = self.window()
+        raw = self.single_source_frame().assign(**{"Lot ID": "L1", "PAD Name": "P1"})
+        window.set_table(raw, "Raw Data")
+        page = window.wafer_statistics_page
+        page.selector.selectAll()
+        page.draw_plot()
+        for widget in page.plot_widgets:
+            spans = widget._statistic_caption_axes["wafer"].spans
+            self.assertEqual([text for _, _, text in spans], ["W1\nLOT: L1\nPAD: P1", "W2\nLOT: L1\nPAD: P1"])
+        window.display_options.label_checks["lot"].setChecked(False)
+        window.display_options.label_checks["pad"].setChecked(False)
+        for widget in page.plot_widgets:
+            spans = widget._statistic_caption_axes["wafer"].spans
+            self.assertEqual([text for _, _, text in spans], ["W1", "W2"])
+
+    def test_analysis_menu_switches_statistics_to_lines_and_restores_the_choice(self):
+        window = self.window()
+        window.set_table(self.single_source_frame(), "Raw Data")
+        page = window.wafer_statistics_page
+        window.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+
+        def plot_types(owner):
+            menu = next(action.menu() for action in owner.analysis_menu.actions()
+                        if action.text() == "Wafer Mean / Sigma Plot Type")
+            return [action for action in menu.actions() if action.actionGroup()]
+
+        bar, line = plot_types(window)
+        self.assertTrue(bar.isChecked())
+        self.assertEqual(line.text(), "Line with Markers")
+        line.trigger()
+        self.assertFalse(bar.isChecked())
+        for widget, expected in zip(page.plot_widgets, ([3., 4.], [np.sqrt(8 / 3)] * 2)):
+            item, = widget.listDataItems()
+            self.assertIsInstance(item, pg.PlotDataItem)
+            self.assertEqual(item.opts["symbol"], "o")
+            np.testing.assert_array_equal(item.xData, [1., 2.])
+            np.testing.assert_allclose(item.yData, expected)
+            self.assertEqual([name for _, _, name in widget._statistic_caption_axes["wafer"].spans], ["W1", "W2"])
+        report = page.export_plot_data()[0]
+        self.assertEqual(report["kind"], "line")
+        self.assertEqual(report["series"][0]["data"]["Wafer"].tolist(), ["W1", "W2"])
+        page.ensure_export_figure()
+        self.assertEqual(page.figure.axes[0].lines[0].get_marker(), "o")
+        from metrology_app.analysis_export import plot_figure
+        self.assertEqual(plot_figure(report).axes[0].lines[0].get_marker(), "o")
+        with TemporaryDirectory() as directory:
+            from openpyxl import load_workbook
+            from openpyxl.chart import ScatterChart
+
+            path = window.export_excel(Path(directory) / "wafer-statistics-line.xlsx")
+            book = load_workbook(path)
+            try:
+                charts = book["Wafer Mean and Sigma"]._charts
+                self.assertEqual(len(charts), 2)
+                self.assertTrue(all(isinstance(chart, ScatterChart) for chart in charts))
+            finally:
+                book.close()
+
+        restored = self.window()
+        restored.restore_workspace(window.workspace_snapshot())
+        self.assertTrue(plot_types(restored)[1].isChecked())
+        self.assertIsInstance(restored.wafer_statistics_page.plot_widgets[0].listDataItems()[0], pg.PlotDataItem)
+        plot_types(restored)[0].trigger()
+        self.assertIsInstance(restored.wafer_statistics_page.plot_widgets[0].listDataItems()[0], pg.BarGraphItem)
+
+    def test_bar_zoom_preserves_values_in_the_plot_and_xlsx(self):
+        from openpyxl import load_workbook
+
+        window = self.window()
+        raw = self.single_source_frame().assign(CD=[841., 843., 845., 840., 844., 848.])
+        window.set_table(raw, "Raw Data")
+        page = window.wafer_statistics_page
+        window.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+
+        def zoom_action(owner):
+            menu = next(action.menu() for action in owner.analysis_menu.actions()
+                        if action.text() == "Wafer Mean / Sigma Plot Type")
+            return next(action for action in menu.actions() if action.text() == "Zoom Bar Y Axis")
+
+        zoom_action(window).trigger()
+        APP.processEvents()
+        mean, sigma = page.plot_widgets
+        expected = [843., 844.]
+        np.testing.assert_array_equal(mean._statistic_bars[0].opts["height"], expected)
+        mean_range = mean.getViewBox().viewRange()[1]
+        self.assertTrue(842. < mean_range[0] < 843. < 844. < mean_range[1] < 845.)
+        self.assertGreater(sigma.getViewBox().viewRange()[1][0], 1.)
+        self.assertIn("Zoomed Y Axis", mean.getAxis("left").labelText)
+
+        page.ensure_export_figure()
+        np.testing.assert_allclose(page.figure.axes[0].get_ylim(), mean_range)
+        self.assertIn("Zoomed Y Axis", page.figure.axes[0].get_ylabel())
+        with TemporaryDirectory() as directory:
+            path = window.export_excel(Path(directory) / "wafer-statistics-zoom.xlsx")
+            book = load_workbook(path)
+            try:
+                chart = book["Wafer Mean and Sigma"]._charts[0]
+                np.testing.assert_allclose([chart.y_axis.scaling.min, chart.y_axis.scaling.max], mean_range)
+            finally:
+                book.close()
+
+        restored = self.window()
+        restored.restore_workspace(window.workspace_snapshot())
+        self.assertTrue(zoom_action(restored).isChecked())
+        zoom_action(restored).trigger()
+        plot = restored.wafer_statistics_page.plot_widgets[0]
+        plot.getViewBox().autoRange()
+        self.assertLessEqual(plot.getViewBox().viewRange()[1][0], 0.)
 
     def test_axis_precision_uses_scientific_labels_for_tiny_sigma(self):
         window, page = self.draw_sources()

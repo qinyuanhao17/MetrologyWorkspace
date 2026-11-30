@@ -108,7 +108,7 @@ class PlotLabelTests(unittest.TestCase):
         radius_geometry = [(panel, panel.box, panel._pixel_positions, panel.scatter.data)
                            for panel in radius.radius_grid.panels if panel.scatter is not None]
         offsets = [axis.collections[0].get_offsets().copy() for axis in radius.figure.axes if axis.axison]
-        spans = window.plot_groups["Depth"]["plots"]["trend"].getAxis("bottom").spans
+        spans = window.plot_groups["Depth"]["plots"]["trend"]._wafer_axis.spans
         self.assertEqual([text for _, _, text in spans], ["W001\nLOT: L001\nPAD: ARRAY", "W001\nLOT: L002\nPAD: CELL"])
         for widget in widgets:
             self.assertEqual({text for _, _, text in widget._wafer_axis.spans},
@@ -130,7 +130,7 @@ class PlotLabelTests(unittest.TestCase):
         for widget, ranges in zip(widgets, axis_spans):
             self.assertEqual([(start, end) for start, end, _ in widget._wafer_axis.spans], ranges)
             self.assertEqual({text for _, _, text in widget._wafer_axis.spans}, {"W001"})
-        self.assertEqual([text for _, _, text in window.plot_groups["Depth"]["plots"]["trend"].getAxis("bottom").spans], ["W001", "W001"])
+        self.assertEqual([text for _, _, text in window.plot_groups["Depth"]["plots"]["trend"]._wafer_axis.spans], ["W001", "W001"])
         self.assertEqual([plot.axes._wafer_title_details[0].get_text() for plot, _ in map_page.artists], ["W001", "W001"])
         self.assertEqual([axis._wafer_title_details[0].get_text() for axis in radius.figure.axes if axis.axison], ["W001", "W001"])
         for old, scene in zip(surfaces, map_page.result["scenes"]):
