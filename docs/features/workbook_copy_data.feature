@@ -28,6 +28,14 @@ Feature: Choose analysis input without stale sources
     Then the copied Raw table follows repeated Workbook updates without requiring a Save first
     And the copy remains an unsaved draft until explicitly saved
 
+  # Automation: WorkbookCopyDataTests.test_workbook_copy_offers_bias_in_correlation_trend_and_map
+  Scenario: Copy calculated Match Bias beside the original measurement columns
+    Given a Match Workbook has paired measurements and calculated Bias
+    When the engineer copies Workbook data into Correlation and Trend or Wafer Map / Radius
+    Then Bias and Bias % are available as parameters for each mapped measurement
+    And the original Raw columns, row order and values are preserved
+    And excluded rows have empty Bias values
+
   # Automation: WorkbookCopyDataTests.test_correlation_reference_is_manual_and_raw_copy_does_not_replace_or_clear_it
   Scenario: Reference stays manual while Raw follows Workbook
     Given a newly opened Correlation and Trend window has an empty Ref Data table

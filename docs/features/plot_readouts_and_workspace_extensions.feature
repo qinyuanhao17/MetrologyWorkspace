@@ -8,6 +8,13 @@ Feature: Read literal plotted values and reopen workspaces safely
     Then the same excluded records remain excluded in both stages
     And temporarily clearing one stage does not reset the other stage's selection
 
+  # Automation: MatchingWindowTests.test_bias_plot_can_copy_its_data_as_one_pasteable_column
+  Scenario: Paste a Bias plot as one data column
+    Given a Match Workbook shows a Bias or Bias % plot
+    When the analyst chooses Copy Data Column on that plot
+    Then the clipboard contains the parameter heading and one value per plotted source row in chart order
+    And undefined values leave an empty cell
+
   # Automation: StageSelectionAndPointPrecisionTests.test_precision_changes_existing_labels_without_reinterpolation
   # Automation: StageSelectionAndPointPrecisionTests.test_precision_is_an_application_preference_not_restored_from_documents
   # Automation: StageSelectionAndPointPrecisionTests.test_immediate_export_and_copy_flush_pending_precision
@@ -57,11 +64,30 @@ Feature: Read literal plotted values and reopen workspaces safely
     And linked previews use source rows without rebuilding every record identity
 
   # Automation: PlotPointSelectionTests.test_match_and_map_windows_keep_separate_point_selections
-  # Automation: BiasDieMapTests.test_chart_selection_does_not_highlight_the_separate_bias_die_map
   Scenario: Keep plot selections in the window where the analyst made them
     Given a Match Workbook and a child window show the same measurements
     When the analyst selects a point in either window
     Then the point selection in the other window stays as it was
+
+  # Automation: DieMapSelectionTests.test_analysis_die_maps_are_linked_to_only_their_owning_plots_in_red
+  # Automation: BiasDieMapTests.test_chart_and_workbook_die_map_share_red_die_selection
+  Scenario: Select the same die in a plot and its Die Map
+    Given a Correlation and Trend or Wafer Map and Radius window has plotted measurements
+    When the analyst opens Die Map at the right of the tabs
+    Then selection is shared with that window and shown with red rings
+    And the Match Workbook's own Die Map shares selections with its own plots
+
+  # Automation: BiasDieMapTests.test_workbook_die_map_shortcuts_use_live_participation_and_test_flags
+  Scenario: Apply Match Workbook shortcuts from its Die Map
+    Given a die is selected in the Match Workbook's Die Map
+    When the analyst enters a configured TestFlag or presses U
+    Then the corresponding Workbook record receives the flag or is excluded from analysis
+
+  # Automation: MatchWaferStatisticsTests.test_wafer_statistics_hover_reports_values_for_bar_and_line
+  Scenario: Read one exact Wafer Mean or Sigma value
+    Given Wafer Mean or Sigma is displayed as bars or lines with markers
+    When the analyst hovers on a bar or marker
+    Then its label, matrix row and value are shown
 
   # Automation: PlotPointSelectionTests.test_map_and_radius_link_the_same_die_across_parameters_inside_one_window
   Scenario: Follow the same die across parameter plots in one Wafer Map window

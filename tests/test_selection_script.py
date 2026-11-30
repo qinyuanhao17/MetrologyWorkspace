@@ -24,6 +24,52 @@ def pool_values(pool):
 
 
 class SelectionScriptTests(unittest.TestCase):
+    def test_data_selection_undo_redo_uses_source_ids_and_one_batch_per_click(self):
+        dialog = FrameSelectionDialog(pd.DataFrame({"Die Seq": ["3", "1", "2"]}), set())
+        self.addCleanup(dialog.deleteLater)
+        self.assertIn("Order / TestFlag", dialog.model.headers)
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.isEnabled())
+        dialog.model.setData(dialog.model.index(0, 0), Qt.CheckState.Unchecked,
+                             Qt.ItemDataRole.CheckStateRole)
+        initial = set(dialog.model.ids)
+        after_first = initial - {dialog.model.ids[0]}
+        self.assertEqual(dialog.model.checked, after_first)
+        dialog.table.sortByColumn(2, Qt.SortOrder.DescendingOrder)
+        dialog.check_visible(False)
+        self.assertFalse(dialog.model.checked)
+        dialog.undo_button.click()
+        self.assertEqual(dialog.model.checked, after_first)
+        dialog.undo_button.click()
+        self.assertEqual(dialog.model.checked, initial)
+        dialog.redo_button.click()
+        self.assertEqual(dialog.model.checked, after_first)
+        dialog.redo_button.click()
+        self.assertFalse(dialog.model.checked)
+
+    def test_spectra_data_selection_can_filter_by_the_assigned_test_flag(self):
+        from metrology_app.sme_spectra import LoadResult
+        from metrology_app.spectra_viewer import SpectraViewerWindow
+        from tests.test_spectra_viewer import make_spectrum
+
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.deleteLater)
+        self.addCleanup(viewer.close)
+        first, second = make_spectrum(1), make_spectrum(2)
+        viewer.apply_load_result(LoadResult((first, second), ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.set_test_flags({first.key: -1, second.key: 1})
+        dialog = viewer._data_selection_dialog()
+        self.assertIn("Order / TestFlag", dialog.model.frame)
+        self.assertEqual(dialog.model.frame["Order / TestFlag"].tolist(), [-1, 1])
+        dialog.filter_groups = [[{"column": "Order / TestFlag", "values": ["-1"]}]]
+        dialog.show_rows.setCurrentIndex(dialog.show_rows.findData("filtered"))
+        self.assertEqual(dialog.model.rows, [0])
+        dialog.check_visible(False)
+        self.assertNotIn(dialog.model.ids[0], dialog.model.checked)
+        self.assertIn(dialog.model.ids[1], dialog.model.checked)
+
     def test_find_values_limits_only_available_pool_and_clears_after_move(self):
         values = pd.Series(["A17", "B28", "A99", "MiXeD", ""])
         dialog = ColumnFilterDialog("Wafer ID", values, {"values": ["B28", "A99"]}, None)
@@ -171,7 +217,7 @@ class SelectionScriptTests(unittest.TestCase):
         self.addCleanup(target.deleteLater)
         target.apply_selection_script(recipe)
         self.assertEqual(target.model.rows,[0,2])
-        pd.testing.assert_frame_equal(dialog.model.frame,frame)
+        pd.testing.assert_frame_equal(dialog.model.frame[frame.columns], frame)
 
         def clear_pool():
             finder = APP.activeModalWidget()
@@ -415,6 +461,70 @@ class SelectionScriptTests(unittest.TestCase):
         restored = import_script(target, script)
         self.assertEqual(restored, {"checked": [0, 1], **view})
         self.assertEqual(frame.iloc[0, 2], "1.200")
+
+    def test_selection_script_buttons_undo_and_redo_whole_clipboard_paste(self):
+        dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        dialog.selection_script_button.click()
+        script = dialog.script_dialog
+        before = script.editor.toPlainText()
+        replacement = json.loads(before)
+        replacement["records"][0]["use"] = False
+        pasted = json.dumps(replacement, indent=2)
+        self.assertFalse(script.undo_button.isEnabled())
+        self.assertFalse(script.redo_button.isEnabled())
+        self.assertFalse(script.undo_button.icon().isNull())
+        self.assertEqual(script.undo_button.size(), dialog.undo_button.size())
+
+        APP.clipboard().setText(pasted)
+        script.paste_button.click()
+        self.assertEqual(script.editor.toPlainText(), pasted)
+        script.undo_button.click()
+        self.assertEqual(script.editor.toPlainText(), before)
+        self.assertTrue(dialog.model.checked)
+        script.redo_button.click()
+        self.assertEqual(script.editor.toPlainText(), pasted)
+        script.apply_button.click()
+        self.assertFalse(dialog.model.checked)
+
+    def test_selection_script_can_restore_an_applied_version(self):
+        frame = pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]})
+        dialog = FrameSelectionDialog(frame)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        dialog.selection_script_button.click()
+        script = dialog.script_dialog
+        before = script.editor.toPlainText()
+        replacement = export_script(frame, {
+            "checked": [], "filters": [[{"column": "Wafer ID", "values": ["W1"]}]],
+            "row_bools": [[]], "show": "filtered", "search": "W1", "hide_excluded": True,
+        })
+
+        APP.clipboard().setText(replacement)
+        script.paste_button.click()
+        script.apply_button.click()
+        after = dialog.selection_script()
+        self.assertNotEqual(after, before)
+
+        dialog.selection_script_button.click()
+        self.assertTrue(script.undo_button.isEnabled())
+        script.undo_button.click()
+        self.assertEqual(script.editor.toPlainText(), before)
+        self.assertEqual(dialog.selection_script(), after)
+        script.redo_button.click()
+        self.assertEqual(script.editor.toPlainText(), after)
+        script.undo_button.click()
+        script.apply_button.click()
+        self.assertEqual(dialog.selection_script(), before)
+
+        dialog.selection_script_button.click()
+        self.assertTrue(script.redo_button.isEnabled())
+        script.redo_button.click()
+        self.assertEqual(script.editor.toPlainText(), after)
+        self.assertEqual(dialog.selection_script(), before)
+        script.apply_button.click()
+        self.assertEqual(dialog.selection_script(), after)
 
     def test_selection_script_button_copies_live_edits_and_pastes_into_another_dialog(self):
         frame = pd.DataFrame({"Wafer ID": ["W1", "W2"], "Die Seq": ["001", "002"]})

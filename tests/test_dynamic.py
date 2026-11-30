@@ -64,6 +64,21 @@ class DynamicDataTests(unittest.TestCase):
 
         self.assertEqual(prepared["Cycle"].tolist(), [1] * 3 + [2] * 3 + [3] * 3)
 
+    def test_die_blocks_align_the_nth_observation_at_the_same_cycle(self):
+        source = pd.DataFrame({
+            "Seq": ["05"] * 3 + ["02"] * 2 + ["13"] * 3,
+            "DP": ["15.00", "25.00", "35.00", "12.00", "22.00", "23.00", "33.00", "43.00"],
+        })
+
+        prepared = prepare_dynamic_frame(source)
+
+        pd.testing.assert_frame_equal(prepared.drop(columns="Cycle"), source)
+        self.assertEqual(prepared["Cycle"].tolist(), [1, 2, 3, 1, 2, 1, 2, 3])
+        trend = cycle_trend(prepared, "DP")
+        self.assertEqual(trend.index.tolist(), [1, 2, 3])
+        self.assertEqual(trend.loc[1].tolist(), [12.0, 15.0, 23.0])
+        self.assertTrue(pd.isna(trend.loc[3, "02"]))
+
     def test_seq_alias_preserves_the_source_header_and_values(self):
         frame = pd.DataFrame({'Seq': ['02', '05', '02', '05'], 'DP': ['10.00', '20.00', '11.00', '21.00']})
         prepared = prepare_dynamic_frame(frame)
@@ -163,6 +178,28 @@ class DynamicWindowTests(unittest.TestCase):
         self.assertEqual(pivot.frame.loc[1, "1"], 10)
         self.assertTrue(pivot.edit({(0, 0): "99"}))
         self.assertEqual(self.window.model.document_frame()["CD"].tolist(), ["99", "20", "11", "21"])
+
+    def test_dynamic_die_blocks_draw_ten_cycles_and_edit_the_original_row(self):
+        raw = pd.DataFrame([
+            {"Wafer ID": "W1", "Die Seq": die, "DP": f"{cycle * 100 + die:.2f}"}
+            for die in range(1, 14)
+            for cycle in range(1, 11)
+        ])
+        self.window.set_table(raw, "Dynamic.csv")
+        self.select_parameters("DP")
+        pivot = self.window.dynamic_page.parameter_models["DP"]
+        self.assertEqual(pivot.frame.index.tolist(), [*range(1, 11), "3 Sigma"])
+        self.assertEqual(pivot.frame.columns.tolist(), [str(die) for die in range(1, 14)])
+        self.assertEqual(pivot.frame.loc[1, "2"], 102.0)
+        self.assertEqual(pivot.frame.loc[10, "13"], 1013.0)
+        trend = self.window.dynamic_trend.panel_tables["DP"]
+        self.assertEqual(trend.index.tolist(), list(range(1, 11)))
+        self.assertEqual(trend["2"].tolist(), [cycle * 100 + 2.0 for cycle in range(1, 11)])
+
+        self.assertTrue(pivot.edit({(0, 1): "501.25"}))
+        expected = raw["DP"].tolist()
+        expected[10] = "501.25"
+        self.assertEqual(self.window.model.document_frame()["DP"].tolist(), expected)
 
     def test_selected_die_column_drives_pivot_and_trend(self):
         from pathlib import Path

@@ -1,6 +1,21 @@
 Feature: Share source participation between analysis windows
   Engineers can reuse their selection without changing source measurements.
 
+  Rule: Data selection offers TestFlag and undoable participation changes
+
+    # Automation: SelectionScriptTests.test_spectra_data_selection_can_filter_by_the_assigned_test_flag
+    Scenario: Filter Spectra Viewer participation by TestFlag
+      Given spectra have assigned TestFlag values
+      When the engineer filters Data selection on TestFlag
+      Then the visible rows are the spectra with those assigned values
+
+    # Automation: SelectionScriptTests.test_data_selection_undo_redo_uses_source_ids_and_one_batch_per_click
+    Scenario: Undo and redo participation edits before applying them
+      Given the engineer has changed individual or visible rows in Data selection
+      When the engineer clicks Undo or Redo
+      Then the checkboxes change for the same original records even after sorting
+      And each bulk check or uncheck is a single history step
+
   Rule: A selection script carries the complete selection draft
 
     Scenario: Transfer a selection to another ordering of the same sources
@@ -29,6 +44,23 @@ Feature: Share source participation between analysis windows
       When the engineer chooses Unfiltered rows
       Then only rows outside the filter appear with the current search applied
       And the selection script preserves this view
+
+    # Automation: SelectionScriptTests.test_selection_script_buttons_undo_and_redo_whole_clipboard_paste
+    Scenario: Undo and redo editing a Selection Script
+      Given the engineer has opened Selection Script
+      When the engineer pastes a different recipe and clicks Undo
+      Then the editor restores the previous script in one step
+      When the engineer clicks Redo
+      Then the pasted recipe returns for Apply Script
+
+    # Automation: SelectionScriptTests.test_selection_script_can_restore_an_applied_version
+    Scenario: Load a previously applied Selection Script
+      Given a script changed participation and the filter view in the current Data selection dialog
+      When the engineer reopens Selection Script and clicks Undo
+      Then the previous recipe is shown and the current selection stays in effect
+      When the engineer clicks Apply Script
+      Then the previous participation and filter view are restored
+      And Redo can load the later recipe for another Apply Script
 
     Scenario: Refuse an incompatible script without losing the current selection
       Given a window already has a selection

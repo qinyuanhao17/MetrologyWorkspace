@@ -215,6 +215,11 @@ class MainWindow(QMainWindow):
         )
         self.tabs.addTab(self.radius_page, "3. Radius Plot")
         self.tabs.currentChanged.connect(self.change_tab)
+        self._analysis_die_map = None
+        if self.workspace_type in ("wafer_map", "correlation_trend") and not getattr(self, "derived_table", False):
+            self.die_map_button = QPushButton("Die Map")
+            self.die_map_button.clicked.connect(self.open_analysis_die_map)
+            self.tabs.setCornerWidget(self.die_map_button, Qt.Corner.TopRightCorner)
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
         self.model.changed.connect(self.refresh_timer.start)
@@ -1148,6 +1153,20 @@ class MainWindow(QMainWindow):
             return set(range(len(frame)))
         return set(i for i, key in enumerate(participation_source_keys(frame)) if key not in excluded)
 
+    def open_analysis_die_map(self):
+        from .analysis_die_map import AnalysisDieMapWindow
+
+        if self._analysis_die_map is None:
+            self._analysis_die_map = AnalysisDieMapWindow(self)
+        self._analysis_die_map.refresh_source()
+        self._analysis_die_map.show()
+        self._analysis_die_map.raise_()
+        return self._analysis_die_map
+
+    def _refresh_analysis_die_map(self):
+        if self._analysis_die_map is not None and self._analysis_die_map.isVisible():
+            self._analysis_die_map.refresh_source()
+
     def _chart_records(self):
         from .match_groups import participation_source_keys
 
@@ -1420,6 +1439,7 @@ class MainWindow(QMainWindow):
                     return
         self.plot_page.set_input(frame, selection)
         self.radius_page.set_input(frame, selection)
+        self._refresh_analysis_die_map()
 
     def set_workbook_groups(self, book):
         if self.workspace_type != 'wafer_map':
@@ -1590,6 +1610,8 @@ class MainWindow(QMainWindow):
         if finish_export_before_close(self, event):
             return
         if self.document.confirm_close():
+            if self._analysis_die_map is not None:
+                self._analysis_die_map.close()
             self.measurement_floating_editor.dock()
             self.document.closed()
             self.refresh_timer.stop()

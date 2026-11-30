@@ -86,6 +86,55 @@ class WorkbookCopyDataTests(unittest.TestCase):
             self.assertEqual(child.participating_positions(child.model.frame()), {1, 2, 3})
         self.assertEqual(parent.result.source_rows, (1, 2, 3))
 
+    def test_workbook_copy_offers_bias_in_correlation_trend_and_map(self):
+        parent = MatchingWindow()
+        self.addCleanup(self.close_window, parent)
+        reference, raw, _mappings = self.sources()
+        raw = raw.assign(**{"X(mm)": [-10, 10, -10, 10], "Y(mm)": [-10, -10, 10, 10]})
+        parent.set_reference_frame(reference)
+        parent.set_raw_frame(raw)
+        parent.result_mode.setCurrentText("Final")
+        parent.set_raw_frame(raw.assign(CD=["2.000", "6.000", "9.000", "12.000"]))
+        configure_match_fixture(parent, ParameterMapping("CD", "CD Reference", "CD"))
+        parent._set_row_checks({1}, False)
+        parent.run_analysis()
+
+        correlation = parent.open_correlation_workspace()
+        wafer_map = parent.open_stage_workspace("final")
+        for child in (correlation, wafer_map):
+            self.addCleanup(self.close_window, child)
+            if not child.copy_from_wkb_action.isChecked():
+                child.copy_from_wkb_action.trigger()
+            values = child.model.document_frame()
+            self.assertEqual(values["Die Seq"].tolist(), raw["Die Seq"].tolist())
+            self.assertEqual(values["CD"].tolist(), ["2.000", "6.000", "9.000", "12.000"])
+            self.assertEqual(values["CD Bias"].tolist(), ["0.0", "", "3.0", "4.0"])
+            self.assertEqual(values["CD Bias %"].tolist(), ["0.0", "", "50.0", "50.0"])
+            child._set_checked_values(child.parameter_list, ["CD Bias"])
+            child.update_plan()
+
+        from tests.test_wafer_static import finish_graphics
+
+        trend = correlation.sequence_page
+        trend.selector.selectAll()
+        trend.draw_plot()
+        self.assertTrue(trend.ready, trend.status.text())
+        curve = trend.plot_widgets[0].listDataItems()[0]
+        self.assertEqual(curve.yData.tolist(), [0.0, 3.0, 4.0])
+
+        plots = wafer_map.plot_page
+        plots.selector.selectAll()
+        plots.draw_maps()
+        finish_graphics(plots)
+        scene = plots.result["scenes"][0]
+        self.assertEqual(scene["layer"]["value"].tolist(), [0.0, 3.0, 4.0])
+        self.assertNotIn("CD Bias", parent.final_raw_model.document_frame())
+
+        parent.set_raw_frame(raw.assign(CD=["2.000", "6.000", "10.000", "12.000"]))
+        parent.run_analysis()
+        for child in (correlation, wafer_map):
+            self.assertEqual(child.model.document_frame()["CD Bias"].tolist(), ["0.0", "", "4.0", "4.0"])
+
     def test_parent_cut_keeps_linked_correlation_until_raw_is_replaced(self):
         from benchmarks.benchmark_memory_storage import settle
 
@@ -114,7 +163,7 @@ class WorkbookCopyDataTests(unittest.TestCase):
         settle(APP, [parent, child, wafer_map])
         self.assertTrue(parent.raw_model.document_frame().empty)
         pd.testing.assert_frame_equal(wafer_map.model.document_frame(), saved_map)
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), raw)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(raw.columns)], raw)
         pd.testing.assert_frame_equal(child.reference_model.document_frame(), saved_reference)
         self.assertEqual(child.selection_state(), saved_selection)
         self.assertTrue(child.copy_from_wkb_action.isChecked())
@@ -127,17 +176,17 @@ class WorkbookCopyDataTests(unittest.TestCase):
         parent.raw_view.setCurrentIndex(parent.raw_view.model().index(0, 0))
         QTest.keyClick(parent.raw_view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
         settle(APP, [parent, child, wafer_map])
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), incoming)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(incoming.columns)], incoming)
         pd.testing.assert_frame_equal(child.reference_model.document_frame(), saved_reference)
         self.assertEqual(child.selection_state(), saved_selection)
         self.assertTrue(child.copy_from_wkb_action.isChecked())
 
         parent.raw_model.undo.undo()  # Undo replacement returns to the temporary blank.
         settle(APP, [parent, child, wafer_map])
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), incoming)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(incoming.columns)], incoming)
         parent.raw_model.undo.undo()  # Undo cut restores the original source.
         settle(APP, [parent, child, wafer_map])
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), raw)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(raw.columns)], raw)
         self.assertEqual(child.selection_state(), saved_selection)
 
     def test_manual_raw_saved_before_parent_refresh_keeps_literal_edits_and_detaches_copy(self):
@@ -306,7 +355,7 @@ class WorkbookCopyDataTests(unittest.TestCase):
         updated = raw.assign(CD=["10.000", "2.000", "3.000", "4.000"])
         parent.set_raw_frame(updated)
         parent.run_analysis()
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), updated)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(updated.columns)], updated)
         pd.testing.assert_frame_equal(child.reference_model.document_frame(), manual)
         self.assertTrue(child.document.baseline.frames["reference_data"].empty,
                         "A Raw refresh must not accept the unsaved manual Reference draft")
@@ -314,7 +363,7 @@ class WorkbookCopyDataTests(unittest.TestCase):
         self.assertTrue(child.raw_model.document_frame().empty)
         pd.testing.assert_frame_equal(child.reference_model.document_frame(), manual)
         child.copy_from_wkb_action.trigger()
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), updated)
+        pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(updated.columns)], updated)
         pd.testing.assert_frame_equal(child.reference_model.document_frame(), manual)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "manual-reference-linked-raw.mwkb"
@@ -329,7 +378,7 @@ class WorkbookCopyDataTests(unittest.TestCase):
             updated["CD"] = ["20.000", "2.000", "3.000", "4.000"]
             restored.set_raw_frame(updated)
             restored.run_analysis()
-            pd.testing.assert_frame_equal(reopened.raw_model.document_frame(), updated)
+            pd.testing.assert_frame_equal(reopened.raw_model.document_frame().iloc[:, :len(updated.columns)], updated)
             pd.testing.assert_frame_equal(reopened.reference_model.document_frame(), manual)
 
     def test_copy_menu_replaces_the_duplicate_file_command_but_dynamic_keeps_its_only_command(self):
@@ -458,7 +507,10 @@ class WorkbookCopyDataTests(unittest.TestCase):
         self.assertEqual(copied["CD"].tolist(), ["9.100", "9.200", "9.300", "9.400"])
         source_columns = ["Wafer ID", "Die Seq", "CD", "Depth"]
         pd.testing.assert_frame_equal(copied[source_columns], updated[source_columns])
-        self.assertEqual(copied.columns.tolist(), ["Wafer ID", "Die Seq", "X", "Y", "CD", "Depth"])
+        self.assertEqual(copied.columns.tolist(), [
+            "Wafer ID", "Die Seq", "X", "Y", "CD", "Depth",
+            "CD Bias", "CD Bias %", "Depth Bias", "Depth Bias %",
+        ])
         with TemporaryDirectory() as folder:
             path = Path(folder) / "protected-copy.mwkb"
             parent.save_workbook(path)
@@ -550,7 +602,7 @@ class WorkbookCopyDataTests(unittest.TestCase):
         QTest.mouseClick(child.data_menu, Qt.MouseButton.LeftButton,
                          pos=child.data_menu.actionGeometry(child.copy_from_wkb_action).center())
         self.assertTrue(child.copy_from_wkb_action.isChecked())
-        pd.testing.assert_frame_equal(child.model.document_frame(), raw)
+        pd.testing.assert_frame_equal(child.model.document_frame().iloc[:, :len(raw.columns)], raw)
         child.model.edit({(0, 2): "X", (0, 3): "Y"})
         child.model.set_clipboard_locks(["X", "Y"])
         before = child.model.document_frame()

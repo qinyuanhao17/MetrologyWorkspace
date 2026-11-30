@@ -212,7 +212,8 @@ class LinkedSourceRefreshTests(unittest.TestCase):
         self.assertEqual(ticks, [True])
         self.finish()
         self.assertEqual(self.child.raw_model.document_frame().iloc[0]['CD'], '1.20000000000001')
-        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), self.parent.raw_model.document_frame())
+        source = self.parent.raw_model.document_frame()
+        pd.testing.assert_frame_equal(self.child.raw_model.document_frame().iloc[:, :len(source.columns)], source)
 
     def test_child_manual_edit_is_never_overwritten_by_a_prepared_result(self):
         self.start()

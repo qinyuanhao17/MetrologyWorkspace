@@ -270,6 +270,34 @@ class MatchWaferStatisticsTests(unittest.TestCase):
                 reopened.deleteLater()
                 APP.processEvents()
 
+    def test_wafer_statistics_hover_reports_values_for_bar_and_line(self):
+        from types import SimpleNamespace
+        from PyQt6.QtCore import QPointF
+
+        self.load(second=False)
+        self.window.run_analysis()
+        page = self.window.match_statistics_page
+        page.render()
+        mean = page.plots_by_parameter["CD"][0]
+        raw_bar = mean._statistics_bars[1]
+        raw_bar.hoverEvent(SimpleNamespace(isExit=lambda: False,
+            pos=lambda: QPointF(float(raw_bar.opts["x"][0]), 1.0)))
+        self.assertIn("Row 1", raw_bar.toolTip())
+        self.assertIn("Value: 3", raw_bar.toolTip())
+
+        page.set_plot_type("line")
+        page.render()
+        mean = page.plots_by_parameter["CD"][0]
+        raw = mean.listDataItems()[1].scatter
+        self.assertTrue(raw.opts["hoverable"])
+        point = raw.points()[0]
+        raw.sigHovered.emit(raw, [point], None)
+        tip = mean.getViewBox().toolTip()
+        self.assertIn("Row 1", tip)
+        self.assertIn("Value: 3", tip)
+        raw.sigHovered.emit(raw, [], None)
+        self.assertIn("Mean:", mean.getViewBox().toolTip())
+
     def test_single_wafer_matrix_divider_starts_at_three_fifths_and_can_move(self):
         self.load(second=False)
         window = self.window

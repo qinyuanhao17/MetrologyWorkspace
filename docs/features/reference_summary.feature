@@ -206,6 +206,13 @@ Feature: Summarize multi-vendor reference exports
       And Hide excluded rows hides each unchecked pair in both Wafer Alignment tables
       And Copy Reference leaves unchecked Raw row positions blank so pasted Ref values stay aligned
 
+    # Automation: ReferenceAlignmentTests.test_analysis_data_waits_for_plot_and_copies_reference_in_raw_input_order
+    Scenario: Copy every column shown in aligned Ref Data
+      Given a Ref sheet is paired with a Raw sheet in Wafer Alignment
+      When the engineer opens Copy Reference
+      Then the available columns match Ref Data, including aligned Wafer ID and Die Seq
+      And the copied rows retain their Raw input order with blanks at unpaired positions
+
     # Automation: ReferenceAlignmentTests.test_invalid_saved_group_options_leave_current_reference_document_intact
     Scenario: Reject invalid saved Group settings without changing the open Reference workspace
       Given the engineer already has a Reference workspace open

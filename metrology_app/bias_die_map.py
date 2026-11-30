@@ -93,25 +93,40 @@ def die_map_points(raw, source_rows, metadata=()):
     return tuple(points), tuple(issues)
 
 
-def refresh_bias_map(owner, window, parameter):
-    from .match_groups import applied_state, participation_rows
+def workbook_spectral_metadata(owner):
+    """Return the stored die coordinates without opening or decoding spectra."""
     from .workspace_frames import StoredFrame
+
+    metadata = []
+    for name, frame in owner._workspace_frames.items():
+        if name.endswith(".spectra") and name[:-8] not in owner._spectra_windows and "metadata" in frame.columns:
+            metadata.extend(frame.column_values("metadata") if isinstance(frame, StoredFrame) else frame["metadata"])
+    for viewer in owner._spectra_windows.values():
+        metadata.extend({"identity": {name: getattr(s.identity, name) for name in ("wafer", "lot", "pad", "die_seq")},
+                         "x_mm": s.x_mm, "y_mm": s.y_mm} for s in viewer.catalog.spectra)
+    return metadata
+
+
+def _refresh_test_flags(owner, window):
+    from .match_groups import flag_value
+
+    flags = owner.group_controls.flags_frame()["TestFlag"]
+    window.update_test_flags(
+        {f"source-row:{row}": int(value) for row, flag in enumerate(flags) if (value := flag_value(flag))},
+        flag_values=[int(value) for value in owner.test_flag_values()],
+    )
+
+
+def refresh_bias_map(owner, window, parameter):
     result = owner.result
     raw = owner._active_raw_frame()
-    participation = participation_rows(raw, applied_state(owner.group_controls.state)["data_selection"])
+    participation = result.source_rows
     selected_rows = out_of_range_rows(result, parameter)
     signature = (id(owner._active_raw_frame()), id(result), tuple(result.source_rows),
                  tuple((name, id(frame)) for name, frame in owner._workspace_frames.items() if name.endswith(".spectra")),
                  tuple((name, id(viewer.catalog.spectra)) for name, viewer in owner._spectra_windows.items()))
     if getattr(window, "_bias_points_signature", None) != signature:
-        metadata = []
-        for name, frame in owner._workspace_frames.items():
-            if name.endswith(".spectra") and name[:-8] not in owner._spectra_windows and "metadata" in frame.columns:
-                metadata.extend(frame.column_values("metadata") if isinstance(frame, StoredFrame) else frame["metadata"])
-        for viewer in owner._spectra_windows.values():
-            metadata.extend({"identity": {name: getattr(s.identity, name) for name in ("wafer", "lot", "pad", "die_seq")},
-                             "x_mm": s.x_mm, "y_mm": s.y_mm} for s in viewer.catalog.spectra)
-        points, window._bias_issues = die_map_points(raw, range(len(raw)), metadata)
+        points, window._bias_issues = die_map_points(raw, range(len(raw)), workbook_spectral_metadata(owner))
         if points != getattr(window, "_bias_points", None):
             window._bias_points = points
         window._bias_points_signature = signature
@@ -119,9 +134,9 @@ def refresh_bias_map(owner, window, parameter):
     selected = {f"source-row:{row}" for row in selected_rows}
     wafers = {(p.identity.wafer, p.identity.lot, p.identity.pad) for p in points if p.key in selected}
     context = tuple(p for p in points if (p.identity.wafer, p.identity.lot, p.identity.pad) in wafers)
-    window.update_participation({f"source-row:{row}" for row in participation})
-    window.set_data(context, checked_keys=selected,
-                    selected_keys=window._selected_keys & {point.key for point in context})
+    _refresh_test_flags(owner, window)
+    window.install_points(context, checked=selected,
+                          participating={f"source-row:{row}" for row in participation})
     window.setWindowTitle(f"{parameter} — Out-of-range Die Map")
     window.empty.setText("No out-of-range points." if not selected else "No matching XY coordinates in mm. Load spectra or supply X (mm) / Y (mm).")
     missing = len(selected - {p.key for p in points})
@@ -131,10 +146,26 @@ def refresh_bias_map(owner, window, parameter):
 
 def open_bias_map(owner, parameter):
     from PyQt6 import sip
-    from .spectra_map import SpectraMapWindow
+    from .analysis_die_map import AnalysisDieMapWindow
     window = owner._bias_die_maps.get(parameter)
     if window is None or sip.isdeleted(window):
-        window = SpectraMapWindow(owner, read_only=True)
+        window = AnalysisDieMapWindow(owner, outliers=True)
+
+        def source_rows(keys):
+            if (owner.result is None
+                    or window._bias_points_signature[0] != id(owner._active_raw_frame())):
+                return set()
+            return {int(key.removeprefix("source-row:")) for key in keys}
+
+        def set_checked(keys, checked):
+            changed = owner._change_chart_checks(source_rows(keys), checked)
+            return {f"source-row:{row}" for row in changed}
+
+        def set_flags(keys, value):
+            owner._set_chart_flags(source_rows(keys), value)
+            _refresh_test_flags(owner, window)
+
+        window.set_source_editors(set_checked, set_flags)
         owner._bias_die_maps[parameter] = window
     refresh_bias_map(owner, window, parameter)
     window.show()

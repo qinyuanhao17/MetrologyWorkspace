@@ -686,6 +686,13 @@ class ReferenceAlignmentTests(unittest.TestCase):
             copied = clipboard_frame(app.clipboard().text())
             self.assertEqual(list(copied.columns), requested)
             self.assertEqual(copied['CD'].tolist(), ['001.00', '', '002.00', '000.00'])
+        columns = ["Wafer ID", "Die Seq", "Ref Die Seq", "FIELD X", "CD"]
+        analysis.copy_reference(columns)
+        copied = clipboard_frame(app.clipboard().text())
+        self.assertEqual(copied.columns.tolist(), columns)
+        self.assertEqual(copied["Die Seq"].tolist(), ["02", "", "03", "01"])
+        self.assertEqual(copied["Ref Die Seq"].tolist(), ["82", "", "80", "81"])
+
         alignment.clear_links()
         self.assertFalse(window.data_selection_action.isEnabled())
         self.assertTrue(window.analysis.model.document_frame().empty)
@@ -938,7 +945,7 @@ class ReferenceAlignmentTests(unittest.TestCase):
             self.assertEqual(model.rowCount(), 3)
             self.assertEqual([model.index(row, column).data() for row in (1, 2)], values)
             self.assertEqual(sheet.source_rows, [2, 3, 4])
-        for columns in (['CD'], ['WaferID', 'CD']):
+        for columns in (['CD'], ['Wafer ID', 'CD']):
             analysis.copy_reference(columns)
             self.assertEqual(clipboard_frame(app.clipboard().text())['CD'].tolist(), ['1', '', '3'])
 
@@ -958,10 +965,10 @@ class ReferenceAlignmentTests(unittest.TestCase):
             window.data_selection_action.trigger()
         for sheet in (page.ref, page.raw):
             self.assertIs(sheet.view.model(), sheet.model)
-        analysis.copy_reference(['WaferID', 'CD'])
+        analysis.copy_reference(['Wafer ID', 'CD'])
         self.assertEqual(clipboard_frame(app.clipboard().text())['CD'].tolist(), ['1', '', '3'])
         window.change_analysis_rows({1}, True)
-        analysis.copy_reference(['WaferID', 'CD'])
+        analysis.copy_reference(['Wafer ID', 'CD'])
         self.assertEqual(clipboard_frame(app.clipboard().text())['CD'].tolist(), ['1', '2', '3'])
 
     def test_loaded_outputs_preserve_raw_edits_and_trends_when_either_tab_switches(self):

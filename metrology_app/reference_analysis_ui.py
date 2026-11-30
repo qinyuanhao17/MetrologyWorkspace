@@ -114,11 +114,14 @@ class ReferenceAnalysisPages(CorrelationWindow):
             self._refresh_source_flags(self._measurement_frame(raw))
         source = 'Aligned Reference' if len(frame) else 'Link the wafers and plot XY Bias in Wafer Alignment.'
         self.reference_values = values
-        columns = self.owner.alignment.ref.columns()
+        ref_sheet = self.owner.alignment.ref
+        columns = ref_sheet.columns()
         identity = {columns.wafer, columns.lot, columns.pad, columns.field_x,
                     columns.field_y, columns.x, columns.y}
         self.reference_parameters = tuple(
-            display for name, display in zip(values.columns, frame.columns[-len(values.columns):])
+            display for name, display in zip(
+                ref_sheet.model.source_headers(), frame.columns[len(self._raw_metadata):],
+            )
             if name not in identity and not is_metadata_column(name)
         )
         self.set_sources(frame, raw, None, 'Aligned', align_reference=False)

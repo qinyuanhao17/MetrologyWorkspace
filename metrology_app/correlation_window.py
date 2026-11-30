@@ -1208,10 +1208,12 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def default_parameters(self, metrics):
         """Correlation starts with all useful numeric columns selected."""
-        return [metric for metric in metrics if parameter_checked_by_default(metric)]
+        workbook_bias = set(self._frame.attrs.get("workbook_bias_columns", ()))
+        return [metric for metric in metrics
+                if metric not in workbook_bias and parameter_checked_by_default(metric)]
 
     def default_reference_parameters(self, metrics):
-        return self.default_parameters(metrics)
+        return [metric for metric in metrics if parameter_checked_by_default(metric)]
 
     def set_table(self, frame, source, **kwargs):
         if kwargs.get("report_paste"):
@@ -1650,6 +1652,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.correlation_page.set_input(frame, selection)
         self.sequence_page.set_input(frame, trend_selection)
         self.wafer_statistics_page.set_input(frame, trend_selection)
+        self._refresh_analysis_die_map()
 
 
 __all__ = ["CorrelationWindow", "RAW_COLOR", "REFERENCE_COLOR"]

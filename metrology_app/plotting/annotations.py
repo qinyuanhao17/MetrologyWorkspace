@@ -41,7 +41,8 @@ def set_plot_statistics(widget, series, enabled=True):
             if target is None:
                 return
             tips = target._hover_point_tips
-            tips[scatter] = "\n\n".join(point_tip(point.pos().x(), point.pos().y(), point.data())
+            formatter = getattr(scatter, "_statistics_point_tip", point_tip)
+            tips[scatter] = "\n\n".join(formatter(point.pos().x(), point.pos().y(), point.data())
                                        for point in points[:3])
             text = next((tip for tip in tips.values() if tip), target._statistics_text)
             for view in [target.getViewBox(), *target.secondary_views]:
@@ -55,7 +56,7 @@ def point_tip(x, y, data):
     return f"Die: {die}\nX: {x:.12g}\nY: {y:.12g}"
 
 
-def attach_point_hover(item, dies):
+def attach_point_hover(item, dies, *, tip=point_tip):
     """Keep die labels aligned with the actual full-resolution point arrays."""
     dies = list(dies)
     if item.xData is None and not dies:
@@ -64,7 +65,8 @@ def attach_point_hover(item, dies):
         raise ValueError("Die labels must match plotted observations.")
     item.opts["data"] = dies
     item.scatter.opts["hoverable"] = True
-    item.scatter.opts["tip"] = point_tip
+    item.scatter.opts["tip"] = tip
+    item.scatter._statistics_point_tip = tip
     item.scatter.setPointData(dies)
 
 

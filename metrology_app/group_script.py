@@ -85,8 +85,9 @@ def import_group_script(text, raw, current):
 
 
 def open_group_script(controls):
-    from PyQt6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
-                                QPlainTextEdit, QPushButton, QVBoxLayout)
+    from PyQt6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+    from .widgets import ScriptEditor
     class GroupScriptDialog(QDialog):
         def __init__(self):
             super().__init__(controls, objectName='groupScriptDialog')
@@ -94,8 +95,7 @@ def open_group_script(controls):
             self.resize(760,560)
             layout = QVBoxLayout(self)
             layout.addWidget(QLabel('Copy Groups to another window, or paste a script. Match by Wafer / Lot / PAD / Die.'))
-            self.editor = QPlainTextEdit(objectName='groupScriptText')
-            self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            self.editor = ScriptEditor(objectName='groupScriptText')
             layout.addWidget(self.editor,1)
             self.message = QLabel(objectName='hint')
             self.message.setWordWrap(True)
@@ -103,7 +103,7 @@ def open_group_script(controls):
             row = QHBoxLayout()
             for attr, label, slot in (
                 ('copy_button','Copy Group Script',self.copy_script),
-                ('paste_button','Paste from Clipboard',lambda:self.editor.setPlainText(QApplication.clipboard().text())),
+                ('paste_button','Paste from Clipboard',self.editor.paste_script),
                 ('apply_button','Apply Script',self.apply_script),
                 ('close_button','Close',self.hide)):
                 button = QPushButton(label)
@@ -117,11 +117,13 @@ def open_group_script(controls):
                 setattr(self,attr,button)
                 button.clicked.connect(slot)
                 row.addWidget(button)
+                if attr == 'paste_button':
+                    self.undo_button, self.redo_button = self.editor.add_history_buttons(row)
             layout.addLayout(row)
 
         def refresh_script(self):
             try:
-                self.editor.setPlainText(controls.group_script())
+                self.editor.sync_script(controls.group_script())
                 self.message.clear()
                 return True
             except ValueError as error:
@@ -135,7 +137,7 @@ def open_group_script(controls):
 
         def apply_script(self):
             try:
-                controls.apply_group_script(self.editor.toPlainText())
+                self.editor.apply_script(controls.group_script, controls.apply_group_script)
             except ValueError as error:
                 self.message.setText(str(error))
             else:

@@ -167,7 +167,8 @@ class InteractivePlotWidget(pg.PlotWidget):
         parent = scatter.parentItem()
         item = parent if isinstance(parent, pg.PlotDataItem) else scatter
         self.point_selection.apply_saved(item)
-        if self.point_selection.data is not None and self.point_selection.data.preview_keys:
+        edits = self.point_selection.data
+        if edits is not None and (edits.preview_keys or edits.preview_rows):
             self.point_selection.update_preview()
 
     def mouseDoubleClickEvent(self, event):

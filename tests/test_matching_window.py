@@ -2553,6 +2553,30 @@ class MatchingWindowTests(unittest.TestCase):
                 reopened.deleteLater()
                 APP.processEvents()
 
+    def test_bias_plot_can_copy_its_data_as_one_pasteable_column(self):
+        from metrology_app.sheet import clipboard_rows
+
+        window = self.window
+        window.result_mode.setCurrentText("Final")
+        window.set_reference_frame(pd.DataFrame({"CD Reference": ["0", "5", "10"]}))
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1"] * 3, "Die Seq": [1, 2, 3],
+                                           "CD": ["1", "6", "12"]}))
+        configure_match_fixture(window)
+        window.percent_bias.setChecked(True)
+        window.run_analysis()
+
+        for key, expected in (
+            ("bias", [["CD Bias"], ["1.0"], ["1.0"], ["2.0"]]),
+            ("bias-percent", [["CD Bias %"], [""], ["20.0"], ["20.0"]]),
+        ):
+            chart = window.plot_groups["CD"]["plots"][key]
+            menu = chart.getViewBox().getMenu(None)
+            menu.aboutToShow.emit()
+            action = next(action for action in menu.actions() if action.text() == "Copy Data Column")
+            self.assertTrue(action.isEnabled())
+            action.trigger()
+            self.assertEqual(clipboard_rows(APP.clipboard().text()), expected)
+
     def test_bias_limit_updates_mapping_count_without_redrawing_and_reopens(self):
         window = self.window
         window.match_type.setCurrentText("TEM")
@@ -3024,7 +3048,16 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertTrue(workspace.shown)
         restored_reference, restored_raw, mappings, mode = workspace.inputs
         self.assertTrue(restored_reference.empty, "Reference starts manual, not copied from WKB")
-        pd.testing.assert_frame_equal(restored_raw, self.raw())
+        raw = self.raw()
+        pd.testing.assert_frame_equal(restored_raw.loc[:, raw.columns], raw)
+        self.assertEqual(list(restored_raw.columns[len(raw.columns):]), [
+            "CD_Bot Bias", "CD_Bot Bias %", "SPA Bias", "SPA Bias %",
+        ])
+        result = self.window._analysis_workspace_workbook().analyze()
+        for parameter in ("CD_Bot", "SPA"):
+            for metric in ("Bias", "Bias %"):
+                np.testing.assert_allclose(restored_raw[f"{parameter} {metric}"],
+                                           result.series(parameter)[metric])
         self.assertEqual(
             [mapping.name for mapping in mappings], ["CD_Bot", "SPA"]
         )
@@ -6087,7 +6120,8 @@ class MatchingWindowTests(unittest.TestCase):
             with pd.ExcelFile(excel_path, engine="openpyxl") as book:
                 self.assertEqual(book.sheet_names, [
                     "_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)",
-                    "FM_Wafer Map   Radius 1", "FM_Wafer Map   Radius 1_2", "RSQ (WO Card)",
+                    "RSQ (WO Card)", "FullMap (WO Card)", "FullMap (W Card)",
+                    "Wafer Map   Radius 1 F (W Card)",
                 ])
             from openpyxl import load_workbook
             exported = load_workbook(excel_path)
@@ -6096,7 +6130,7 @@ class MatchingWindowTests(unittest.TestCase):
             # openpyxl/pandas cannot calculate its formula caches. Verify both
             # the untouched source table and every prepared parameter link.
             fullmaps = []
-            for title in ("FM_Wafer Map   Radius 1", "FM_Wafer Map   Radius 1_2"):
+            for title in ("FullMap (WO Card)", "FullMap (W Card)"):
                 sheet = exported[title]
                 self.assertEqual(sheet["A1"].value, "Wafer")
                 source_column = next(cell.column for cell in sheet[1] if cell.value == "Wafer ID")
@@ -6116,7 +6150,10 @@ class MatchingWindowTests(unittest.TestCase):
             self.assertIn("PMISH+Card", exported_values)
             self.assertIn("Bias", exported_values)
             pd.testing.assert_frame_equal(preview_fullmap, expected_preview[list(final.columns)], check_dtype=False)
-            pd.testing.assert_frame_equal(final_fullmap, expected_final[list(final.columns)], check_dtype=False)
+            final_source = expected_final.loc[:, final.columns].copy()
+            for parameter in ("CD_Bot", "SPA"):
+                final_source[parameter] = pd.to_numeric(final_source[parameter])
+            pd.testing.assert_frame_equal(final_fullmap, final_source, check_dtype=False)
             exported.close()
             self.assertTrue(image_workbook.is_file())
             self.assertEqual(list(image_folder.glob("*.png")), [])

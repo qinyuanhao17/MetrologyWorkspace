@@ -87,6 +87,58 @@ class DieMapSelectionTests(unittest.TestCase):
         self.assertEqual(viewer._selected_keys, {first})
         self.assertEqual(viewer.test_flags, {first: 1})
 
+    def test_analysis_die_maps_are_linked_to_only_their_owning_plots_in_red(self):
+        import pandas as pd
+        from metrology_app.appearance import SELECTION_HIGHLIGHT_COLOR
+        from metrology_app.correlation_window import CorrelationWindow
+        from metrology_app.window import MainWindow
+        from tests.test_wafer_static import finish_graphics
+
+        frame = pd.DataFrame({"Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+                              "X(mm)": [-30, 30, -30, 30], "Y(mm)": [-30, -30, 30, 30],
+                              "CD": [1., 2., 4., 3.]})
+        correlation, wafer = CorrelationWindow(), MainWindow()
+        for owner in (correlation, wafer):
+            owner.document.force_close = True
+            self.addCleanup(owner.deleteLater)
+            self.addCleanup(owner.close)
+            owner.set_table(frame, "Raw Data")
+            owner._set_checked_values(owner.parameter_list, ["CD"])
+            owner.update_plan()
+            self.assertIs(owner.tabs.cornerWidget(), owner.die_map_button)
+            owner.die_map_button.click()
+
+        trend = correlation.sequence_page
+        trend.selector.selectAll()
+        trend.draw_plot()
+        self.assertTrue(trend.ready, trend.status.text())
+        chart = trend.plot_widgets[0]
+        map_window = correlation._analysis_die_map
+        map_window._points_selected({"source-row:1"}, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(correlation._chart_edits.preview_rows, {1})
+        self.assertEqual(len(chart.point_selection.preview.data), 1)
+        self.assertEqual(chart.point_selection.preview.opts["pen"].color().name().lower(),
+                         SELECTION_HIGHLIGHT_COLOR.lower())
+        self.assertFalse(wafer._analysis_die_map._selected_keys)
+
+        page = wafer.plot_page
+        page.selector.selectAll()
+        page.draw_maps()
+        finish_graphics(page)
+        wafer._chart_edits.highlight((), rows={2})
+        self.assertEqual(wafer._analysis_die_map._selected_keys, {"source-row:2"})
+        self.assertEqual(map_window._selected_keys, {"source-row:1"})
+        wafer._analysis_die_map._points_selected({"source-row:3"}, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(wafer._chart_edits.preview_rows, {3})
+        self.assertTrue(page.scroll.chart_preview_is_selection)
+        self.assertTrue(wafer.radius_page.scroll.chart_preview_is_selection)
+
+        correlation.set_sources(pd.DataFrame({"CD": [1., 2., 4., 3.]}), frame, ())
+        map_window.refresh_source()
+        correlation._chart_edits.highlight((), rows={0})
+        self.assertEqual(map_window._selected_keys, {"source-row:4"})
+        self.assertEqual(map_window.point_count, 4)
+
     def test_read_only_outlier_map_copies_identity_selection_to_all_sme_members(self):
         from metrology_app.bias_die_map import DieMapPoint
         viewer, target, sources = self.viewer()

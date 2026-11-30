@@ -42,6 +42,7 @@ class StaticMapView(pg.GraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.data_point_edits = None
         self.chart_preview_rows = frozenset()
+        self.chart_preview_is_selection = False
         self.point_removal_handler = None
         self._box_selection = {}
         self._removed_rows = {}
@@ -112,9 +113,11 @@ class StaticMapView(pg.GraphicsView):
 
     def set_chart_preview_rows(self, rows):
         preview = frozenset(int(row) for row in rows if isinstance(row, Integral))
-        if preview != self.chart_preview_rows or self._box_selection:
+        selected = bool(self.data_point_edits is not None and self.data_point_edits.die_map_selection)
+        if preview != self.chart_preview_rows or selected != self.chart_preview_is_selection or self._box_selection:
             self._box_selection.clear()
             self.chart_preview_rows = preview
+            self.chart_preview_is_selection = selected
             self.viewport().update()
 
     def _remove_panel_points(self, panel, rows):
@@ -310,8 +313,9 @@ def panel_chart_preview(panel):
         for view in scene.views():
             if isinstance(view, StaticMapView):
                 selected, _removed = view.panel_point_state(panel)
-                return view.chart_preview_rows.difference(selected)
-    return ()
+                color = SELECTION_HIGHLIGHT_COLOR if view.chart_preview_is_selection else SELECTION_LINKED_COLOR
+                return view.chart_preview_rows.difference(selected), color
+    return (), SELECTION_LINKED_COLOR
 
 
 def paint_point_selection(panel, painter):
@@ -328,12 +332,12 @@ def paint_point_selection(panel, painter):
 
 
 def paint_chart_preview(panel, painter, *, rows=None):
-    preview = panel_chart_preview(panel) if rows is None else rows
+    preview, color = panel_chart_preview(panel) if rows is None else (rows, SELECTION_LINKED_COLOR)
     if not preview:
         return
     _selected, removed = panel_point_state(panel) if hasattr(panel, "scene") else ((), ())
     painter.save()
-    painter.setPen(QPen(QColor(SELECTION_LINKED_COLOR), 2.4))
+    painter.setPen(QPen(QColor(color), 2.4))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     for row, position in zip(panel.point_rows(), panel._pixel_positions):
         if row in preview and row not in removed:

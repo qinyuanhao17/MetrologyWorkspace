@@ -19,6 +19,7 @@ import pandas as pd
 import pyqtgraph as pg
 import pyqtgraph.exporters
 from PyQt6 import sip
+from .linked_refresh import with_workbook_bias, workbook_map_source
 from .plotting.parameter_layout import ParameterPlotArea, normalize_plot_layouts
 from PyQt6.QtCore import (
     QAbstractTableModel, QDateTime, QEasingCurve, QEvent, QMimeData, QModelIndex, QPoint, QRect, QRectF,
@@ -3848,7 +3849,8 @@ class MatchingWindow(QMainWindow):
         if existing is not None:
             return existing
         book = self._analysis_workspace_workbook()
-        manual_new = self._workspace_states.get(scope, {}).get("data_override") and "ui" not in self._workspace_states[scope]
+        saved = self._workspace_states.get(scope, {})
+        manual_new = saved.get("data_override") and "ui" not in saved
         if book is not None and self.result is None and not manual_new:
             self.run_analysis()
         self.workbook = book
@@ -3856,7 +3858,13 @@ class MatchingWindow(QMainWindow):
         if manual_new:
             frame = pd.DataFrame()
         elif book is not None:
+            copied = saved.get("ui", {}).get("copy_from_wkb", book.match_type != "TEM")
             frame = book.stage_frame(stage, apply_card=False, apply_selection=False)
+            if copied:
+                if frame.empty and book.match_type == "TEM":
+                    frame = workbook_map_source(book, stage, use_snapshot=False)
+                else:
+                    frame = with_workbook_bias(book, frame, stage=str(stage).lower())
         else:
             frame = getattr(self, f"{stage}_map_frame")
             if frame is None:
@@ -4149,6 +4157,7 @@ class MatchingWindow(QMainWindow):
             source.frame if source is not None else raw.copy(),
             mappings,
             str(self.match_type.currentText()),
+            self.result_mode.currentText().lower(),
         )
 
     @staticmethod
@@ -4159,7 +4168,7 @@ class MatchingWindow(QMainWindow):
             left[0].equals(right[0])
             and left[1].equals(right[1])
             and left[2] == right[2]
-            and left[3] == right[3]
+            and left[3:] == right[3:]
         )
 
     def remember_stage_inputs(self):
@@ -4559,16 +4568,13 @@ class MatchingWindow(QMainWindow):
             prepared = getattr(getattr(workspace, "model", None), "_linked_prepared_load", None)
             if kind == "map" and prepared is not None and "source_frame" in prepared:
                 frame = prepared.get('load_frame', prepared["source_frame"])
-            elif kind == "map" and not self._workspace_data_follows_workbook():
-                source = book.final_match_raw if stage == "final" and book.final_match_raw is not None else book.raw
-                frame = book.participating_frame(source, paired_source=True, apply_selection=False)
-            else:
-                frame = (
-                    self.workbook.stage_frame(stage, apply_card=False, apply_selection=False,
-                                              use_snapshot=not (reset_data or getattr(workspace, "_copy_from_wkb", False)))
-                    if kind == "map"
-                    else self.workbook.dynamic_frame(stage, apply_card=False, apply_selection=applies)
+            elif kind == "map":
+                frame = workbook_map_source(
+                    book, stage,
+                    use_snapshot=not (reset_data or getattr(workspace, "_copy_from_wkb", False)),
                 )
+            else:
+                frame = book.dynamic_frame(stage, apply_card=False, apply_selection=applies)
             label = "Wafer Map / Radius" if kind == "map" else "Dynamic"
             protects_metadata = kind == "map" and bool(getattr(getattr(workspace, "model", None), "clipboard_locks", ()))
             if protects_metadata:
@@ -4644,8 +4650,11 @@ class MatchingWindow(QMainWindow):
 
     def _child_correlation_frames(self, workspace, *, book=None):
         """Complete editor sources; participation and visibility are separate."""
+        prepared = getattr(getattr(workspace, "model", None), "_linked_prepared_load", None)
+        if prepared is not None and "source_frame" in prepared:
+            return self.reference_frame, prepared["source_frame"]
         raw = self._active_raw_frame()
-        return self.reference_frame, raw
+        return self.reference_frame, with_workbook_bias(book, raw)
 
     def _set_correlation_participation(self, workspace, book):
         if book is not None:
@@ -4695,7 +4704,8 @@ class MatchingWindow(QMainWindow):
         if context is None:
             return []
         kind, stage = context
-        if kind in ("map", "dynamic") and not self._workspace_data_follows_workbook():
+        copied_map = kind == "map" and getattr(workspace, "_copy_from_wkb", False)
+        if kind in ("map", "dynamic") and not (self._workspace_data_follows_workbook() or copied_map):
             return []
         try:
             current_rows = len(workspace.model.frame())
@@ -5565,6 +5575,12 @@ class MatchingWindow(QMainWindow):
             plot.getPlotItem().setContentsMargins(6, 4, 8, 8)
             if name in {"bias", "bias-percent"}:
                 plot.getAxis("left").enableAutoSIPrefix(False)
+                copy_column = plot.getViewBox().getMenu(None).addAction("Copy Data Column")
+                copy_column.setEnabled(False)
+                copy_column.triggered.connect(
+                    lambda _checked, chart=plot: self._copy_bias_data_column(chart)
+                )
+                plot._copy_data_column_action = copy_column
             plots[name] = plot
         primary_width = 340
         plot_container = ParameterPlotArea(plots, plot_height=primary_height)
@@ -5781,6 +5797,12 @@ class MatchingWindow(QMainWindow):
         return (counts.get("match") == 2 and counts.get("trend") == 2
                 and all(counts.get(name, 1) == 1 for name in ("bias", "bias-percent")))
 
+    @staticmethod
+    def _copy_bias_data_column(plot):
+        QApplication.clipboard().setText(
+            plot._bias_data_column.to_csv(index=False, lineterminator="\n")
+        )
+
     def _draw_parameter_group(self, parameter, group, *, refresh="full", data=None):
         """Paint one parameter card.
 
@@ -5967,9 +5989,12 @@ class MatchingWindow(QMainWindow):
                 pen=pg.mkPen("#8a8f98", width=1, style=Qt.PenStyle.DashLine),
             ), ignoreBounds=True)
             bias_percent_plot.setTitle("Bias %")
-        for name in ("bias", "bias-percent"):
+        for name, metric in (("bias", "Bias"), ("bias-percent", "Bias %")):
             plot = plots.get(name)
             if plot is not None:
+                values = data[metric]
+                plot._bias_data_column = values.where(np.isfinite(values)).rename(f"{parameter} {metric}")
+                plot._copy_data_column_action.setEnabled(bool(len(values)))
                 for curve in plot.listDataItems():
                     if curve.xData is not None and len(curve.xData) == len(chart_rows):
                         plot.set_point_rows(curve.scatter, chart_rows)

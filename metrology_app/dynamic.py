@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import groupby
 import re
 
 import numpy as np
@@ -33,11 +34,25 @@ def _cycle_from_run_paths(frame, path_column):
 def _cycle_from_die_order(frame, die_column):
     if die_column not in frame:
         raise ValueError(f"Dynamic data requires a {die_column!r} column.")
+    die_keys = [
+        str(value).strip() if not pd.isna(value) else f"<missing:{position}>"
+        for position, value in enumerate(frame[die_column])
+    ]
+    block_cycles = []
+    completed_dies = set()
+    for die, block in groupby(die_keys):
+        if die in completed_dies:
+            break
+        completed_dies.add(die)
+        block_cycles.extend(number for number, _ in enumerate(block, start=1))
+    else:
+        # Each die occupies one block: align its nth observation with cycle n.
+        return pd.Series(block_cycles, index=frame.index, dtype=int)
+
     cycle = 1
     seen = set()
     result = []
-    for position, value in enumerate(frame[die_column]):
-        key = str(value).strip() if not pd.isna(value) else f"<missing:{position}>"
+    for key in die_keys:
         if key in seen:
             cycle += 1
             seen.clear()

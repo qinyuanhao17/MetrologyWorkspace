@@ -9,7 +9,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QTimer, Qt, pyqtSignal
 from PyQt6.QtCore import QRectF
-from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence, QPalette, QPainter, QPainterPath, QPixmap, QTransform, QUndoCommand, QUndoStack
+from PyQt6.QtGui import QAction, QColor, QKeySequence, QPalette, QPainter, QPainterPath, QTransform, QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -33,31 +33,10 @@ from .settings import apply_theme as apply_window_theme, get_settings, theme_sty
 from .sme_spectra import SpectrumFile, natural_key
 from .appearance import SELECTION_HIGHLIGHT_COLOR
 from .spectra_plots import HIGHLIGHT_COLOR, SpectrumViewMenu, test_flag_color
+from .widgets import selection_history_button
 
 TILE_WIDTH, TILE_HEIGHT = 420, 496
 GRID_MARGIN, GRID_SPACING = 12, 12
-
-
-def _selection_history_icon(forward):
-    pixmap = QPixmap(40, 40)
-    pixmap.setDevicePixelRatio(2)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    if forward:
-        painter.translate(20, 0)
-        painter.scale(-1, 1)
-    painter.setPen(pg.mkPen('#737880', width=1.8))
-    path = QPainterPath()
-    path.moveTo(4, 8)
-    path.cubicTo(9, 3, 17, 5, 17, 11)
-    path.cubicTo(17, 15, 13, 17, 10, 16)
-    path.moveTo(4, 3)
-    path.lineTo(4, 8)
-    path.lineTo(9, 8)
-    painter.drawPath(path)
-    painter.end()
-    return QIcon(pixmap)
 
 
 class _DieSelectionEdit(QUndoCommand):
@@ -379,7 +358,9 @@ class WaferPointPlot(QWidget):
         selected = sum(bool(self._selected_keys.intersection(keys)) for keys in self._spot_keys)
         mixed = states.count("Mixed")
         count = states.count('Checked') if self._participating_keys is None else states.count('Out of range')
-        text = f"{len(states)} points · {count} {self._checked_label}"
+        text = f"{len(states)} points"
+        if self._checked_label:
+            text += f" · {count} {self._checked_label}"
         if self._participating_keys is not None:
             text += f" · {states.count('Normal')} normal · {states.count('Excluded')} excluded"
         if mixed:
@@ -506,6 +487,7 @@ class SpectraMapWindow(QMainWindow):
         fit_window_to_screen(self, (1360, 900), minimum=(500, 640))
         self._spectra: tuple[SpectrumFile, ...] = ()
         self._read_only = read_only
+        self._source_set_checked = None
         from .plotting.selection import DataPointEdits
         self._chart_edits = DataPointEdits(self._change_plot_checks)
         self._removed_map_keys = {}
@@ -581,11 +563,8 @@ class SpectraMapWindow(QMainWindow):
             key_action.triggered.connect(lambda _=False, operation=name: self._selection_shortcut(operation))
             self.addAction(key_action)
             setattr(self, f'{name}_selection_shortcut_action', key_action)
-            button = QPushButton(objectName='subtle')
-            button.setIcon(_selection_history_icon(name == 'redo'))
-            button.setFixedSize(32, 32)
-            button.setAccessibleName(f'{name.title()} Selection')
-            button.setToolTip(f'{name.title()} Selection ({shortcut})')
+            label = f'{name.title()} Selection'
+            button = selection_history_button(name == 'redo', label, tooltip=f'{label} ({shortcut})')
             button.setEnabled(action.isEnabled())
             action.changed.connect(lambda a=action, b=button: b.setEnabled(a.isEnabled()))
             button.clicked.connect(action.trigger)
@@ -758,7 +737,14 @@ class SpectraMapWindow(QMainWindow):
             for plot in self.wafer_plots.values():
                 plot.set_participating(participating)
 
+    def set_source_editors(self, set_checked, set_flags):
+        self._source_set_checked = set_checked
+        self._chart_edits.set_flag = set_flags
+        self._chart_edits.flag_values = lambda: self._flag_values
+
     def _change_plot_checks(self, keys, checked):
+        if self._source_set_checked is not None:
+            return self._source_set_checked(keys, checked)
         if self._read_only:
             return set()
         valid = {source.key for source in self._spectra}
@@ -781,7 +767,7 @@ class SpectraMapWindow(QMainWindow):
             self._populate_wafer_plot(wafer, plot)
 
     def _point_check_requested(self, keys, checked):
-        if self._read_only:
+        if self._read_only and self._source_set_checked is None:
             return
         if checked:
             self._change_plot_checks(keys, True)
@@ -882,10 +868,14 @@ class SpectraMapWindow(QMainWindow):
         if event.type() == QEvent.Type.FocusOut and isinstance(watched, pg.PlotWidget):
             self._flag_input_timer.stop()
             self._flag_input = ''
-        if (event.type() == QEvent.Type.KeyPress and not self._read_only
+        if (event.type() == QEvent.Type.KeyPress
+                and (not self._read_only or self._source_set_checked is not None)
                 and self._selected_keys and isinstance(watched, pg.PlotWidget)
                 and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier |
                     Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
+            if self._source_set_checked is not None and event.key() == Qt.Key.Key_U:
+                self._chart_edits.uncheck(self._selected_keys)
+                return True
             text = event.text()
             if text and text in '0123456789-+':
                 self._enter_flag_text(text)
@@ -921,8 +911,11 @@ class SpectraMapWindow(QMainWindow):
             value = int(text)
         except ValueError:
             return
-        if not self._read_only and value in self._flag_values and self._selected_keys:
-            self.test_flags_changed.emit({key:value for key in self._selected_keys})
+        if value in self._flag_values and self._selected_keys:
+            if self._source_set_checked is not None:
+                self._chart_edits.set_flag(self._selected_keys, value)
+            elif not self._read_only:
+                self.test_flags_changed.emit({key: value for key in self._selected_keys})
             self.statusBar().showMessage(f'Test Flag: {value}')
         elif text:
             self.statusBar().showMessage('Allowed Test Flags: ' + ', '.join(map(str,self._flag_values)))
@@ -979,7 +972,19 @@ class SpectraMapWindow(QMainWindow):
         )
         identity = wafer if wafer is not None else self._context_wafer
         if self._read_only:
-            menu.addAction("Out-of-range result — read only").setEnabled(False)
+            if self._source_set_checked is None:
+                menu.addAction("Out-of-range result — read only").setEnabled(False)
+            else:
+                from .plotting.selection import populate_test_flag_menu
+
+                selected = set(self._selected_keys)
+                menu.addAction("Check Selected", lambda: self._change_plot_checks(selected, True)).setEnabled(bool(selected))
+                menu.addAction("Uncheck Selected", lambda: self._chart_edits.uncheck(selected)).setEnabled(bool(selected))
+                menu.addAction("Restore Unchecked Selection", self._chart_edits.restore).setEnabled(bool(self._chart_edits.unchecked))
+                flags = populate_test_flag_menu(
+                    menu, self._flag_values, lambda value: self._chart_edits.set_flag(selected, value),
+                )
+                flags.setEnabled(bool(selected) and flags.isEnabled())
             return menu
         owner = getattr(self.selection_menu_factory, "__self__", None)
         all_keys = {source.key for source in self._spectra if source.has_map_point}
@@ -1089,7 +1094,7 @@ class SpectraMapWindow(QMainWindow):
                               lambda: self._removed_map_keys.get(wafer, set()),
                               lambda keys: self._remove_map_points(wafer, keys),
                               lambda: self._restore_map_points(wafer), set,
-                              None if self._read_only else self._chart_edits)
+                              None if self._read_only and self._source_set_checked is None else self._chart_edits)
         if flags is not None:
             menu.addSeparator()
             menu.addAction(flags)
@@ -1189,8 +1194,10 @@ class SpectraMapWindow(QMainWindow):
             plot = self._create_wafer_plot(title, wafer)
             plot.apply_theme(self.palette())
             plot.plot.installEventFilter(self)
-            if not self._read_only:
+            if not self._read_only or self._source_set_checked is not None:
                 plot.plot.setToolTip(plot.plot.toolTip() + '\nSelect points and type a configured TestFlag; press Enter or pause to apply.')
+            if self._source_set_checked is not None:
+                plot.plot.setToolTip(plot.plot.toolTip() + '\nPress U to uncheck the selected measurement rows.')
             plot.pointSelected.connect(self._points_selected)
             plot.checkRequested.connect(self._point_check_requested)
             plot.removeRequested.connect(lambda keys, identity=wafer: self._remove_map_points(identity, keys))

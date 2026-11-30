@@ -21,7 +21,33 @@ from tests.test_spectra_viewer import APP, make_spectrum
 
 
 class BiasDieMapTests(unittest.TestCase):
-    def test_chart_selection_does_not_highlight_the_separate_bias_die_map(self):
+    def test_workbook_die_map_shortcuts_use_live_participation_and_test_flags(self):
+        owner = MatchingWindow()
+        owner.document.force_close = True
+        self.addCleanup(owner.close)
+        owner.result_mode.setCurrentText("Final")
+        owner.set_reference_frame(pd.DataFrame({"CD Reference": [0, 1, 2, 3]}))
+        owner.set_raw_frame(pd.DataFrame({
+            "Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+            "X(mm)": [0, 20, 40, 60], "Y(mm)": [0, 10, 20, 30],
+            "CD": [0, 1.1, 4.5, 3.2],
+        }))
+        configure_match_fixture(owner)
+        owner.run_analysis()
+        mapping = owner.show_bias_die_map(0)
+        QTest.qWait(30)
+        plot = next(iter(mapping.wafer_plots.values())).plot
+        mapping._points_selected({"source-row:1"}, Qt.KeyboardModifier.NoModifier)
+        QTest.keyClick(plot, Qt.Key.Key_1)
+        QTest.keyClick(plot, Qt.Key.Key_Return)
+        self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].iloc[1], 1)
+        self.assertEqual(mapping._test_flags["source-row:1"], 1)
+        QTest.keyClick(plot, Qt.Key.Key_U)
+        self.assertNotIn(1, owner.result.source_rows)
+        self.assertNotIn("source-row:1", mapping._participating_keys)
+        self.assertIn("source-row:2", mapping._checked_keys)
+
+    def test_chart_and_workbook_die_map_share_red_die_selection(self):
         owner = MatchingWindow()
         owner.document.force_close = True
         self.addCleanup(owner.close)
@@ -54,7 +80,8 @@ class BiasDieMapTests(unittest.TestCase):
         APP.processEvents()
 
         self.assertEqual(owner._chart_edits.preview_rows, {source_row})
-        self.assertFalse(map_window._selected_keys)
+        self.assertEqual(map_window._selected_keys, {f"source-row:{source_row}"})
+        self.assertEqual(len(map_plot.selection.data), 1)
         self.assertFalse(any(
             len(item.data) for item in map_plot.plot.getViewBox().addedItems
             if isinstance(item, pg.ScatterPlotItem)
@@ -66,7 +93,7 @@ class BiasDieMapTests(unittest.TestCase):
         QTest.mouseClick(map_plot.plot.viewport(), Qt.MouseButton.LeftButton, pos=position)
         APP.processEvents()
         self.assertEqual(map_window._selected_keys, {"source-row:2"})
-        self.assertEqual(owner._chart_edits.preview_rows, {source_row})
+        self.assertEqual(owner._chart_edits.preview_rows, {2})
 
     def test_closed_deferred_spectra_supply_metadata_coordinates_without_opening_viewer(self):
         from metrology_app.workspace_store import WorkspaceSnapshot, save_workspace, load_workspace

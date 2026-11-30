@@ -239,8 +239,9 @@ def aligned_reference_data(ref, raw, raw_columns, results, ref_source_rows, raw_
         axes[0]: raw_columns.x, axes[1]: raw_columns.y,
     }
     prefix = _raw_metadata_frame(raw_values, metadata)
-    clipboard = ref_values.set_axis(list(source_rows)).reindex(sorted(raw_source_rows), fill_value='')
-    return _reference_with_raw_metadata(ref_values, prefix), raw_values, clipboard, axes, metadata
+    aligned = _reference_with_raw_metadata(ref_values, prefix)
+    clipboard = aligned.set_axis(source_rows).reindex(sorted(raw_source_rows), fill_value='')
+    return aligned, raw_values, clipboard, axes, metadata
 
 
 def _raw_metadata_frame(raw, metadata):

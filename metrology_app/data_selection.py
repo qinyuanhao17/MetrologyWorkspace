@@ -1,24 +1,55 @@
 """A full-source table with explicit, source-stable analysis participation."""
 from copy import deepcopy
+from weakref import ref
 
 import numpy as np
 import pandas as pd
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
-    QApplication, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton, QTableView, QToolButton,
+    QApplication, QLabel, QLineEdit, QMenu, QPushButton, QTableView, QToolButton,
     QVBoxLayout, QWidget,
 )
 
-from .match_groups import missing_excluded_records, participation_ids, participation_source_keys, row_ids, filter_mask
+from .match_groups import missing_excluded_records, participation_ids, participation_source_keys, row_ids, filter_mask, normalized
 from .match_group_ui import ColumnFilterDialog
 from .table_clipboard import attach_copy_feedback
 from .table_selection import RangeSelectionTableView
+from .widgets import ScriptEditor, selection_history_button
 from .selection_script import context_frame, export_script, import_script, selection_view
 
 
 _PARTICIPATION_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 _USE_FLAGS = _PARTICIPATION_FLAGS | Qt.ItemFlag.ItemIsUserCheckable
+
+
+def _selection_display(frame, state):
+    shown = context_frame(frame, state)
+    if any(normalized(str(name).rsplit(" / ", 1)[-1]) in ("testflag", "testflags")
+           for name in shown.columns):
+        return shown
+    return shown.assign(**{"Order / TestFlag": ""})
+
+
+class _ParticipationEdit(QUndoCommand):
+    def __init__(self, model, added, removed, redraw):
+        super().__init__("Change participation")
+        self.model = ref(model)
+        self.added, self.removed = added, removed
+        self.redraw = redraw
+
+    def _apply(self, added, removed, redraw=None):
+        model = self.model()
+        if model is not None:
+            model._apply_checks(added, removed, redraw)
+
+    def redo(self):
+        self._apply(self.added, self.removed, self.redraw)
+        self.redraw = None
+
+    def undo(self):
+        self._apply(self.removed, self.added)
 
 
 class ParticipationModel(QAbstractTableModel):
@@ -34,6 +65,7 @@ class ParticipationModel(QAbstractTableModel):
         self.frame, self.ids = frame, tuple(record_ids)
         self.locked_unchecked = frozenset(locked_unchecked)
         self.checked = set(checked)
+        self.history = QUndoStack(self)
         self.headers = ["Use", "Source row"] + list(frame.columns)
         self.rows = list(range(len(frame)))
         self.sort_column, self.sort_order = 1, Qt.SortOrder.AscendingOrder
@@ -78,16 +110,33 @@ class ParticipationModel(QAbstractTableModel):
         """Change inclusive visible rows once, preserving hidden source IDs."""
         if not 0 <= first <= last < len(self.rows):
             return False
-        keys = {self.ids[row] for row in self.rows[first:last + 1]} - self.locked_unchecked
-        if not keys:
+        keys = (self.ids[row] for row in self.rows[first:last + 1])
+        checked = value in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
+        return self.change_checks(keys, checked, redraw=(first, last))
+
+    def change_checks(self, keys, checked, *, redraw=None):
+        keys = set(keys) - self.locked_unchecked
+        if checked:
+            return self._record_checks(keys - self.checked, set(), redraw)
+        return self._record_checks(set(), self.checked & keys, redraw)
+
+    def replace_checks(self, checked):
+        keys = set(checked) - self.locked_unchecked
+        return self._record_checks(keys - self.checked, self.checked - keys)
+
+    def _record_checks(self, added, removed, redraw=None):
+        if not added and not removed:
             return False
-        if value in (Qt.CheckState.Checked, Qt.CheckState.Checked.value):
-            self.checked.update(keys)
-        else:
-            self.checked.difference_update(keys)
-        self.dataChanged.emit(self.index(first, 0), self.index(last, 0), [Qt.ItemDataRole.CheckStateRole])
-        self.changed.emit()
+        self.history.push(_ParticipationEdit(self, added, removed, redraw))
         return True
+
+    def _apply_checks(self, added, removed, redraw):
+        self.checked.difference_update(removed)
+        self.checked.update(added)
+        if self.rows:
+            first, last = redraw or (0, len(self.rows) - 1)
+            self.dataChanged.emit(self.index(first, 0), self.index(last, 0), [Qt.ItemDataRole.CheckStateRole])
+        self.changed.emit()
 
     def set_rows(self, rows):
         self.beginResetModel()
@@ -159,7 +208,7 @@ class SelectionDialog(QDialog):
         self.resize(1100, 650)
         self._base_frame = frame
         self._selection_context = deepcopy(context or [])
-        frame = context_frame(frame, {"filters": groups or [], "context": self._selection_context})
+        frame = _selection_display(frame, {"filters": groups or [], "context": self._selection_context})
         self.model = ParticipationModel(frame, record_ids, checked, self, locked_unchecked=locked_unchecked)
         self.filter_groups = [[dict(spec) for spec in group] for group in groups]
         self.filter_row_bools = [list(bools) for bools in (row_bools or [])]
@@ -186,6 +235,17 @@ class SelectionDialog(QDialog):
         conditions.addWidget(self.add_row_button)
         clear = QPushButton("Clear filters")
         conditions.addWidget(clear)
+        history = self.model.history
+        for name, operation, enabled in (
+            ("undo", history.undo, history.canUndoChanged),
+            ("redo", history.redo, history.canRedoChanged),
+        ):
+            button = selection_history_button(name == "redo", f"{name.title()} selection")
+            button.setEnabled(False)
+            button.clicked.connect(operation)
+            enabled.connect(button.setEnabled)
+            setattr(self, f"{name}_button", button)
+            conditions.addWidget(button)
         conditions.addStretch(1)
         self.script_dialog = None
         self.selection_script_button = QPushButton("Selection Script…", objectName="selectionScript")
@@ -279,7 +339,7 @@ class SelectionDialog(QDialog):
     def apply_selection_script(self, text, *, allow_partial=False):
         state = import_script(self._base_frame, text, allow_partial=allow_partial,
                               current_checked=[i for i, key in enumerate(self.model.ids) if key in self.model.checked])
-        frame = context_frame(self._base_frame, state)
+        frame = _selection_display(self._base_frame, state)
         self._selection_context = deepcopy(state.get("context", []))
         self.model.beginResetModel()
         self.model.frame = frame
@@ -293,7 +353,7 @@ class SelectionDialog(QDialog):
             action.triggered.connect(lambda _=False, name=column: QTimer.singleShot(0, lambda: self.add_row(name)))
         self.filter_groups = state["filters"]
         self.filter_row_bools, self.filter_group_bools = state["row_bools"], state["group_bools"]
-        self.model.checked = {self.model.ids[i] for i in state["checked"]} - self.model.locked_unchecked
+        self.model.replace_checks(self.model.ids[i] for i in state["checked"])
         blockers = [QSignalBlocker(widget) for widget in (self.search, self.show_rows, self.hide_excluded)]
         self.search.setText(state["search"])
         self.show_rows.setCurrentIndex(self.show_rows.findData(state["show"]))
@@ -377,8 +437,7 @@ class SelectionDialog(QDialog):
         self.selectionChanged.emit()
 
     def check_visible(self, checked):
-        keys = {self.model.ids[row] for row in self.model.rows} - self.model.locked_unchecked
-        self.model.checked = self.model.checked | keys if checked else self.model.checked - keys
+        self.model.change_checks((self.model.ids[row] for row in self.model.rows), checked)
         self.refresh_rows()
 
     def clear_filters(self):
@@ -637,8 +696,7 @@ class SelectionScriptDialog(QDialog):
         self.resize(760, 560)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Copy this selection to another window, or paste a script and apply it here."))
-        self.editor = QPlainTextEdit(objectName="selectionScriptText")
-        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.editor = ScriptEditor(objectName="selectionScriptText")
         layout.addWidget(self.editor, 1)
         self.message = QLabel(objectName="hint")
         self.message.setWordWrap(True)
@@ -648,8 +706,9 @@ class SelectionScriptDialog(QDialog):
         self.copy_button.clicked.connect(self.copy_script)
         buttons.addWidget(self.copy_button)
         self.paste_button = QPushButton("Paste from Clipboard")
-        self.paste_button.clicked.connect(lambda: self.editor.setPlainText(QApplication.clipboard().text()))
+        self.paste_button.clicked.connect(self.editor.paste_script)
         buttons.addWidget(self.paste_button)
+        self.undo_button, self.redo_button = self.editor.add_history_buttons(buttons)
         buttons.addStretch(1)
         self.apply_button = QPushButton("Apply Script", objectName="primary")
         self.apply_button.clicked.connect(self.apply_script)
@@ -661,15 +720,15 @@ class SelectionScriptDialog(QDialog):
         selection.selectionChanged.connect(self.refresh_script)
 
     def refresh_script(self):
-        if self.isVisible():
+        if self.isVisible() and not self.editor.applying:
             try:
                 text = self.selection.selection_script()
             except ValueError as error:
-                self.editor.clear()
+                self.editor.sync_script(None)
                 self.message.setText(str(error))
                 self.copy_button.setEnabled(False)
                 return False
-            self.editor.setPlainText(text)
+            self.editor.sync_script(text)
             self.copy_button.setEnabled(True)
             self.message.clear()
             return True
@@ -682,7 +741,7 @@ class SelectionScriptDialog(QDialog):
 
     def apply_script(self):
         try:
-            self.selection.apply_selection_script(self.editor.toPlainText())
+            self.editor.apply_script(self.selection.selection_script, self.selection.apply_selection_script)
         except ValueError as error:
             self.message.setText(str(error))
             return

@@ -12,6 +12,62 @@ APP = QApplication.instance() or QApplication([])
 
 
 class GroupScriptTests(unittest.TestCase):
+    def test_group_script_undo_and_redo_preserve_text_and_wait_for_apply(self):
+        controls = self.controls(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
+        controls.script_button.click()
+        dialog = controls.script_dialog
+        start = dialog.editor.toPlainText()
+        pasted = json.loads(start)
+        pasted["records"][0]["flag"] = "1"
+        pasted = json.dumps(pasted, indent=2)
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.icon().isNull())
+        self.assertEqual(dialog.redo_button.width(), 32)
+
+        APP.clipboard().setText(pasted)
+        dialog.paste_button.click()
+        dialog.undo_button.click()
+        self.assertEqual(dialog.editor.toPlainText(), start)
+        self.assertEqual(list(controls.plan.flags), ["0"])
+        dialog.redo_button.click()
+        self.assertEqual(dialog.editor.toPlainText(), pasted)
+        dialog.apply_button.click()
+        self.assertEqual(list(controls.plan.flags), ["1"])
+        self.assertTrue(controls.pending)
+
+    def test_group_script_can_restore_an_applied_version(self):
+        controls = self.controls(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
+        controls.script_button.click()
+        dialog = controls.script_dialog
+        before = dialog.editor.toPlainText()
+        replacement = json.loads(before)
+        replacement["records"][0]["flag"] = "1"
+        replacement["definition"]["enabled"] = True
+        replacement["definition"]["head_names"]["1"] = "Accuracy"
+
+        APP.clipboard().setText(json.dumps(replacement))
+        dialog.paste_button.click()
+        dialog.apply_button.click()
+        after = controls.group_script()
+        self.assertNotEqual(after, before)
+
+        controls.script_button.click()
+        self.assertTrue(dialog.undo_button.isEnabled())
+        dialog.undo_button.click()
+        self.assertEqual(dialog.editor.toPlainText(), before)
+        self.assertEqual(controls.group_script(), after)
+        dialog.apply_button.click()
+        self.assertEqual(controls.group_script(), before)
+
+        controls.script_button.click()
+        self.assertTrue(dialog.redo_button.isEnabled())
+        dialog.redo_button.click()
+        self.assertEqual(dialog.editor.toPlainText(), after)
+        self.assertEqual(controls.group_script(), before)
+        dialog.apply_button.click()
+        self.assertEqual(controls.group_script(), after)
+
     def test_flag_only_script_is_pending_until_group_apply(self):
         raw = pd.DataFrame({'Wafer ID':['W1'],'Die Seq':['1']})
         target = self.controls(raw)

@@ -84,6 +84,7 @@ class DataPointEdits:
         self.preview_keys = set()
         self.preview_rows = set()
         self.preview_context = None
+        self.die_map_selection = False
         self._selections = WeakSet()
         self._preview_listeners = WeakSet()
 
@@ -105,7 +106,8 @@ class DataPointEdits:
         self._selections = WeakSet(live)
         return live
 
-    def highlight(self, keys, context=None, source=None, rows=()):
+    def highlight(self, keys, context=None, source=None, rows=(), *, from_die_map=False):
+        self.die_map_selection = from_die_map
         self.preview_keys = set(keys)
         self.preview_rows = {
             int(row) for row in rows
@@ -124,6 +126,7 @@ class DataPointEdits:
         self.preview_keys.clear()
         self.preview_rows.clear()
         self.preview_context = None
+        self.die_map_selection = False
         for selection in self._live_selections():
             if selection.in_context(context):
                 selection.selected.clear()
@@ -519,6 +522,9 @@ class CurveSelection:
                 continue
             points.append(self.primary.mapSceneToView(
                 view.mapViewToScene(QPointF(float(x[index]), float(y[index])))))
+        color = (SELECTION_HIGHLIGHT_COLOR if self.data.die_map_selection else SELECTION_LINKED_COLOR)
+        if self.preview.opts["pen"].color().name().casefold() != color.casefold():
+            self.preview.setPen(color, width=2.4)
         self.preview.setData([point.x() for point in points], [point.y() for point in points])
 
     def points_in(self, rect):

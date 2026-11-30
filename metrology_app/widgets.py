@@ -1,11 +1,153 @@
 """Small widgets shared by more than one workspace."""
 
 from PyQt6.QtCore import QEvent, QLocale, QObject, QPointF, QSignalBlocker, QSize, Qt
-from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextCursor, QWheelEvent
 from PyQt6.QtWidgets import (
-    QAbstractScrollArea, QApplication, QComboBox, QListWidget, QStyle,
+    QAbstractScrollArea, QApplication, QComboBox, QListWidget, QPlainTextEdit, QStyle,
     QPushButton, QStyleOption, QStyleOptionButton, QStyleOptionComboBox, QStylePainter,
 )
+
+
+def _selection_history_icon(forward):
+    pixmap = QPixmap(40, 40)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if forward:
+        painter.translate(20, 0)
+        painter.scale(-1, 1)
+    painter.setPen(QPen(QColor("#737880"), 1.8))
+    path = QPainterPath()
+    path.moveTo(4, 8)
+    path.cubicTo(9, 3, 17, 5, 17, 11)
+    path.cubicTo(17, 15, 13, 17, 10, 16)
+    path.moveTo(4, 3)
+    path.lineTo(4, 8)
+    path.lineTo(9, 8)
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def selection_history_button(forward, label, *, tooltip=None):
+    button = QPushButton(objectName="subtle")
+    button.setIcon(_selection_history_icon(forward))
+    button.setFixedSize(32, 32)
+    button.setAutoDefault(False)
+    button.setAccessibleName(label)
+    button.setToolTip(tooltip or label)
+    return button
+
+
+class ScriptEditor(QPlainTextEdit):
+    """Edit scripts and load previously applied versions for review."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._versions = []
+        self._applied_index = self._preview_index = 0
+        self._history_buttons = ()
+        self.applying = False
+        self.undoAvailable.connect(self._update_history_buttons)
+        self.redoAvailable.connect(self._update_history_buttons)
+
+    def sync_script(self, text):
+        if self._versions and self._versions[self._applied_index] == text:
+            return
+        self._versions = [] if text is None else [text]
+        self._applied_index = self._preview_index = 0
+        self._show_script(text or "")
+
+    def apply_script(self, export_script, import_script):
+        def snapshot():
+            try:
+                return export_script()
+            except ValueError:
+                # A valid import can repair conflicting assignments that cannot be exported.
+                return None
+
+        requested = self.toPlainText()
+        before = snapshot()
+        self.applying = True
+        try:
+            import_script(requested)
+            after = snapshot()
+        finally:
+            self.applying = False
+
+        if before is None or after is None:
+            self._versions = []
+            self.sync_script(after)
+            return
+        if not self._versions or before != self._versions[self._applied_index]:
+            self._versions = [before]
+            self._applied_index = self._preview_index = 0
+
+        preview = self._versions[self._preview_index]
+        if after == preview:
+            self._applied_index = self._preview_index
+        elif after != before:
+            del self._versions[self._applied_index + 1:]
+            self._versions.append(after)
+            self._applied_index += 1
+        self._preview_index = self._applied_index
+        self._show_script(after)
+
+    def _show_script(self, text):
+        self.setPlainText(text)
+        self._update_history_buttons()
+
+    def _step_history(self, step):
+        document = self.document()
+        if step < 0 and document.isUndoAvailable():
+            self.undo()
+        elif step > 0 and document.isRedoAvailable():
+            self.redo()
+        else:
+            index = self._preview_index + step
+            if 0 <= index < len(self._versions):
+                self._preview_index = index
+                self._show_script(self._versions[index])
+
+    def _update_history_buttons(self):
+        if not self._history_buttons:
+            return
+        document = self.document()
+        for button, step, text_edit, direction, version in (
+            (self._history_buttons[0], -1, document.isUndoAvailable(), "Undo", "previous"),
+            (self._history_buttons[1], 1, document.isRedoAvailable(), "Redo", "next"),
+        ):
+            has_version = 0 <= self._preview_index + step < len(self._versions)
+            button.setEnabled(text_edit or has_version)
+            if text_edit or not has_version:
+                button.setToolTip(f"{direction} script edit")
+            else:
+                button.setToolTip(f"Load {version} script version. Click Apply Script to use it.")
+
+    def paste_script(self):
+        text = QApplication.clipboard().text()
+        if text == self.toPlainText():
+            return
+        cursor = self.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(text)
+        cursor.endEditBlock()
+        cursor.setPosition(0)
+        self.setTextCursor(cursor)
+
+    def add_history_buttons(self, layout):
+        undo = selection_history_button(False, "Undo script")
+        redo = selection_history_button(True, "Redo script")
+        undo.clicked.connect(lambda: self._step_history(-1))
+        redo.clicked.connect(lambda: self._step_history(1))
+        self._history_buttons = (undo, redo)
+        for button in self._history_buttons:
+            layout.addWidget(button)
+        self._update_history_buttons()
+        return self._history_buttons
 
 
 def configure_date_calendar(date_input):

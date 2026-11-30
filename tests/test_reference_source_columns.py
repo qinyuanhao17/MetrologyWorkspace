@@ -75,7 +75,7 @@ class ReferenceSourceColumnTests(unittest.TestCase):
                              {"Head A", "Head B"})
             pd.testing.assert_frame_equal(child.reference_model.document_frame(),
                                           pd.concat([self.raw.iloc[:, :4], self.reference], axis=1))
-            pd.testing.assert_frame_equal(child.raw_model.document_frame(), self.raw)
+            pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(self.raw.columns)], self.raw)
         finally:
             parent.document.force_close = True
             parent.close()
@@ -124,7 +124,7 @@ class ReferenceSourceColumnTests(unittest.TestCase):
                 reopened = restored.open_correlation_workspace()
                 expected = pd.concat([self.raw.iloc[:, :4], self.reference], axis=1)
                 pd.testing.assert_frame_equal(reopened.reference_model.document_frame(), expected)
-                pd.testing.assert_frame_equal(reopened.raw_model.document_frame(), self.raw)
+                pd.testing.assert_frame_equal(reopened.raw_model.document_frame().iloc[:, :len(self.raw.columns)], self.raw)
                 page = reopened.sequence_page
                 self.assertTrue(page.ready, page.status.text())
                 self.assertEqual(page.selector.selected_cells(),
@@ -172,12 +172,12 @@ class ReferenceSourceColumnTests(unittest.TestCase):
             child.set_reference_table(self.reference, "Manual Reference")
             expected = pd.concat([self.raw.iloc[:, :4], self.reference], axis=1).reset_index(drop=True)
             pd.testing.assert_frame_equal(child.reference_model.document_frame(), expected)
-            pd.testing.assert_frame_equal(child.raw_model.document_frame(), self.raw)
+            pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(self.raw.columns)], self.raw)
             self.assertEqual(child.participating_positions(child.raw_model.frame()), {0, 2})
             child.full_data_action.trigger()
             pd.testing.assert_frame_equal(child.reference_model.document_frame(), expected)
             self.assertIn("3 rows", child.reference_footer.text())
-            pd.testing.assert_frame_equal(child.raw_model.document_frame(), self.raw)
+            pd.testing.assert_frame_equal(child.raw_model.document_frame().iloc[:, :len(self.raw.columns)], self.raw)
             child.workbook_selection_action.trigger()
             pd.testing.assert_frame_equal(child.reference_model.document_frame(), expected)
             with TemporaryDirectory() as folder:
@@ -187,7 +187,7 @@ class ReferenceSourceColumnTests(unittest.TestCase):
                 restored.load_workbook(path)
                 reopened = restored.open_correlation_workspace()
                 pd.testing.assert_frame_equal(reopened.reference_model.document_frame(), expected)
-                pd.testing.assert_frame_equal(reopened.raw_model.document_frame(), self.raw)
+                pd.testing.assert_frame_equal(reopened.raw_model.document_frame().iloc[:, :len(self.raw.columns)], self.raw)
                 self.assertEqual(reopened.participating_positions(reopened.raw_model.frame()), {0, 2})
             pd.testing.assert_frame_equal(parent.reference_model.document_frame(), self.reference)
             pd.testing.assert_frame_equal(parent.raw_model.document_frame(), self.raw)

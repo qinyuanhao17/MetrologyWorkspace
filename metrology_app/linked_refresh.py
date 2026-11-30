@@ -1,5 +1,62 @@
 """Detached table preparation for automatic Workbook child refreshes."""
+
+from copy import copy
+
+import numpy as np
+import pandas as pd
+
 from .sheet import prepare_sheet_frame, prepare_sheet_version
+
+
+def with_workbook_bias(book, frame, *, stage=None):
+    """Attach Match Bias by position only to a proven copy of its paired Raw."""
+    if book is None or frame.empty:
+        return frame
+    stage = stage or book.result_mode
+    paired = book.final_match_raw if stage == "final" and book.final_match_raw is not None else book.raw
+    if frame is not paired:
+        if (len(frame) != len(paired) or not paired.columns.isin(frame.columns).all()
+                or not frame.loc[:, paired.columns].reset_index(drop=True).equals(paired.reset_index(drop=True))):
+            return frame
+
+    scoped = book
+    if stage != book.result_mode:
+        scoped = copy(book)
+        scoped.result_mode = stage
+    try:
+        result = scoped.analyze()
+    except ValueError:
+        return frame
+
+    rows = np.asarray(result.source_rows, dtype=int)
+    columns = {}
+    for parameter in result.parameter_names:
+        series = result.series(parameter)
+        for metric in ("Bias", "Bias %"):
+            base = f"{parameter} {metric}"
+            name = base
+            suffix = 1
+            while name in frame.columns or name in columns:
+                suffix += 1
+                name = f"{base} (WKB {suffix})"
+            values = np.full(len(frame), np.nan)
+            source = series[metric].to_numpy(float)
+            values[rows] = np.where(np.isfinite(source), source, np.nan)
+            columns[name] = values
+    augmented = pd.concat([frame, pd.DataFrame(columns, index=frame.index)], axis=1)
+    augmented.attrs = {**frame.attrs, "workbook_bias_columns": tuple(columns)}
+    return augmented
+
+
+def workbook_map_source(book, stage, *, use_snapshot):
+    """Source used by linked Wafer Map / Radius, including explicit TEM copies."""
+    stage = str(stage).lower()
+    if book.match_type == "TEM":
+        source = book.final_match_raw if stage == "final" and book.final_match_raw is not None else book.raw
+        frame = book.participating_frame(source, paired_source=True, apply_selection=False)
+    else:
+        frame = book.stage_frame(stage, apply_card=False, apply_selection=False, use_snapshot=use_snapshot)
+    return with_workbook_bias(book, frame, stage=stage)
 
 
 def copy_linked_workbook(book):
@@ -77,29 +134,30 @@ def prepare_linked_sources(request, cancelled):
     from .input_planning import prepare_workbook_participation
     participation = prepare_workbook_participation(book) if book is not None else None
     prepared = {}
+    sources = {}
     for key, kind, stage, follows, locked, options in request["children"]:
         if cancelled():
             return None
         if not follows:
             continue
-        if kind == "correlation":
-            frame = request["raw"]
-        elif kind == "map" and book is not None:
-            if book.match_type == "TEM":
-                source = book.final_match_raw if stage == "final" and book.final_match_raw is not None else book.raw
-                frame = book.participating_frame(source, paired_source=True, apply_selection=False)
-            else:
-                frame = book.stage_frame(stage, apply_card=False, apply_selection=False, use_snapshot=False)
-        else:
-            continue
         if locked:
             # Locked metadata is merged and validated against the live child.
             # Its final frame may differ from the parent's prepared table.
             continue
+        source_key = (kind, stage if kind == "map" else None)
+        if source_key not in sources:
+            if kind == "correlation":
+                sources[source_key] = with_workbook_bias(book, request["raw"])
+            elif kind == "map" and book is not None:
+                sources[source_key] = workbook_map_source(book, stage, use_snapshot=False)
+            else:
+                continue
+        frame = sources[source_key]
         table = (prepare_linked_values(frame, options.get('value_baseline'), cancelled=cancelled)
                  if kind == 'correlation' else None)
         if table is None and kind == 'correlation':
-            version = request.get('raw_version')
+            raw_unchanged = frame is request["raw"]
+            version = request.get('raw_version') if raw_unchanged else None
             if version is None:
                 from .table_version import LiteralTableVersion
                 try:
@@ -107,7 +165,7 @@ def prepare_linked_sources(request, cancelled):
                 except (TypeError, ValueError):
                     pass  # Unnormalized/sparse inputs keep the ordinary loader.
             table = prepare_sheet_version(frame, version,
-                                          source=request.get('raw_source'))
+                                          source=request.get('raw_source') if raw_unchanged else None)
         elif table is None and kind == 'map':
             from .table_version import LiteralTableVersion
             table = prepare_sheet_version(frame, LiteralTableVersion.from_frame(frame))

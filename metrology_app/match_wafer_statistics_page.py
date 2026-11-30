@@ -12,10 +12,33 @@ from PyQt6.QtWidgets import (
 
 from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE
 from .plotting import InteractivePlotWidget
-from .plotting.annotations import plain_y_axes, set_plot_statistics
+from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_statistics
 from .plotting.parameter_layout import ParameterPlotArea
 from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis
 from .measurements import wafer_identity_labels
+
+
+def _wafer_value_tip(label, row, value):
+    caption = f"{label} · Row {row}" if row is not None else label
+    return f"{caption}\nValue: {value:.12g}"
+
+
+class _WaferStatisticBars(pg.BarGraphItem):
+    def __init__(self, series, rows, label, **options):
+        self._values, self._rows, self._label = series, rows, label
+        super().__init__(**options)
+
+    def hoverEvent(self, event):
+        tip = ""
+        if not event.isExit() and len(self._values):
+            point = event.pos()
+            distances = np.abs(self.opts["x"] - point.x())
+            index = int(distances.argmin())
+            value = self._values[index]
+            if (distances[index] <= self.opts["width"] / 2 and np.isfinite(value)
+                    and min(0, value) <= point.y() <= max(0, value)):
+                tip = _wafer_value_tip(self._label, self._rows[index], value)
+        self.setToolTip(tip)
 
 
 class MatchWaferStatisticsPage(QWidget):
@@ -360,6 +383,7 @@ class MatchWaferStatisticsPage(QWidget):
         legend.setLabelTextColor("#30343b")
         bars = []
         statistics = []
+        matrix_rows = [span["matrix_row"] for span in spans]
         offsets = (
             np.arange(len(definitions)) - (len(definitions) - 1) / 2
         ) * (self.BAR_STEP_PIXELS / 24.0)
@@ -370,9 +394,14 @@ class MatchWaferStatisticsPage(QWidget):
                                  symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None)
                 if color == self.REFERENCE_COLOR:
                     item.setZValue(5)
+                attach_point_hover(
+                    item, matrix_rows,
+                    tip=lambda _x, value, row, label=label: _wafer_value_tip(label, row, value),
+                )
                 plot.set_point_rows(item.scatter, rows)
             else:
-                item = pg.BarGraphItem(
+                item = _WaferStatisticBars(
+                    series, matrix_rows, label,
                     x=x + initial_offset, height=np.nan_to_num(series, nan=0.0),
                     width=.16, brush=pg.mkBrush(color), pen=pg.mkPen(color),
                 )

@@ -15,6 +15,16 @@ Feature: Review Dynamic repeatability by cycle and die
     Then a new Cycle begins whenever a Die Seq repeats
     And the number of dies and cycles is not fixed to 13 by 10
 
+  # Automation: DynamicDataTests.test_die_blocks_align_the_nth_observation_at_the_same_cycle
+  # Automation: DynamicWindowTests.test_dynamic_die_blocks_draw_ten_cycles_and_edit_the_original_row
+  Scenario: Align repeated measurements grouped by die
+    Given the source paths do not identify Dynamic run folders
+    And the source lists all observations for each die together
+    When the engineer views the Dynamic table or Trend
+    Then the nth observation for each die appears at Cycle n
+    And a die with fewer observations leaves its later cycles empty
+    And editing a measurement in the Dynamic table changes its original Data row
+
   Scenario: Review selected parameters in separate scrollable sections
     Given one measurement set and DP and EW are selected in Data
     When the engineer opens the Dynamic tab

@@ -1345,7 +1345,9 @@ class SpectraViewerWindow(QMainWindow):
         ids = participation_source_keys(frame)
         excluded = [key for key, source in zip(ids, spectra) if source.key not in self._checked_keys]
         view = self._data_selection_view
+        flags = frame.iloc[:, :0].assign(TestFlag=[self.test_flags.get(source.key, 0) for source in spectra])
         return FrameSelectionDialog(frame, excluded, self, prefix_raw=True,
+                                      extra_frames=[("Order", flags)],
                                       filters=view.get("filters"), row_bools=view.get("row_bools"),
                                       group_bools=view.get("group_bools"), show=view.get("show", "all"),
                                       search=view.get("search", ""), hide_excluded=view.get("hide_excluded", False),
