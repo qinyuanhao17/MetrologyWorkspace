@@ -8,10 +8,10 @@
   #error ReleaseOutputDir is required
 #endif
 #ifndef ReleaseVersion
-  #define ReleaseVersion "5.6.3"
+  #define ReleaseVersion "5.6.4"
 #endif
 #ifndef ReleaseFileVersion
-  #define ReleaseFileVersion "5.6.3.0"
+  #define ReleaseFileVersion "5.6.4.0"
 #endif
 
 [Setup]

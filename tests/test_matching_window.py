@@ -3056,7 +3056,7 @@ class MatchingWindowTests(unittest.TestCase):
         result = self.window._analysis_workspace_workbook().analyze()
         for parameter in ("CD_Bot", "SPA"):
             for metric in ("Bias", "Bias %"):
-                np.testing.assert_allclose(restored_raw[f"{parameter} {metric}"],
+                np.testing.assert_allclose(pd.to_numeric(restored_raw[f"{parameter} {metric}"]),
                                            result.series(parameter)[metric])
         self.assertEqual(
             [mapping.name for mapping in mappings], ["CD_Bot", "SPA"]

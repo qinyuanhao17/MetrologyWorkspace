@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication
 
 from metrology_app.matching import ParameterMapping
 from metrology_app.matching_window import MatchingWindow
+from tests.match_fixtures import assert_copied_workbook_raw
 from tests.test_wafer_static import map_fixture
 
 APP = QApplication.instance() or QApplication([])
@@ -86,13 +87,13 @@ class SmallSourceGraphicsTests(unittest.TestCase):
     def test_many_correlation_panels_use_existing_async_source_commit(self):
         child = self.correlation(12)
         self.update(child, deferred=True)
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), self.parent.raw_model.document_frame())
+        assert_copied_workbook_raw(child.raw_model.document_frame(), self.parent.raw_model.document_frame())
         self.assertEqual(len(child.correlation_page.plot_widgets), 10)
 
     def test_light_correlation_retains_small_source_shortcut(self):
         child = self.correlation(6)
         self.update(child, deferred=False)
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), self.parent.raw_model.document_frame())
+        assert_copied_workbook_raw(child.raw_model.document_frame(), self.parent.raw_model.document_frame())
 
     def test_many_maps_defer_without_changing_source_selection(self):
         child = self.parent.open_stage_workspace('preview')
@@ -125,7 +126,7 @@ class SmallSourceGraphicsTests(unittest.TestCase):
         self.parent.raw_model.undo.redo()
         expected = self.parent.raw_model.document_frame().copy(deep=True)
         self.finish(child)
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), expected)
+        assert_copied_workbook_raw(child.raw_model.document_frame(), expected)
         self.assertEqual(child.raw_model.document_frame().P0.iloc[0], '12.00000000000001')
 
     def test_undo_redo_to_published_map_version_releases_pending_without_false_dirty(self):

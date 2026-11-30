@@ -8,7 +8,7 @@ import pandas as pd
 
 from metrology_app.match_groups import GroupPlan, participation_ids, row_ids
 from metrology_app.matching_window import MatchingWindow
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 from PyQt6.QtWidgets import QApplication
 
 
@@ -138,7 +138,7 @@ class TrendOrderWindowTests(unittest.TestCase):
                              [(-.5, 1.5), (1.5, 3.5), (3.5, 5.5), (5.5, 6.5), (6.5, 7.5)])
             self.assertEqual([label for _, _, label in plot._wafer_axis.spans],
                              [label for _, _, label in self.window.plot_groups["P"]["plots"]["trend"].getAxis("bottom").spans])
-        pd.testing.assert_frame_equal(child.raw_model.frame(), self.raw)
+        assert_copied_workbook_raw(child.raw_model.frame(), self.raw)
 
     def test_reordering_redraws_nonconstant_bias_and_bias_percent(self):
         window = self.window
@@ -192,7 +192,7 @@ class TrendOrderWindowTests(unittest.TestCase):
         APP.processEvents()
         self.assertEqual([plot.listDataItems()[0].yData.tolist() for plot in child.sequence_page.plot_widgets],
                          [[15., 5., 11., 7., 13., 9., 17.], [7., 2., 5., 3., 6., 4., 8.]])
-        pd.testing.assert_frame_equal(child.raw_model.frame(), self.raw)
+        assert_copied_workbook_raw(child.raw_model.frame(), self.raw)
 
     def test_wkb_round_trip_retains_wafer_order_and_linked_plot_choices(self):
         controls = self.window.group_controls

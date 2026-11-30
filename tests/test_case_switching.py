@@ -14,6 +14,7 @@ from metrology_app.correlation_window import CorrelationWindow
 from metrology_app.sheet import SheetModel, SheetView, clipboard_rows
 from metrology_app.settings import get_settings, save_settings
 from metrology_app.workspace_document import analysis_state, restore_analysis_state
+from tests.match_fixtures import assert_copied_workbook_raw
 
 APP = QApplication.instance() or QApplication([])
 
@@ -146,7 +147,7 @@ class CaseSwitchingTests(unittest.TestCase):
                 _reference, incoming = paste_case(self.window, name, rows, extra)
                 expected = self.window.raw_model.document_frame()
                 pd.testing.assert_frame_equal(expected.iloc[:rows, :len(incoming.columns)], incoming.astype(str))
-                pd.testing.assert_frame_equal(correlation.raw_model.document_frame(), expected)
+                assert_copied_workbook_raw(correlation.raw_model.document_frame(), expected)
                 pd.testing.assert_frame_equal(correlation.reference_model.document_frame(), manual_ref)
                 actual = map_window.model.document_frame()
                 self.assertTrue(set(expected.columns) <= set(actual.columns),

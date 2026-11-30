@@ -1219,7 +1219,8 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.apply_load_result(LoadResult(tuple(spectra), ()), replace=True)
         self.window.check_all_spectra()
         combo = self.window.color_by_combo
-        self.assertEqual([combo.itemText(i) for i in range(combo.count())], ["Wafer", "SME Name", "Folder", "TestFlag"])
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                         ["Wafer", "SME Name", "Folder", "TestFlag", "Group"])
         panel = self.window.plot_panels["S"]
         self.assertEqual(len(panel.groups), 6)
         wafer_colors = {g.key: g.color.name() for g in panel.groups}

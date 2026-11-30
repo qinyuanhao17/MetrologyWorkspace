@@ -123,6 +123,7 @@ def snapshot(viewer):
           "highlighted": sorted(viewer.highlighted_keys),
           "baseline": viewer._baseline_key, "analysis": viewer.analysis_mode,
           "group_by": viewer.group_by_combo.currentData(), "color_by": viewer._color_mode,
+          "group_color_level": viewer._group_color_level,
           "folder_level": viewer._folder_level,
           "folder_path": viewer._folder_path,
           "import_folders": list(viewer._import_folders),
@@ -195,7 +196,8 @@ def _validate_ui(viewer, draft):
             or len(set(grouping)) != len(grouping)):
         raise ValueError("Invalid Spectra Info or Test Flag settings.")
     if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "3sigma"}
-            or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag"}
+            or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group"}
+            or type(ui.get("group_color_level", 0)) is not int or ui.get("group_color_level", 0) < 0
             or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder"}
             or type(ui.get("folder_level", 0)) is not int or ui.get("folder_level", 0) < 0
             or (ui.get("folder_path") is not None and not isinstance(ui["folder_path"], str))
@@ -331,6 +333,7 @@ def restore(viewer, draft):
     if viewer._analysis_mode == "residual" and viewer._baseline_key is None:
         viewer._analysis_mode = "original"
     viewer._color_mode = ui.get("color_by", "wafer")
+    viewer._group_color_level = ui.get("group_color_level", 0)
     viewer._folder_level = ui.get("folder_level", 0)
     viewer._folder_path = ui.get("folder_path")
     viewer._import_folders = tuple(ui.get("import_folders", ()))

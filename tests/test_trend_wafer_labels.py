@@ -11,7 +11,7 @@ from PyQt6.QtGui import QFontMetricsF
 from PyQt6.QtWidgets import QApplication, QCheckBox, QInputDialog, QLineEdit, QPushButton
 
 from metrology_app.matching_window import MatchingWindow
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 
 
 APP = QApplication.instance() or QApplication([])
@@ -128,7 +128,7 @@ class TrendWaferLabelTests(unittest.TestCase):
                 np.testing.assert_array_equal(curve.xData, x)
                 np.testing.assert_array_equal(curve.yData, y)
         pd.testing.assert_frame_equal(parent.raw_model.frame(), raw)
-        pd.testing.assert_frame_equal(child.raw_model.frame(), raw)
+        assert_copied_workbook_raw(child.raw_model.frame(), raw)
 
     def test_expanded_card_toggle_keeps_wafer_spacing_and_zoom(self):
         raw = self.raw.copy()
@@ -300,7 +300,7 @@ class TrendWaferLabelTests(unittest.TestCase):
                               for curve in widget.listDataItems()],
                              [[float(2 * value) for value in range(1, 13)],
                               [float(value) for value in range(1, 13)]])
-            pd.testing.assert_frame_equal(restored.raw_model.frame(), self.raw)
+            assert_copied_workbook_raw(restored.raw_model.frame(), self.raw)
             # The reconciled boxes must remain valid for the next Save/reopen.
             reopened.save_workbook(path)
             reopened.load_workbook(path)
@@ -347,7 +347,7 @@ class TrendWaferLabelTests(unittest.TestCase):
                          f"minwidth={page.plot_host.minimumWidth()} resizable={page.interactive_scroll.widgetResizable()}")
         for widget, before in zip(page.plot_widgets, curves):
             self.assertEqual(tuple(widget.listDataItems()), before)
-        pd.testing.assert_frame_equal(child.raw_model.frame(), raw.astype(str))
+        assert_copied_workbook_raw(child.raw_model.frame(), raw.astype(str))
 
     def test_expand_workbook_trend_and_bias_retains_curves_and_compact_docking(self):
         count = 40
@@ -500,7 +500,7 @@ class TrendWaferLabelTests(unittest.TestCase):
             page = child.sequence_page
             self.assertTrue(page.ready, page.status.text())
             self.assertTrue(all(len(curve.yData) == 12 for widget in page.plot_widgets for curve in widget.listDataItems()))
-            pd.testing.assert_frame_equal(child.raw_model.frame(), self.raw)
+            assert_copied_workbook_raw(child.raw_model.frame(), self.raw)
             self.assertEqual(parent.workspace_snapshot().states["match"]["grouping_state"], grouping)
             parent.save_workbook(path)
             parent.load_workbook(path)

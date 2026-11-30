@@ -21,6 +21,7 @@ from metrology_app.excel_export import parameter_figure, picture_ratio
 from metrology_app.matching.analysis import Card
 from metrology_app.matching_window import MatchingWindow
 from tests.match_fixtures import configure_match_fixture
+from tests.test_wafer_static import finish_graphics
 
 APP = QApplication.instance() or QApplication([])
 
@@ -69,13 +70,14 @@ class ExportHoverFixTests(unittest.TestCase):
         self.draw_stage()
         self.child.tabs.setCurrentIndex(1)
         self.child.check_all(self.child.wafer_list, True)
-        self.child.check_all(self.child.parameter_list, True)
+        self.child._set_checked_values(self.child.parameter_list, ["CD"])
+        self.child.update_plan()
         APP.processEvents()
         map_page = self.child.plot_page
         self.wait_worker(map_page)
         map_page.selector.selectAll()
         map_page.draw_maps()
-        self.wait_worker(map_page)
+        finish_graphics(map_page)
         panel = map_page.map_grid.panels[0]
         point = QPointF(*map(float, panel._pixel_positions[0]))
         text = panel.hover_text(point)

@@ -35,11 +35,28 @@ Feature: Review spectral measurements by wafer
       When the engineer chooses Color by Folder or Color by TestFlag
       Then spectra in the same category and channel share a color and labeled legend entry
       And full folder paths distinguish folders with the same short name
+      And choosing a parent folder for Filter By leaves the source subfolder colors intact
       And unassigned spectra belong to TestFlag 0
       And measured samples, checks and selection are retained
       And TestFlag edits and Undo update main and floating plots
       And saving and reopening retains the chosen color mode
       And 3-sigma analysis retains its existing Wafer and channel grouping
+
+    Scenario: Compare spectra by applied Group
+      Given checked spectra belong to different Head and Mark groups
+      When the engineer chooses Group under Color By
+      Then spectra in each applied Group and channel share a color and legend entry
+      And spectra without an assignment appear under Unassigned
+      And applying Group changes and using Undo update the main and floating plots
+      And saving and reopening retains Group coloring
+
+    Scenario: Compare hierarchical Marks by Group level
+      Given checked spectra have the Marks DOE/POR and DOE/POR-
+      When the engineer chooses Level 1 under Group coloring
+      Then the two Mark paths share the DOE color
+      When the engineer chooses Level 2
+      Then the two Mark paths have distinct colors
+      And saving and reopening retains the level
 
   Rule: Local classification reuses Workbook Group and Mark definitions
 

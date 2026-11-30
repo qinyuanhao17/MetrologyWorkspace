@@ -114,6 +114,7 @@ def display_groups(spectra, saved, test_flags=None):
             groups = [plan.labels[i]] if plan.enabled else []
             groups.extend(combined[i])
             result[source.key] = {'mark':plan.mark_names[plan.marks[i]] if plan.mark_enabled else '',
+                                  'head':plan.head(plan.flags[i]) if plan.head_groups else '',
                                   'group':' / '.join(dict.fromkeys(groups))}
     return result
 
@@ -225,6 +226,8 @@ class SpectraGroupOptions:
         return ', '.join(names)
 
     def legend_label(self, key):
+        if key.category == "group":
+            return key.legend_label
         self.labels()
         keys = {key.spectrum_key} if key.spectrum_key else self._cache[2].get((key.wafer,key.lot,key.pad),())
         if key.category:

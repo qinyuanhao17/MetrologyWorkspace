@@ -73,7 +73,8 @@ class WaferChannelKey:
     def legend_label(self):
         identity = self.sme_name or " · ".join(part for part in (self.wafer, self.lot, self.pad) if part)
         if self.category:
-            identity = f"{'Folder' if self.category == 'folder' else 'TestFlag'}: {self.category_value}"
+            category = {"folder": "Folder", "testflag": "TestFlag", "group": "Group"}.get(self.category, self.category)
+            identity = f"{category}: {self.category_value}"
         return f"{identity} · {self.channel.legend_label}"
 
 

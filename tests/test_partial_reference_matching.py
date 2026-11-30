@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QApplication
 from metrology_app.matching import MatchWorkbook, ParameterMapping
 from metrology_app.matching_window import MatchingWindow
 from metrology_app.match_groups import row_ids
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 
 APP = QApplication.instance() or QApplication([])
 
@@ -122,7 +122,7 @@ class PartialReferenceMatchingTests(unittest.TestCase):
                 pd.testing.assert_frame_equal(restored.raw_model.document_frame(), raw)
                 child = restored.open_correlation_workspace()
                 self.assertTrue(child.reference_model.document_frame().empty)
-                pd.testing.assert_frame_equal(child.raw_model.document_frame(), raw)
+                assert_copied_workbook_raw(child.raw_model.document_frame(), raw)
                 self.assertEqual(len(restored.open_stage_workspace("preview").model.document_frame()), 6)
         finally:
             for owner in (window, restored):
@@ -164,7 +164,7 @@ class PartialReferenceMatchingTests(unittest.TestCase):
             self.assertEqual(result.source_rows, (0, 1, 3, 4, 5))
             self.assertEqual(result.card("CD").valid_pairs, 3)
             child = window.open_correlation_workspace()
-            pd.testing.assert_frame_equal(child.raw_model.document_frame(), raw)
+            assert_copied_workbook_raw(child.raw_model.document_frame(), raw)
             self.assertEqual(child.participating_positions(raw), {0, 1, 3, 4, 5})
             self.assertTrue(child.reference_model.document_frame().empty)
             pd.testing.assert_frame_equal(window.reference_model.document_frame(), reference)

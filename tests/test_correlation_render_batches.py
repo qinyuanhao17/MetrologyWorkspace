@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication
 
 from metrology_app import correlation_page as module
 from metrology_app.correlation_page import CorrelationPage
+from tests.match_fixtures import assert_copied_workbook_raw
 
 
 APP = QApplication.instance() or QApplication([])
@@ -315,7 +316,7 @@ class CorrelationRenderBatchTests(unittest.TestCase):
         settle(APP, [parent, child])
         complete(page)
         self.assertEqual(actions, ['V', 'Z', 'Y'])
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), parent.raw_model.document_frame())
+        assert_copied_workbook_raw(child.raw_model.document_frame(), parent.raw_model.document_frame())
         self.assertEqual(len(page.all_fits), 1225)
         oracle, errors = module.source_pairwise_linear_fits(
             page.frame, page.drawn_metrics, page.selection['sources'], page.row_groups(), page.drawn_cells)

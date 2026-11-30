@@ -44,15 +44,22 @@ class LinkedTableVersionTests(unittest.TestCase):
             'generation': 1, 'inputs': None}
         expected = book.stage_frame('preview', apply_card=False, apply_selection=False, use_snapshot=False)
         prepared = prepare_linked_sources(request, lambda: False)['tables'][1]
-        pd.testing.assert_frame_equal(prepared['source_frame'], expected)
-        self.assertEqual(prepared['source_frame'].attrs, expected.attrs)
+        source = prepared['source_frame']
+        pd.testing.assert_frame_equal(source.loc[:, expected.columns], expected)
+        self.assertEqual(source.attrs, {**expected.attrs, 'workbook_bias_columns': ('CD Bias', 'CD Bias %')})
+        self.assertEqual(list(source.columns), [*expected.columns, 'CD Bias', 'CD Bias %'])
+        for column in ('CD Bias', 'CD Bias %'):
+            for value in source[column]:
+                self.assertIsInstance(value, str)
+                self.assertAlmostEqual(float(value), 0.0)
         self.assertIsInstance(prepared.get('version'), LiteralTableVersion)
         model = SheetModel()
         self.addCleanup(model.deleteLater)
+        source_before_load = source.copy(deep=True)
         model._linked_prepared_load = prepared
-        model.load(expected)
-        prepared['source_frame'].iat[0, 2] = 'external edit'
-        pd.testing.assert_frame_equal(model.document_frame(), expected)
+        model.load(source)
+        source.iat[0, 2] = 'external edit'
+        pd.testing.assert_frame_equal(model.document_frame(), source_before_load)
 
     def test_worker_prepares_detached_participation_for_duplicate_source_identities(self):
         from copy import deepcopy

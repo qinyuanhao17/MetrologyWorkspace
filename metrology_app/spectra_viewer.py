@@ -255,6 +255,8 @@ class SpectraViewerWindow(QMainWindow):
         self.stateChanged.connect(self.schedule_spectra_info_refresh)
         self._channel_colors: dict[WaferChannelKey, QColor] = {}
         self._color_mode = "wafer"
+        self._group_color_level = 0
+        self._group_color_labels = {}
         self._folder_level = 0
         self._folder_path = None
         self._import_folders = ()
@@ -524,10 +526,18 @@ class SpectraViewerWindow(QMainWindow):
         self.color_by_combo.addItem("SME Name", "sme")
         self.color_by_combo.addItem("Folder", "folder")
         self.color_by_combo.addItem("TestFlag", "testflag")
+        self.color_by_combo.addItem("Group", "group")
         self.color_by_combo.setMinimumWidth(125)
         self.color_by_combo.currentIndexChanged.connect(
             lambda index: self.set_color_mode(self.color_by_combo.itemData(index)))
         heading.addWidget(self.color_by_combo)
+        self.group_color_level_combo = QComboBox()
+        self.group_color_level_combo.setAccessibleName("Group color level")
+        self.group_color_level_combo.setToolTip(
+            "Choose how many levels of the Mark path determine the color. Enabled Head groups stay distinct.")
+        self.group_color_level_combo.setVisible(False)
+        self.group_color_level_combo.currentIndexChanged.connect(self._group_color_level_changed)
+        heading.addWidget(self.group_color_level_combo)
         self.folder_level_combo = QComboBox()
         self.folder_level_combo.setAccessibleName("Absolute folder path")
         self.folder_level_combo.setPlaceholderText("Choose folder path…")
@@ -1080,8 +1090,8 @@ class SpectraViewerWindow(QMainWindow):
         with QSignalBlocker(combo):
             combo.setCurrentIndex(combo.findData(current))
         combo.setToolTip((current + "\n" if current else "") +
-                         "Choose an absolute path to set the folder depth for Filter By and Color By.")
-        combo.setVisible(self.group_by_combo.currentData() == "folder" or self.color_mode == "folder")
+                         "Choose an absolute path to set the folder depth for Filter By.")
+        combo.setVisible(self.group_by_combo.currentData() == "folder")
         combo.setEnabled(bool(spectra))
 
     def _folder_level_changed(self, index):
@@ -1091,8 +1101,6 @@ class SpectraViewerWindow(QMainWindow):
             self._grouping_changed()
         else:
             self._refresh_folder_levels()
-        if self.color_mode == "folder":
-            self._refresh_plots()
 
     def _sort_tree(self, column):
         order = (Qt.SortOrder.DescendingOrder if self._tree_sort == (column, Qt.SortOrder.AscendingOrder)
@@ -1436,7 +1444,7 @@ class SpectraViewerWindow(QMainWindow):
                 item.setText(0, f'{base} | {mark}' if mark else base)
                 item.setToolTip(0,item.text(0))
         self.tree.blockSignals(blocked)
-        if self.color_mode == 'testflag':
+        if self.color_mode in ("testflag", "group"):
             self._refresh_plots()
         for legend in self.legends.values():
             self._refresh_legend(legend,[legend.item(i).data(Qt.ItemDataRole.UserRole) for i in range(legend.count())])
@@ -1898,15 +1906,47 @@ class SpectraViewerWindow(QMainWindow):
         return "wafer" if self._analysis_mode == "3sigma" else self._color_mode
 
     def set_color_mode(self, mode):
-        if mode not in ("wafer", "sme", "folder", "testflag"):
+        if mode not in ("wafer", "sme", "folder", "testflag", "group"):
             raise ValueError("Unknown spectrum color mode")
         self._color_mode = mode
         self._refresh_plots()
 
+    def _group_color_level_changed(self, index):
+        self._group_color_level = self.group_color_level_combo.itemData(index)
+        self._refresh_plots()
+
+    def _refresh_group_color_levels(self):
+        combo = self.group_color_level_combo
+        active = self.color_mode == "group"
+        combo.setVisible(active)
+        if not active:
+            return
+
+        depth = 1
+        colors = {}
+        for key, labels in self.group_options.labels().items():
+            parts = labels["mark"].split("/") if labels["mark"] else ()
+            depth = max(depth, len(parts))
+            mark = "/".join(parts[:self._group_color_level or None])
+            group = " ".join(part for part in (mark, labels["head"]) if part)
+            if group:
+                colors[key] = group
+        self._group_color_labels = colors
+
+        levels = [0, *range(1, depth + 1)]
+        if self._group_color_level > depth:
+            levels.append(self._group_color_level)
+        with QSignalBlocker(combo):
+            if [combo.itemData(i) for i in range(combo.count())] != levels:
+                combo.clear()
+                combo.addItem("Deepest", 0)
+                for level in levels[1:]:
+                    combo.addItem(f"Level {level}", level)
+            combo.setCurrentIndex(combo.findData(self._group_color_level))
+
     def _color_assignments(self):
-        if self.color_mode == "folder":
-            default = self._folder_default if self._import_folders else None
-            return self._folder_path or default, self._folder_level
+        if self.color_mode == "group":
+            return self._group_color_labels
         return frozenset(self.test_flags.items()) if self.color_mode == 'testflag' else None
 
     def _color_key(self, spectrum, channel):
@@ -1914,19 +1954,25 @@ class SpectraViewerWindow(QMainWindow):
             self._color_key_revision = self._plot_revision
             self._color_keys.clear()
             self._color_order.clear()
-        cache_key = (id(spectrum), id(channel), self.color_mode,
-                     self.test_flags.get(spectrum.key,0) if self.color_mode == 'testflag' else
-                     self._color_assignments() if self.color_mode == "folder" else None)
+        mode = self.color_mode
+        value = None
+        if mode == "testflag":
+            value = str(self.test_flags.get(spectrum.key, 0))
+        elif mode == "group":
+            value = self._group_color_labels.get(spectrum.key, "Unassigned")
+        cache_key = (id(spectrum), id(channel), mode, value)
         cached = self._color_keys.get(cache_key)
         if cached is not None:
             return cached
-        identity = spectrum.identity
-        individual = self.color_mode == "sme"
-        key = WaferChannelKey(identity.wafer, channel.key, identity.lot, identity.pad,
-                              spectrum.key if individual else "", spectrum.path.name if individual else "")
-        if self.color_mode in ('folder','testflag'):
-            value = self._folder_key(spectrum) if self.color_mode == 'folder' else str(self.test_flags.get(spectrum.key,0))
-            key = WaferChannelKey('',channel.key,category=self.color_mode,category_value=value)
+        if mode == "folder":
+            value = str(self._source_folder(spectrum))
+        if value is not None:
+            key = WaferChannelKey("", channel.key, category=mode, category_value=value)
+        else:
+            identity = spectrum.identity
+            individual = mode == "sme"
+            key = WaferChannelKey(identity.wafer, channel.key, identity.lot, identity.pad,
+                                  spectrum.key if individual else "", spectrum.path.name if individual else "")
         self._color_keys[cache_key] = key
         if key not in self._color_order:
             self._color_order[key] = key.sort_key
@@ -2121,10 +2167,12 @@ class SpectraViewerWindow(QMainWindow):
         self.color_by_combo.setCurrentIndex(self.color_by_combo.findData(self.color_mode))
         self.color_by_combo.blockSignals(blocked)
         self.color_by_combo.setEnabled(self._analysis_mode != "3sigma")
+        self._refresh_group_color_levels()
         self._refresh_folder_levels()
         self.color_by_combo.setToolTip(
             "3σ summarizes checked files per Wafer/channel; colors remain per Wafer/channel."
-            if self._analysis_mode == "3sigma" else "Color by Wafer ID/Lot/PAD, SME file, source Folder or TestFlag, with distinct channel colors.")
+            if self._analysis_mode == "3sigma" else
+            "Color by Wafer ID/Lot/PAD, SME file, source Folder, TestFlag or applied Group, with distinct channel colors.")
         self._legend_angles = {}
         self._color_members = {}
         for source in self.catalog.spectra:

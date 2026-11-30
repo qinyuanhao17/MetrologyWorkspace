@@ -13,7 +13,7 @@ from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QLineEdit, QPushButton
 
 from metrology_app.matching_window import MatchingWindow
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 from tests import test_workbook_copy_data as copy_fixtures
 
 APP = QApplication.instance() or QApplication([])
@@ -49,14 +49,19 @@ class FinalAuditTests(unittest.TestCase):
 
     def test_parent_selection_updates_existing_children_without_recopy(self):
         parent = self.parent()
+        raw = parent.raw_model.document_frame()
         children = [parent.open_stage_workspace('preview'), parent.open_correlation_workspace()]
-        originals = [child.model.document_frame().copy(deep=True) for child in children]
         self.exclude(parent)
         self.assertEqual(parent.result.source_rows, (1, 2, 3))
-        for child, original in zip(children, originals):
+        for child in children:
+            linked = child.model.document_frame()
             self.assertTrue(child.copy_from_wkb_action.isChecked())
-            self.assertEqual(child.participating_positions(child.model.document_frame()), {1, 2, 3})
-            pd.testing.assert_frame_equal(child.model.document_frame(), original)
+            self.assertEqual(child.participating_positions(linked), {1, 2, 3})
+            assert_copied_workbook_raw(linked, raw)
+            for column in ('CD Bias', 'CD Bias %', 'Depth Bias', 'Depth Bias %'):
+                self.assertEqual(linked.at[0, column], '')
+                for bias in linked[column].iloc[1:]:
+                    self.assertAlmostEqual(float(bias), 0.0)
 
     def test_child_local_selection_updates_immediately_without_recopy(self):
         parent = self.parent()

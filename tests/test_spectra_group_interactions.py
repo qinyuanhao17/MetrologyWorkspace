@@ -25,7 +25,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(viewer.test_flags, {sources[0].key: 12, sources[1].key: -12})
         self.assertFalse(dialog.isVisible())
 
-    def test_multiple_import_folders_share_a_persisted_filter_and_color_level(self):
+    def test_folder_colors_use_source_subfolders_at_any_saved_filter_level(self):
         from dataclasses import replace
         from pathlib import Path, PureWindowsPath
         from tempfile import TemporaryDirectory
@@ -36,7 +36,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         viewer.apply_load_result(LoadResult((), ()), replace=True, allow_empty_replace=True)
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            left, right = root / "L1" / "First", root / "L1" / "Second"
+            left, right = root / "L1" / "First" / "Run", root / "L1" / "Second" / "Run"
             for subfolder in (left, right):
                 subfolder.mkdir(parents=True)
                 (subfolder / "measurement.sme").touch()
@@ -62,16 +62,18 @@ class SpectraGroupInteractionTests(unittest.TestCase):
                              list(map(str, (shared, *shared.parents))))
             self.assertEqual(viewer.tree.topLevelItemCount(), 1)
             self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
-            group, = viewer.plot_panels["S"].groups
-            self.assertEqual(group.key.category_value, expected_path)
-            self.assertEqual(len(group.segments), 2)
+            panel = viewer.plot_panels["S"]
+            colors = {group.key.category_value: group.color.name() for group in panel.groups}
+            self.assertEqual(set(colors), {str(PureWindowsPath(str(folder))) for folder in (left, right)})
+            self.assertEqual(len(set(colors.values())), 2)
 
             snapshot = viewer.workspace_snapshot()
             combo.setCurrentIndex(1)
+            self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
             viewer.restore_workspace(snapshot)
             self.assertEqual(combo.currentData(), expected_path)
             self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
-            self.assertEqual(len(viewer.plot_panels["S"].groups), 1)
+            self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
             sources = viewer.catalog.spectra[:1]
             viewer.apply_load_result(LoadResult(sources, ()), replace=True, folders=(left,))
             single = PureWindowsPath(str(left.resolve()))
@@ -144,6 +146,75 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(viewer.color_mode,'wafer')
         viewer.set_analysis_mode('original')
         self.assertEqual(viewer.color_mode,'testflag')
+
+    def test_color_by_group_uses_applied_head_and_mark_in_main_and_floating_plots(self):
+        viewer, sources = self.viewer()
+        choice = viewer.color_by_combo.findData("group")
+        self.assertGreaterEqual(choice, 0)
+        viewer.color_by_combo.setCurrentIndex(choice)
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        self.assertEqual([group.key.category_value for group in panel.groups], ["Unassigned"])
+
+        viewer.group_options.assign_mark({sources[1].key}, "POR+")
+        viewer.set_test_flags({sources[0].key: 1, sources[1].key: -1})
+        viewer.select_spectrum_keys({sources[1].key})
+        viewer.group_options.open_settings()
+        controls = viewer.group_options.controls
+        controls.enabled.setChecked(True)
+        controls.change("head_names", {"0": "Default", "1": "Head A", "-1": "Head B"})
+
+        def assignments(plot):
+            return {group.key.category_value: {segment.spectrum_key for segment in group.segments}
+                    for group in plot.groups}
+
+        marks = {"POR": {sources[0].key}, "POR+": {sources[1].key}}
+        groups = {"POR Head A": {sources[0].key}, "POR+ Head B": {sources[1].key}}
+        self.assertEqual(assignments(panel), marks)
+        controls.apply_button.click()
+        self.assertEqual(assignments(panel), groups)
+        self.assertEqual(assignments(floating.panel), groups)
+        self.assertEqual(len({group.color.name() for group in panel.groups}), 2)
+        self.assertTrue(all(group.key.legend_label.startswith("Group: ") for group in panel.groups))
+        self.assertEqual(tuple(viewer.checked_spectra()), sources)
+        self.assertEqual(viewer._selected_keys, {sources[1].key})
+
+        viewer.undo_action.trigger()
+        self.assertEqual(assignments(panel), marks)
+        viewer.redo_action.trigger()
+        self.assertEqual(assignments(panel), groups)
+        draft = viewer.workspace_snapshot()
+        viewer.set_color_mode("wafer")
+        viewer.restore_workspace(draft)
+        self.assertEqual(viewer.color_mode, "group")
+        self.assertEqual(assignments(panel), groups)
+        self.assertEqual(assignments(floating.panel), groups)
+
+    def test_group_color_mark_level_merges_and_splits_hierarchical_marks(self):
+        viewer, sources = self.viewer()
+        marks = viewer.group_options
+        marks.add_named_mark({source.key for source in sources}, "DOE")
+        marks.add_named_mark({sources[0].key}, "POR", append=True)
+        marks.add_named_mark({sources[1].key}, "POR-", append=True)
+        viewer.set_color_mode("group")
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        self.assertEqual({group.key.category_value for group in panel.groups}, {"DOE/POR", "DOE/POR-"})
+
+        levels = viewer.group_color_level_combo
+        levels.setCurrentIndex(levels.findData(1))
+        group, = panel.groups
+        self.assertEqual(group.key.category_value, "DOE")
+        self.assertEqual({segment.spectrum_key for segment in group.segments}, {source.key for source in sources})
+        self.assertEqual([curve.key for curve in floating.panel.groups], [group.key])
+        snapshot = viewer.workspace_snapshot()
+
+        levels.setCurrentIndex(levels.findData(2))
+        self.assertEqual({curve.key.category_value for curve in panel.groups}, {"DOE/POR", "DOE/POR-"})
+        self.assertEqual(len({curve.color.name() for curve in panel.groups}), 2)
+        viewer.restore_workspace(snapshot)
+        self.assertEqual(levels.currentData(), 1)
+        self.assertEqual([curve.key.category_value for curve in panel.groups], ["DOE"])
 
     def test_die_map_menu_and_flag_entry_obey_configured_values(self):
         viewer, sources = self.viewer()

@@ -4454,16 +4454,24 @@ class MatchingWindow(QMainWindow):
         views = self._workspace_views(workspace)
         pages = self._workspace_pages(workspace)
         previous_groups = getattr(workspace, "selection", {}).get("groups", {})
-        drawn = [(page, page.draw_state()) for page in
-                 (getattr(workspace, "plot_page", None), getattr(workspace, "radius_page", None))
-                 if kind == "map" and page is not None and page.has_drawn_once
+        map_pages = [page for name in ("plot_page", "radius_page")
+                     if kind == "map" and (page := getattr(workspace, name, None)) is not None]
+        drawn = [(page, page.draw_state()) for page in map_pages if page.has_drawn_once
                  and not page.selector.pending_draw]
+        exclusions = getattr(workspace, "_effective_selection_exclusions", None)
+        previous_exclusions = exclusions() if map_pages and not reset_data and callable(exclusions) else None
         with transaction():
             if book is not None and kind != "correlation" and hasattr(workspace, 'set_workbook_participation'):
                 workspace.set_workbook_participation(book)
             self._commit_stage_workspace(workspace, kind, stage, reset_data=reset_data, book=book)
             if kind == "correlation" and hasattr(workspace, 'set_workbook_participation'):
                 self._set_correlation_participation(workspace, book)
+            if previous_exclusions is not None and previous_exclusions != exclusions():
+                # Changing participation can update the derived Bias cells as
+                # well as the plot membership. Skip the table loader's generic
+                # draw restore and let the membership change retain exact boxes.
+                for page in map_pages:
+                    workspace._input_draw_pending.pop(page, None)
             restored_pages = set(getattr(workspace, "_input_draw_pending", ()))
         if previous_groups != getattr(workspace, "selection", {}).get("groups", {}):
             # Participation can remove a whole wafer without changing its source

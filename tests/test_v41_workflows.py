@@ -17,7 +17,7 @@ from metrology_app.match_group_ui import ProjectedSheetModel
 from metrology_app.plot import ValueLabels
 from metrology_app.settings import get_settings, save_settings
 from metrology_app.window import MainWindow
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 
 APP = QApplication.instance() or QApplication([])
 
@@ -181,9 +181,9 @@ class V41Workflows(unittest.TestCase):
         window = self.match()
         self.select(window, True)
         child = window.open_stage_workspace("preview")
-        self.assertEqual(child.data_badge.text(), "3 visible / 6 rows × 3 columns")
+        self.assertEqual(child.data_badge.text(), "3 visible / 6 rows × 5 columns")
         child.full_data_action.trigger()
-        self.assertEqual(child.data_badge.text(), "6 rows × 3 columns")
+        self.assertEqual(child.data_badge.text(), "6 rows × 5 columns")
         correlation = window.open_correlation_workspace()
         correlation.set_reference_table(window.reference_model.document_frame())
         correlation.update_plan()
@@ -261,6 +261,7 @@ class V41Workflows(unittest.TestCase):
 
     def test_partial_exclusion_refreshes_map_and_radius_membership_without_reloading_sources(self):
         window = self.match()
+        raw = window.raw_model.document_frame()
         child = window.open_stage_workspace("preview")
         before = child.model.document_frame()
         retained = MainWindow()
@@ -287,7 +288,11 @@ class V41Workflows(unittest.TestCase):
         for page in (child.plot_page, child.radius_page, retained.plot_page, retained.radius_page):
             rows = set().union(*(page.selection["groups"][key] for key in page.selection["wafers"]))
             self.assertEqual(rows, {0, 2, 3, 4, 5})
-        pd.testing.assert_frame_equal(child.model.document_frame(), before)
+        linked = child.model.document_frame()
+        assert_copied_workbook_raw(linked, raw)
+        for column in ("CD Bias", "CD Bias %"):
+            self.assertEqual(linked.at[1, column], "")
+            np.testing.assert_allclose(linked[column].drop(index=1).astype(float), 0.0, atol=1e-12)
 
     def test_child_table_obeys_hidden_workbook_scope_and_full_data_restores_rows(self):
         window = self.match()

@@ -10,7 +10,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 from metrology_app.matching_window import MatchingWindow
-from tests.match_fixtures import configure_match_fixture
+from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
 
 APP = QApplication.instance() or QApplication([])
 
@@ -108,7 +108,7 @@ class IncompleteWorkbookWorkspaceTests(unittest.TestCase):
         self.assertEqual(result.card("CD").valid_pairs, 2)
         child = window.open_correlation_workspace()
         self.assertTrue(child.reference_model.document_frame().empty)
-        pd.testing.assert_frame_equal(child.raw_model.document_frame(), raw)
+        assert_copied_workbook_raw(child.raw_model.document_frame(), raw)
         pd.testing.assert_frame_equal(window.reference_model.document_frame(), reference)
         self.assertTrue(window.open_stage_workspace("preview").isVisible())
         self.assertTrue(window.open_dynamic_workspace("preview").isVisible())

@@ -12,6 +12,7 @@ from benchmarks.benchmark_memory_storage import fixture, settle
 from metrology_app.linked_refresh import prepare_linked_values
 from metrology_app.matching_window import MatchingWindow
 from metrology_app.sheet import SheetModel
+from tests.match_fixtures import assert_copied_workbook_raw
 
 APP = QApplication.instance() or QApplication([])
 
@@ -115,7 +116,7 @@ class LinkedCorrelationValueTests(unittest.TestCase):
     def assert_current(self):
         settle(APP, [self.parent, self.child])
         expected = self.parent.raw_model.document_frame()
-        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), expected)
+        assert_copied_workbook_raw(self.child.raw_model.document_frame(), expected)
         self.assertIs(self.child.tabs.currentWidget(), self.child.reference_page)
         self.assertTrue(self.child.correlation_page.ready)
         self.assertTrue(self.child.sequence_page.ready)
@@ -155,12 +156,13 @@ class LinkedCorrelationValueTests(unittest.TestCase):
 
     def test_parent_cut_preserves_selection_then_large_replacement_resumes_link(self):
         original = self.parent.raw_model.document_frame()
+        linked = self.child.raw_model.document_frame()
         selection = self.child.selection_state()
         self.parent.raw_view.selectAll()
         QTest.keyClick(self.parent.raw_view, Qt.Key.Key_X, Qt.KeyboardModifier.ControlModifier)
         settle(APP, [self.parent, self.child])
         self.assertTrue(self.parent.raw_model.document_frame().empty)
-        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), original)
+        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), linked)
         self.assertEqual(self.child.selection_state(), selection)
         self.assertTrue(self.child.copy_from_wkb_action.isChecked())
         self.assertTrue(self.child.correlation_page.ready)
@@ -172,7 +174,7 @@ class LinkedCorrelationValueTests(unittest.TestCase):
         self.parent.raw_view.setCurrentIndex(self.parent.raw_view.model().index(0, 0))
         QTest.keyClick(self.parent.raw_view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
         self.assert_current()
-        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), incoming)
+        assert_copied_workbook_raw(self.child.raw_model.document_frame(), incoming)
         self.assertEqual(self.child.selection_state(), selection)
         self.assertTrue(self.child.copy_from_wkb_action.isChecked())
 
@@ -189,11 +191,22 @@ class LinkedCorrelationValueTests(unittest.TestCase):
                                     (self.parent.raw_model.undo.redo, incoming)):
             operation()
             settle(APP, [self.parent, self.child])
-            pd.testing.assert_frame_equal(self.child.raw_model.document_frame(), expected)
-            self.assertIs(self.child.raw_model.literal_version, self.parent.raw_model.literal_version)
+            linked = self.child.raw_model.document_frame()
+            assert_copied_workbook_raw(linked, expected)
+            bias_columns = ["P0 Bias", "P0 Bias %", "P1 Bias", "P1 Bias %"]
+            self.assertEqual(list(linked.columns[len(expected.columns):]), bias_columns)
             snapshot = self.child.workspace_snapshot(readonly=True)
-            self.assertFalse(snapshot.frames['raw_data'].to_numpy().flags.writeable)
-            snapshots.append(snapshot)
+            if expected is original:
+                parent_version = self.parent.raw_model.literal_version
+                child_version = self.child.raw_model.literal_version
+                self.assertIsNotNone(child_version)
+                for actual, original_column in zip(child_version.columns, parent_version.columns):
+                    self.assertIs(actual, original_column)
+                self.assertFalse(snapshot.frames['raw_data'].to_numpy().flags.writeable)
+            else:
+                self.assertEqual(linked.at[16, "P0 Bias"], "")
+                self.assertEqual(linked.at[16, "P0 Bias %"], "")
+            snapshots.append((snapshot, linked))
             self.assertIs(self.child.tabs.currentWidget(), self.child.reference_page)
             self.assertTrue(self.child.correlation_page.ready)
             self.assertTrue(self.child.sequence_page.ready)
@@ -203,7 +216,7 @@ class LinkedCorrelationValueTests(unittest.TestCase):
             valid = np.isfinite(x) & np.isfinite(y)
             np.testing.assert_array_equal(values.x, x[valid])
             np.testing.assert_array_equal(values.y, y[valid])
-        for snapshot, expected in zip(snapshots, (incoming, original, incoming)):
+        for snapshot, expected in snapshots:
             pd.testing.assert_frame_equal(snapshot.frames['raw_data'], expected)
 
     def test_rapid_parent_edit_undo_redo_undo_keeps_the_last_source(self):
@@ -226,5 +239,5 @@ class LinkedCorrelationValueTests(unittest.TestCase):
             self.assertFalse(page.ready)
             self.assertEqual(page.plot_widgets, [])
             self.assertFalse(page.input_refresh_timer.isActive())
-        pd.testing.assert_frame_equal(self.child.raw_model.document_frame(),
-                                      self.parent.raw_model.document_frame())
+        assert_copied_workbook_raw(self.child.raw_model.document_frame(),
+                                   self.parent.raw_model.document_frame())

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .sheet import prepare_sheet_frame, prepare_sheet_version
+from .table_version import LiteralTableVersion
 
 
 def with_workbook_bias(book, frame, *, stage=None):
@@ -39,9 +40,10 @@ def with_workbook_bias(book, frame, *, stage=None):
             while name in frame.columns or name in columns:
                 suffix += 1
                 name = f"{base} (WKB {suffix})"
-            values = np.full(len(frame), np.nan)
+            values = np.full(len(frame), "", dtype=object)
             source = series[metric].to_numpy(float)
-            values[rows] = np.where(np.isfinite(source), source, np.nan)
+            finite = np.isfinite(source)
+            values[rows[finite]] = source[finite].astype(str)
             columns[name] = values
     augmented = pd.concat([frame, pd.DataFrame(columns, index=frame.index)], axis=1)
     augmented.attrs = {**frame.attrs, "workbook_bias_columns": tuple(columns)}
@@ -156,18 +158,26 @@ def prepare_linked_sources(request, cancelled):
         table = (prepare_linked_values(frame, options.get('value_baseline'), cancelled=cancelled)
                  if kind == 'correlation' else None)
         if table is None and kind == 'correlation':
-            raw_unchanged = frame is request["raw"]
-            version = request.get('raw_version') if raw_unchanged else None
+            raw = request["raw"]
+            raw_version = request.get('raw_version')
+            raw_source = request.get('raw_source')
+            version = raw_version if frame is raw else None
+            if (frame is not raw and raw_version is not None
+                    and ((raw_source is not None and raw_source.matches(raw, raw_version))
+                         or raw_version.matches_frame(raw))):
+                # Bias only appends columns. A proved parent version still owns
+                # the original literal columns, even when the child has extras.
+                bias = frame.iloc[:, len(raw_version.headers):]
+                version = LiteralTableVersion(tuple(frame.columns), raw_version.columns + tuple(
+                    tuple(bias[name]) for name in bias), frame.attrs)
             if version is None:
-                from .table_version import LiteralTableVersion
                 try:
                     version = LiteralTableVersion.from_frame(frame)
                 except (TypeError, ValueError):
                     pass  # Unnormalized/sparse inputs keep the ordinary loader.
             table = prepare_sheet_version(frame, version,
-                                          source=request.get('raw_source') if raw_unchanged else None)
+                                          source=raw_source if frame is raw else None)
         elif table is None and kind == 'map':
-            from .table_version import LiteralTableVersion
             table = prepare_sheet_version(frame, LiteralTableVersion.from_frame(frame))
         table = prepared[key] = table if table is not None else prepare_sheet_frame(frame)
         table["source_frame"] = frame
