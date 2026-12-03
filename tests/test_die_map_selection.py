@@ -3,7 +3,7 @@ import json
 import unittest
 from dataclasses import replace
 
-from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
 from metrology_app.sme_spectra import LoadResult
@@ -138,6 +138,139 @@ class DieMapSelectionTests(unittest.TestCase):
         correlation._chart_edits.highlight((), rows={0})
         self.assertEqual(map_window._selected_keys, {"source-row:4"})
         self.assertEqual(map_window.point_count, 4)
+
+    def test_analysis_die_maps_reopen_with_a_selected_plot_point(self):
+        import time
+        import pandas as pd
+        from metrology_app.correlation_window import CorrelationWindow
+        from metrology_app.window import MainWindow
+        from tests.test_wafer_static import finish_graphics
+
+        frame = pd.DataFrame({"Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+                              "X(mm)": [-30, 30, -30, 30], "Y(mm)": [-30, -30, 30, 30],
+                              "CD": [1., 2., 4., 3.]})
+        for Window in (CorrelationWindow, MainWindow):
+            window = Window()
+            with self.subTest(window=window.workspace_type):
+                self.addCleanup(window.deleteLater)
+                window.set_table(frame, "Raw Data")
+                window._set_checked_values(window.parameter_list, ["CD"])
+                window.update_plan()
+                window.show()
+                if isinstance(window, CorrelationWindow):
+                    page = window.sequence_page
+                    window.tabs.setCurrentWidget(page)
+                    page.selector.selectAll()
+                    page.draw_plot()
+                    deadline = time.monotonic() + 5
+                    while not page.plot_widgets and time.monotonic() < deadline:
+                        QTest.qWait(10)
+                    plot = page.plot_widgets[0]
+                    APP.processEvents()
+                    curve = plot.listDataItems()[0]
+                    viewport = plot.viewport()
+                    positions = [
+                        plot.mapFromScene(plot.getViewBox().mapViewToScene(QPointF(curve.xData[i], curve.yData[i])))
+                        for i in (1, 2)
+                    ]
+                else:
+                    page = window.plot_page
+                    window.tabs.setCurrentWidget(page)
+                    page.selector.selectAll()
+                    page.draw_maps()
+                    finish_graphics(page)
+                    panel = page.map_grid.panels[0]
+                    viewport = page.scroll.viewport()
+                    positions = [page.scroll.mapFromScene(panel.mapToScene(QPointF(*panel._pixel_positions[i])))
+                                 for i in (1, 2)]
+                QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=positions[0])
+                self.assertEqual(window._chart_edits.preview_rows, {1})
+                first = window.open_analysis_die_map()
+                self.assertTrue(first.isVisible())
+                self.assertEqual(first._selected_keys, {"source-row:1"})
+                first.close()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=positions[1])
+                self.assertEqual(window._chart_edits.preview_rows, {2})
+                reopened = window.open_analysis_die_map()
+                self.assertTrue(reopened.isVisible())
+                self.assertEqual(reopened._selected_keys, {"source-row:2"})
+
+    def test_analysis_die_map_button_opens_the_page_containing_the_selection(self):
+        import time
+        import pandas as pd
+        from metrology_app.correlation_window import CorrelationWindow
+        from metrology_app.window import MainWindow
+
+        frame = pd.DataFrame({"Wafer ID": [f"W{i:02}" for i in range(15)], "Die Seq": 1,
+                              "X(mm)": 10., "Y(mm)": 20., "CD": 2.})
+        for Window in (CorrelationWindow, MainWindow):
+            with self.subTest(window=Window.__name__):
+                owner = Window()
+                owner.document.force_close = True
+                self.addCleanup(owner.deleteLater)
+                self.addCleanup(owner.close)
+                owner.set_table(frame, "Raw Data")
+                owner.show()
+                owner._chart_edits.highlight((), rows={14})
+                owner.die_map_button.click()
+                mapping = owner._analysis_die_map
+                self.assertTrue(mapping.isVisible())
+                self.assertEqual(mapping.page_index, 1)
+                wafer = ("W14", "", "")
+                deadline = time.monotonic() + 5
+                while wafer not in mapping.wafer_plots and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertEqual(mapping.wafer_plots[wafer]._selected_keys, {"source-row:14"})
+
+    def test_opening_and_raising_spectra_die_map_reveals_the_selected_wafer(self):
+        sources = tuple(make_spectrum(1, wafer=f"W{index:02}") for index in range(15))
+        viewer, mapping, _ = self.viewer(sources)
+        self.assertEqual(mapping.page_index, 0)
+
+        viewer.select_spectrum_keys({sources[-1].key})
+        self.assertIs(viewer.open_wafer_map(), mapping)
+        self.assertEqual(mapping.page_index, 1)
+        QTest.qWait(100)
+        self.assertEqual(mapping.wafer_plots[("W14", "L1", "P1")]._selected_keys, {sources[-1].key})
+
+        mapping.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        reopened = viewer.open_wafer_map()
+        self.assertEqual(reopened.page_index, 1)
+
+    def test_analysis_die_maps_display_applied_groups_in_wafer_titles_and_on_points(self):
+        import time
+        import pandas as pd
+        from metrology_app.correlation_window import CorrelationWindow
+        from metrology_app.window import MainWindow
+
+        frame = pd.DataFrame({"Wafer ID": ["W1", "W1"], "Die Seq": [1, 2],
+                              "X(mm)": [-10, 10], "Y(mm)": [0, 0], "CD": [1., 2.]})
+        for Window in (CorrelationWindow, MainWindow):
+            owner = Window()
+            owner.document.force_close = True
+            self.addCleanup(owner.deleteLater)
+            self.addCleanup(owner.close)
+            owner.set_table(frame, "Raw Data")
+            owner.display_options.controls.restore(
+                {"enabled": True, "head_names": {"0": "Tool A", "1": "Tool B"}},
+                pd.DataFrame({"TestFlag": [0, 1]}),
+            )
+            self.assertTrue(owner.display_options.apply_groups())
+            owner.resize(1300, 800)
+            owner.show()
+            APP.processEvents()
+            self.assertGreaterEqual(owner.tabs.tabBar().tabRect(0).height(), 44)
+            mapping = owner.open_analysis_die_map()
+            deadline = time.monotonic() + 5
+            while not mapping.wafer_plots and time.monotonic() < deadline:
+                QTest.qWait(10)
+            plot = next(iter(mapping.wafer_plots.values()))
+            self.assertEqual(plot.title_label.text(), "Tool A / Tool B · W1")
+            self.assertEqual([spot.data()["groups"] for spot in plot.scatter.points()], [["Tool A"], ["Tool B"]])
+            owner.display_options.enabled.setChecked(False)
+            self.assertEqual(plot.title_label.text(), "W1")
 
     def test_read_only_outlier_map_copies_identity_selection_to_all_sme_members(self):
         from metrology_app.bias_die_map import DieMapPoint

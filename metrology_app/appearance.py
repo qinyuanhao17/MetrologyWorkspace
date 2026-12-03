@@ -6,7 +6,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPalette
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPalette, QRegion
 from PyQt6.QtWidgets import QApplication, QLabel
 
 
@@ -132,7 +132,7 @@ def export_dpi(figure, requested_dpi, max_pixels=MAX_EXPORT_PIXELS, min_dpi=100)
     return max(int(min_dpi), int(requested_dpi * scale))
 
 
-def widget_to_qimage(widget, requested_scale, max_pixels=MAX_COPY_PIXELS):
+def widget_to_qimage(widget, requested_scale, max_pixels=MAX_COPY_PIXELS, *, regions=()):
     """Render a complete Qt plot grid directly into a high-resolution image.
 
     Correlation and Trend already own a vector-sharp PyQtGraph grid containing
@@ -141,7 +141,11 @@ def widget_to_qimage(widget, requested_scale, max_pixels=MAX_COPY_PIXELS):
     and immediately decoding the PNG for the clipboard.  The returned scale is
     capped by the same pixel budget used by the other Copy PNG paths.
     """
-    width, height = max(1, widget.width()), max(1, widget.height())
+    if regions:
+        width = max(target.x() + source.width() for source, target in regions)
+        height = max(target.y() + source.height() for source, target in regions)
+    else:
+        width, height = max(1, widget.width()), max(1, widget.height())
     pixels = float(width) * float(height)
     scale = min(float(requested_scale), math.sqrt(float(max_pixels) / pixels))
     scale = max(0.1, scale)
@@ -157,7 +161,11 @@ def widget_to_qimage(widget, requested_scale, max_pixels=MAX_COPY_PIXELS):
         painter.scale(scale, scale)
         from .plotting.curve import complete_curve_painting
         with complete_curve_painting(widget):
-            widget.render(painter)
+            if regions:
+                for source, target in regions:
+                    widget.render(painter, target, QRegion(source))
+            else:
+                widget.render(painter)
     finally:
         painter.end()
     if image.isNull():

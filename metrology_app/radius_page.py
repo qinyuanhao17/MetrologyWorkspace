@@ -20,6 +20,7 @@ from .data import combined_xy_unit, coordinate_columns, coordinates, number
 from .map_selector import MapSelector
 from .plot import infer_wafer_geometry, set_panel_title
 from .radius_graphics import RadiusGrid
+from .plotting.axis_range import edit_axis_range
 from .wafer_graphics import PAGE_ZOOM_PERCENTAGES, StaticMapView
 from .settings import get_settings
 from .plotting.identity_labels import measurement_caption
@@ -203,7 +204,7 @@ class RadiusPage(QWidget):
         rows, columns = self._shape
         axes = self._figure.subplots(rows, columns, squeeze=False)
         base = int(self.font_size.currentText())
-        for ax, source in zip(axes.flat, self.plot_sources):
+        for ax, source, panel in zip(axes.flat, self.plot_sources, self.radius_grid.panels):
             if source.get("skip"):
                 ax.set_axis_off()
                 continue
@@ -214,7 +215,9 @@ class RadiusPage(QWidget):
             ax.scatter(source["radius"], source["value"], s=16, alpha=.78,
                        color=source["color"], edgecolors="white", linewidths=.25)
             ax.axvline(0, color="#707070", linewidth=.7, zorder=0)
-            ax.set_xlim(-source["limit"], source["limit"])
+            ax.set_xlim(*panel.axis_limits("X"))
+            if "Y" in panel.manual_limits:
+                ax.set_ylim(*panel.axis_limits("Y"))
             set_panel_title(ax, source["metric"], source["label"].replace("\n", " · "), source["stats"], base)
             ax._identity_classification = source["label"]
             ax._wafer_title_details[0].set_text(
@@ -591,6 +594,19 @@ class RadiusPage(QWidget):
         self.status.setText(f"Resolution: {self.resolution.currentText()} · PNG output {dpi} dpi.")
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.MouseButtonDblClick and self.ready
+                and event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            position = self.scroll.mapToScene(event.position().toPoint())
+            for panel in self.radius_grid.panels:
+                axis = panel.axis_at(panel.mapFromScene(position))
+                if axis is not None:
+                    limits = edit_axis_range(self, axis, panel.axis_limits(axis))
+                    if limits is not None:
+                        panel.set_axis_limits(axis, limits)
+                        self._export_dirty = True
+                    event.accept()
+                    return True
         if event.type() == QEvent.Type.Wheel and self.ready:
             delta = event.angleDelta()
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

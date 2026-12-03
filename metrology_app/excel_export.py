@@ -826,7 +826,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
         None if card is None or not np.isfinite(card.r_squared) else float(card.r_squared),
         None if card is None else int(card.valid_pairs),
         "" if mapping is None or mapping.bias_limit is None else float(mapping.bias_limit),
-        "" if mapping is None else _unit(mapping.reference_column),
+        "" if mapping is None else mapping.effective_unit,
         card_source,
         stage,
         scope,
@@ -1048,7 +1048,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
             if chart_top_cm is None else chart_top_cm)
         _add_charts(worksheet, row if chart_row is None else chart_row, first_row, last_row, parameter, fit, show_percent=show_percent,
                     raw=raw, reference=reference, evaluated=evaluated_values, equation=equation,
-                    reference_label=reference_label, unit="" if mapping is None else _unit(mapping.reference_column),
+                    reference_label=reference_label, unit="" if mapping is None else mapping.effective_unit,
                     columns=columns, helper=helper, helper_row=helper_row, final=final,
                     layouts=layouts, anchor_column=chart_column,
                     chart_left_cm=chart_left, chart_top_cm=chart_top,
@@ -1081,7 +1081,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
             embed_parameter(worksheet, f"{get_column_letter(anchor)}{row if chart_row is None else chart_row}",
                 f"{parameter} {panel} {layout['name'] if layout else ''} {scope} {stage}{stage_suffix(stage)}",
                 images, parameter, data, card, stage, scope, panel=panel, reference_label=reference_label,
-                unit="" if mapping is None else _unit(mapping.reference_column), sequence=layout,
+                unit="" if mapping is None else mapping.effective_unit, sequence=layout,
                 page_label="",
                 bias_limit=None if mapping is None or mapping.bias_limit is None
                 else float(mapping.bias_limit),
@@ -1251,11 +1251,6 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
             chart_limits(chart, values, symmetric=panel != "Trend")
             add(chart, right_left_cm, panel_top)
             right_row += 1
-
-
-def _unit(reference_column):
-    from .trend import parse_unit
-    return parse_unit(reference_column)
 
 
 def _parameter_data(result, parameter, key="all", labels=None, *, order="group"):

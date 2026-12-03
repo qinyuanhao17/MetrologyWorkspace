@@ -31,7 +31,7 @@ class AnalysisDieMapWindow(SpectraMapWindow):
             return super()._create_wafer_plot(title, wafer)
         return WaferPointPlot(title, checked_label="")
 
-    def install_points(self, points, *, checked=(), participating=(), rows=None):
+    def install_points(self, points, *, checked=(), participating=(), rows=None, group_plan=None, raw_offset=0):
         """Connect each physical die to the exact row(s) used by its owner's plots."""
         if rows is None:
             rows = {point.key: (int(point.key.removeprefix("source-row:")),) for point in points}
@@ -41,6 +41,14 @@ class AnalysisDieMapWindow(SpectraMapWindow):
         self._map_rows = rows
         self._row_keys = {row: key for key, positions in rows.items() for row in positions}
         self.update_participation(participating)
+        groups = {}
+        if group_plan is not None and group_plan.enabled:
+            labels = group_plan.labels
+            for key, positions in rows.items():
+                row = positions[0] - raw_offset
+                if 0 <= row < len(labels) and labels[row]:
+                    groups[key] = {"group": labels[row]}
+        self.update_groups(groups)
         selected = self._keys_at_rows(self._chart_data.preview_rows)
         self.set_data(points, checked_keys=checked, selected_keys=selected)
 
@@ -121,7 +129,15 @@ class AnalysisDieMapWindow(SpectraMapWindow):
             key for key, rows in self._analysis_rows.items()
             if rows[0] in allowed
         }
-        self.install_points(self._analysis_points, participating=participating, rows=self._analysis_rows)
+        options = getattr(self.owner, "display_options", None)
+        groups = getattr(self.owner, "_group_plan", None)
+        if options is not None:
+            if not options.enabled.isChecked():
+                groups = None
+            elif options.is_wafer:
+                groups = options.wafer_group_plan
+        self.install_points(self._analysis_points, participating=participating, rows=self._analysis_rows,
+                            group_plan=groups, raw_offset=split)
         if not self._analysis_points:
             self.empty.setText("Die Map requires Wafer ID, Die Seq and coordinates in mm.")
 

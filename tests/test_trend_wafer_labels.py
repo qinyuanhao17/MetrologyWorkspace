@@ -61,6 +61,65 @@ class TrendWaferLabelTests(unittest.TestCase):
         self.assertEqual(self.parent.expand_wafer_ids.text(), "Expand Wafers")
         self.assertEqual(child.sequence_page.expand_wafer_ids.text(), "Expand Wafers")
 
+    def test_expand_uses_the_typed_wafer_width(self):
+        child = self.parent.open_correlation_workspace()
+        trend = self.draw_child(child)
+        cases = [
+            (self.parent, self.parent.plot_groups["CD"]["plots"]["trend"]),
+            (trend, trend.plot_widgets[0]),
+        ]
+        for owner, plot in cases:
+            with self.subTest(owner=type(owner).__name__):
+                y = plot.listDataItems()[0].yData.copy()
+                owner.expand_wafer_ids.setChecked(True)
+                owner.wafer_width.setValue(1)
+                small = plot.minimumWidth()
+                owner.wafer_width.setValue(7)
+                self.assertGreater(plot.minimumWidth(), small)
+                owner.wafer_width.setValue(300)
+                size = plot.minimumWidth()
+                owner.wafer_width.setValue(600)
+                self.assertGreater(plot.minimumWidth(), size)
+                np.testing.assert_array_equal(plot.listDataItems()[0].yData, y)
+                owner.expand_wafer_ids.setChecked(False)
+                self.assertLess(plot.minimumWidth(), size)
+
+    def test_small_manual_wafer_width_compacts_a_dense_workbook_trend(self):
+        counts = (3, 597, 390, 879)
+        raw = pd.DataFrame({
+            "Wafer ID": [f"W{i}" for i, count in enumerate(counts) for _ in range(count)],
+            "Die Seq": [str(die) for count in counts for die in range(1, count + 1)],
+            "CD": np.arange(sum(counts)) + 1.0,
+        })
+        parent = self.parent
+        parent.set_reference_frame(pd.DataFrame({"CD Reference": 2 * raw["CD"]}))
+        parent.set_raw_frame(raw)
+        configure_match_fixture(parent)
+        parent.run_analysis()
+        parent.resize(1500, 900)
+        parent.show()
+        APP.processEvents()
+        group = parent.plot_groups["CD"]
+        plot = group["plots"]["trend"]
+        parent.expand_wafer_ids.setChecked(True)
+        APP.processEvents()
+        auto = plot.minimumWidth()
+        self.assertGreaterEqual(auto, 2 * len(raw))
+        self.assertGreater(group["plot_scroll"].horizontalScrollBar().maximum(), 0)
+
+        parent.wafer_width.setValue(1)
+        APP.processEvents()
+        self.assertLess(plot.minimumWidth(), auto / 2)
+        widths = []
+        for pixels in range(1, 8):
+            parent.wafer_width.setValue(pixels)
+            APP.processEvents()
+            widths.append(plot.width())
+        self.assertEqual(widths, sorted(set(widths)))
+        self.assertLess(widths[-1], auto / 2)
+        for curve in plot.listDataItems():
+            self.assertEqual(len(curve.xData), len(raw))
+
     def test_expand_collects_interleaved_wafer_identities_without_touching_sources(self):
         """Expanded Trends draw each Wafer / Lot / PAD identity as one range."""
         parent = self.parent
@@ -217,6 +276,9 @@ class TrendWaferLabelTests(unittest.TestCase):
         self.assertEqual([label for _, _, label in plot._group_tick_data[1]], ["Optical A"])
         self.assertEqual([label for _, label in plot._wafer_axis._tickLevels[0]],
                          ["W001\nPAD: ARRAY", "W002\nPAD: ARRAY"])
+        parent.wafer_width.setValue(320)
+        self.assertGreaterEqual(plot.minimumWidth(), 640)
+        self.assertEqual([label for _, _, label in plot._group_tick_data[1]], ["Optical A"])
         pd.testing.assert_frame_equal(parent.result.group_series("CD", trend=True), before)
         parent.expand_wafer_ids.setChecked(False)
         for curve in plot.listDataItems():
@@ -445,29 +507,39 @@ class TrendWaferLabelTests(unittest.TestCase):
         for child in (first, second):
             self.draw_child(child)
         parent.expand_wafer_ids.setChecked(True)
+        parent.wafer_width.setValue(320)
         first.sequence_page.expand_wafer_ids.setChecked(True)
+        first.sequence_page.wafer_width.setValue(460)
         self.assertFalse(second.sequence_page.expand_wafer_ids.isChecked())
         with TemporaryDirectory() as folder:
             path = Path(folder) / "expanded.mwkb"
             parent.save_workbook(path)
             parent.load_workbook(path)
             self.assertTrue(parent.expand_wafer_ids.isChecked())
+            self.assertEqual(parent.wafer_width.value(), 320)
             first = parent.open_correlation_workspace()
             parent.correlation_button.click()
             second = next(window for window in APP.topLevelWidgets() if "Second" in window.windowTitle())
             self.assertTrue(first.sequence_page.expand_wafer_ids.isChecked())
+            self.assertEqual(first.sequence_page.wafer_width.value(), 460)
             self.assertFalse(second.sequence_page.expand_wafer_ids.isChecked())
+            self.assertEqual(second.sequence_page.wafer_width.value(), 0)
             self.assertTrue(first.sequence_page.ready)
             self.assertTrue(second.sequence_page.ready)
             legacy = parent.workspace_snapshot()
             legacy.states["match_ui"].pop("expand_wafer_ids")
+            legacy.states["match_ui"].pop("wafer_width")
             for scope, saved in legacy.states.items():
                 if scope.startswith("correlation"):
-                    saved["ui"]["pages"]["sequence_page"]["controls"].pop("expand_wafer_ids")
+                    controls = saved["ui"]["pages"]["sequence_page"]["controls"]
+                    controls.pop("expand_wafer_ids")
+                    controls.pop("wafer_width")
             parent.restore_workspace(legacy)
             self.assertFalse(parent.expand_wafer_ids.isChecked())
+            self.assertEqual(parent.wafer_width.value(), 0)
             first = parent.open_correlation_workspace()
             self.assertFalse(first.sequence_page.expand_wafer_ids.isChecked())
+            self.assertEqual(first.sequence_page.wafer_width.value(), 0)
 
     def test_reopened_linked_trend_keeps_boxes_when_classification_is_enabled(self):
         parent = self.parent

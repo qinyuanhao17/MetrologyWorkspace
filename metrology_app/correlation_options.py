@@ -22,8 +22,9 @@ class CorrelationOptions(QObject):
         self._follow_user_choice = False
         self._context_cache = None
         self._source_frames = None
+        self.wafer_group_plan = None
         self.dialog = None
-        self.controls = GroupControls(owner)
+        self.controls = GroupControls(owner, wafer_radius_order=not self.is_wafer)
         self.controls.restore({'mark_values':[{'id':n,'name':n} for n in ('POR','POR+','POR-')],
                                'mark_enabled':False})
         self.controls.hide()
@@ -314,6 +315,7 @@ class CorrelationOptions(QObject):
             owner.sequence_page.set_input(frame, selection)
             if hasattr(owner, "wafer_statistics_page"):
                 owner.wafer_statistics_page.set_input(frame, selection)
+            owner._refresh_analysis_die_map()
             owner.document.refresh_identity()
             return
         owner._group_result_cache = None
@@ -381,6 +383,7 @@ class CorrelationOptions(QObject):
         """Group captions only: leave every wafer key, row and plot cell intact."""
         from .match_groups import GroupPlan, normalized
         if self.owner.model.duplicate_header_count():
+            self.wafer_group_plan = None
             return  # Preserve the editable draft and its last valid plot plan.
         raw,_ = self.frames()
         context = self.context(None)
@@ -390,6 +393,7 @@ class CorrelationOptions(QObject):
                 plan = GroupPlan(raw,pd.DataFrame({'TestFlag':context['flags']}),context['grouping'])
             except ValueError as error:
                 self.controls.status.setText(str(error))
+        self.wafer_group_plan = plan
         names = {normalized(c):c for c in raw}
         for target,aliases in (('waferid',('wafer','waferno')),('lotid',('lot','lotno')),('padname',('pad','slot'))):
             if target not in names:

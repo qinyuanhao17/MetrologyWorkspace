@@ -391,7 +391,7 @@ class WaferPointPlot(QWidget):
     def set_group_labels(self, labels):
         groups = list(dict.fromkeys(labels[key]['group'] for keys in self._spot_keys for key in keys
                                     if key in labels and labels[key]['group']))
-        title = f"{self.wafer} | Group: {' / '.join(groups)}" if groups else self.wafer
+        title = f"{' / '.join(groups)} · {self.wafer}" if groups else self.wafer
         self.title_label.setText(title)
         self.title_label.setToolTip(title)
         for point, keys in zip(self.scatter.points(),self._spot_keys):
@@ -498,6 +498,7 @@ class SpectraMapWindow(QMainWindow):
         self._highlighted_keys = set()
         self._flag_values = [0, 1, -1]
         self._selected_keys: set[str] = set()
+        self._wafer_to_reveal = None
         self._source_signature = None
         self.selection_history = QUndoStack(self)
         self._edit_history_actions = {}
@@ -1148,6 +1149,31 @@ class SpectraMapWindow(QMainWindow):
             self.page_index = target
             self._rebuild_page()
 
+    def show_selection(self):
+        """Open or raise this map on a visible wafer containing the selection."""
+        (self.showNormal if self.isMinimized() else self.show)()
+        self.raise_()
+        self.activateWindow()
+        self._wafer_to_reveal = None
+        if not self._selected_keys:
+            return
+        selected_wafers = {(point.identity.wafer, point.identity.lot, point.identity.pad)
+                           for point in self._spectra if point.key in self._selected_keys and point.has_map_point}
+        matches = [(index // self.page_size, wafer) for index, wafer in enumerate(self._visible_wafers)
+                   if wafer in selected_wafers]
+        if matches:
+            page, self._wafer_to_reveal = next((match for match in matches if match[0] == self.page_index),
+                                               matches[0])
+            self.change_page(page - self.page_index)
+            self._reveal_wafer_plot()
+
+    def _reveal_wafer_plot(self):
+        plot = self.wafer_plots.get(self._wafer_to_reveal)
+        if plot is not None:
+            self._wafer_to_reveal = None
+            self.grid.activate()
+            self.scroll_area.ensureWidgetVisible(plot)
+
     def _clear_grid(self):
         self._page_build_timer.stop()
         self._pending_page_wafers = []
@@ -1207,6 +1233,7 @@ class SpectraMapWindow(QMainWindow):
             row, column = divmod(index, self._columns)
             self.grid.addWidget(plot, row, column)
             self.wafer_plots[wafer] = plot
+            self._reveal_wafer_plot()
         if self._pending_page_wafers:
             self._page_build_timer.start()
 

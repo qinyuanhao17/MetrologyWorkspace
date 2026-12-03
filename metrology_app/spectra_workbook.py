@@ -195,7 +195,7 @@ def _validate_ui(viewer, draft):
             or not isinstance(grouping, list) or any(field not in ("wafer", "lot", "tool_sn", "pad") for field in grouping)
             or len(set(grouping)) != len(grouping)):
         raise ValueError("Invalid Spectra Info or Test Flag settings.")
-    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "3sigma"}
+    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "average", "3sigma"}
             or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group"}
             or type(ui.get("group_color_level", 0)) is not int or ui.get("group_color_level", 0) < 0
             or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder"}

@@ -6,16 +6,46 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFontMetrics
-from PyQt6.QtWidgets import QSizePolicy, QWidget
+from PyQt6.QtWidgets import QCheckBox, QSizePolicy, QWidget
 
 from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE, panel_title_label
 from .measurements import wafer_identity_labels
-from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
+from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel, place_legend_above_frame
 from .plotting.annotations import attach_point_hover, plain_matplotlib_y, plain_y_axes, set_plot_statistics
 from .sequence_page import COMPARE_CONTROL_WIDTH, LINE_COLOR, SequencePage
 from .trend import (
     DEFAULT_WAFER_STATISTICS_PLOT_TYPE, ZOOMED_Y_AXIS_SUFFIX, overlay_spec, wafer_bar_zoom_range,
 )
+
+
+class _StatisticBars(pg.BarGraphItem):
+    def __init__(self, **opts):
+        self._show_values = False
+        self._value_labels = []
+        super().__init__(**opts)
+
+    def setOpts(self, **opts):
+        super().setOpts(**opts)
+        if self._show_values and ("x" in opts or "height" in opts):
+            self._update_value_labels()
+
+    def show_values(self, enabled):
+        self._show_values = enabled
+        self._update_value_labels()
+
+    def _update_value_labels(self):
+        values = list(zip(self.opts["x"], self.opts["height"])) if self._show_values else []
+        while len(self._value_labels) < len(values):
+            label = pg.TextItem(color=self.opts["brush"].color())
+            label.setParentItem(self)
+            self._value_labels.append(label)
+        for label, (x, value) in zip(self._value_labels, values):
+            label.setText(f"{value:.8g}")
+            label.setAnchor((.5, 1 if value >= 0 else 0))
+            label.setPos(x, value)
+            label.show()
+        for label in self._value_labels[len(values):]:
+            label.hide()
 
 
 class WaferStatisticsPage(SequencePage):
@@ -41,10 +71,21 @@ class WaferStatisticsPage(SequencePage):
         self.expand_wafer_ids.setToolTip(
             "Increase horizontal spacing when many wafers produce crowded labels."
         )
+        self.show_bar_values = QCheckBox("Show bar values", objectName="showWaferBarValues")
+        self.show_bar_values.toggled.connect(self._toggle_bar_values)
+        self.plot_options.insertWidget(self.plot_options.indexOf(self.wafer_width) + 1, self.show_bar_values)
+
+    def _toggle_bar_values(self, enabled):
+        for widget in self.plot_widgets:
+            for bar in widget._statistic_bars:
+                bar.show_values(enabled)
+        self._export_dirty = True
+        self._copy_image = None
 
     def set_plot_type(self, plot_type, *, redraw=True):
         if self.plot_type != plot_type:
             self.plot_type = plot_type
+            self.show_bar_values.setEnabled(plot_type == "bar")
             self._export_dirty = True
             if redraw and (self.ready or self.background_render_pending):
                 self.draw_plot()
@@ -290,9 +331,9 @@ class WaferStatisticsPage(SequencePage):
             np.arange(len(bar_definitions))
             - (len(bar_definitions) - 1) / 2
         ) * self.BAR_STEP
-        legend = plot.addLegend(
-            offset=(8, 6), colCount=min(3, len(bar_definitions))
-        )
+        legend_columns = min(3, len(bar_definitions))
+        legend = plot.addLegend(offset=None, colCount=legend_columns)
+        legend.setLabelTextColor("#30343b")
         widget._statistic_bars = []
         all_statistics = []
         secondary_views = []
@@ -322,16 +363,19 @@ class WaferStatisticsPage(SequencePage):
                 item = pg.PlotDataItem(x, values, connect="finite", pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
                                        symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None)
                 target.addItem(item)
+                item.opts["name"] = series_label
                 attach_point_hover(item, labels,
                                    tip=lambda _x, value, wafer: f"{wafer}\nValue: {value:.12g}")
                 widget.set_point_rows(item.scatter, definition["rows"])
             else:
-                item = pg.BarGraphItem(x=x + offset, height=np.nan_to_num(values, nan=0.0),
-                                       width=self.BAR_WIDTH, brush=pg.mkBrush(color), pen=pg.mkPen(color))
+                finite = np.isfinite(values)
+                item = _StatisticBars(x=x[finite] + offset, height=values[finite],
+                                      width=self.BAR_WIDTH, brush=pg.mkBrush(color), pen=pg.mkPen(color))
                 target.addItem(item)
-                widget.set_point_rows(item, definition["rows"])
-                item._statistic_bases = x
+                widget.set_point_rows(item, tuple(rows for rows, valid in zip(definition["rows"], finite) if valid))
+                item._statistic_bases = x[finite]
                 item._statistic_offset = float(offset)
+                item.show_values(self.show_bar_values.isChecked())
                 widget._statistic_bars.append(item)
             legend.addItem(item, series_label)
             all_statistics.append((series_label, values))
@@ -340,6 +384,7 @@ class WaferStatisticsPage(SequencePage):
             zero = pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen(
                 color, width=1, style=Qt.PenStyle.DotLine))
             target.addItem(zero, ignoreBounds=True)
+        place_legend_above_frame(widget, columns=legend_columns, preserve_frame_width=True)
         plain_y_axes(widget, self.plot_decimals)
         wafers, bases, combined = self._bar_caption_spans(primary_groups, comparison_groups, x)
         widget.group_boundaries = widget.add_vertical_boundaries(
@@ -352,6 +397,10 @@ class WaferStatisticsPage(SequencePage):
         left = plot.getAxis("left")
         left_width = QFontMetrics(widget.font()).horizontalAdvance("-0." + "0" * self.plot_decimals + "e-00") + 34
         left.setWidth(left_width)
+        if secondary_views:
+            left.setPen(pg.mkPen(base_color))
+            left.setTextPen(pg.mkPen(base_color))
+            left.setLabel(title, color=base_color)
         set_plot_statistics(widget, all_statistics, True)
         view = plot.getViewBox()
         view.setMouseMode(pg.ViewBox.RectMode)
@@ -395,18 +444,36 @@ class WaferStatisticsPage(SequencePage):
         for bar in getattr(widget, "_statistic_bars", ()):
             offset = getattr(bar, "_statistic_offset", 0.0)
             bases = getattr(bar, "_statistic_bases", None)
-            if bases is not None:
-                bar.setOpts(x=bases + offset * bar_step)
-            bar.setOpts(width=bar_width)
+            centers = bases + offset * bar_step
+            mask = widget.point_selection.masks.get(bar)
+            if mask is not None:
+                _, values, hidden, remaining = mask
+                widget.point_selection.masks[bar] = centers, values, hidden, remaining
+                centers = np.delete(centers, sorted(hidden))
+            bar.setOpts(x=centers, width=bar_width)
 
     def expand_layout(self, *_args):
         if self.plot_host is None or not self.plot_widgets:
             return
         count = max((getattr(widget, "_statistic_category_count", 1)
                      for widget in self.plot_widgets), default=1)
-        width = max(420, min(1800, 80 * count)) if self.expand_wafer_ids.isChecked() else 0
-        for host in self.panel_hosts:
-            host.setMinimumWidth(width + COMPARE_CONTROL_WIDTH if width else 0)
+        expanded = self.expand_wafer_ids.isChecked()
+        wafer_width = self.wafer_width.value()
+        widths = []
+        for host, widget in zip(self.panel_hosts, self.plot_widgets):
+            width = 420
+            if expanded:
+                if wafer_width:
+                    width = self._fitted_wafer_plot_width(width) + wafer_width * count
+                else:
+                    width = max(width, min(1800, 80 * count))
+            widget.setMinimumWidth(width)
+            host.setMinimumWidth(width + COMPARE_CONTROL_WIDTH + 4 if expanded else 0)
+            host.layout().invalidate()
+            host.layout().activate()
+            if host in self.plot_host.panels:
+                widths.append(host.minimumWidth())
+        self._expand_grid_width(widths)
 
     def _finish_interactive(self, grid, previous_scroll, geometry, panels, finished):
         super()._finish_interactive(
@@ -577,6 +644,9 @@ class WaferStatisticsPage(SequencePage):
                 else:
                     handle = target.bar(x + offset, np.nan_to_num(values, nan=0.0),
                                         width=self.BAR_WIDTH, color=color, label=label)
+                    if self.show_bar_values.isChecked():
+                        target.bar_label(handle, labels=[f"{value:.8g}" if np.isfinite(value) else "" for value in values],
+                                         color=color, fontsize=max(6, base - 2), padding=2)
                 handles.append(handle)
                 by_axis.setdefault(target, []).append(values)
             max_secondary = max(max_secondary, len(secondary_axes))

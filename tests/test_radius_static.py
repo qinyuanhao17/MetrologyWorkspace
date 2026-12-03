@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from metrology_app.radius_page import RadiusPage
@@ -88,3 +89,19 @@ class StaticRadiusTests(unittest.TestCase):
         bounds = axes.bbox
         np.testing.assert_allclose(panel.box.getRect(), [bounds.x0/scale, page.base_size[1]-bounds.y1/scale,
                                                         bounds.width/scale, bounds.height/scale])
+
+    def test_tick_double_click_changes_chart_and_export_bounds(self):
+        page, _frame = self.page()
+        page.draw_plot()
+        page.resize(900, 650)
+        page.show()
+        APP.processEvents()
+        panel = page.radius_grid.panels[0]
+        with patch("metrology_app.radius_page.edit_axis_range", return_value=(-4.0, 2.0)) as dialog:
+            point = QPointF(panel.box.center().x(), panel.box.bottom() + 12)
+            QTest.mouseDClick(page.scroll.viewport(), Qt.MouseButton.LeftButton,
+                             pos=page.scroll.mapFromScene(panel.mapToScene(point)))
+        dialog.assert_called_once()
+        self.assertEqual(panel.axis_limits("X"), (-4.0, 2.0))
+        self.assertEqual(page.figure.axes[0].get_xlim(), (-4.0, 2.0))
+        np.testing.assert_array_equal(panel.source["radius"], [-5, 0, 5])

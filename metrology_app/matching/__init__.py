@@ -7,6 +7,7 @@ from .analysis import (
     MAX_ROWS,
     MatchAnalysisResult,
     MatchWorkbook,
+    PARAMETER_UNITS,
     ParameterMapping,
     SCHEMA_VERSION,
 )
@@ -14,5 +15,5 @@ from .visualization import extrema_sample_indices
 
 __all__ = [
     "Card", "extrema_sample_indices", "MATCH_TYPES", "MAX_PARAMETERS", "MAX_ROWS", "MatchAnalysisResult",
-    "MatchWorkbook", "ParameterMapping", "SCHEMA_VERSION",
+    "MatchWorkbook", "PARAMETER_UNITS", "ParameterMapping", "SCHEMA_VERSION",
 ]

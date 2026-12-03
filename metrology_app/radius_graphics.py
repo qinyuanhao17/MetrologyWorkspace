@@ -25,6 +25,7 @@ class RadiusPanel(pg.GraphicsObject):
         self.base = 10
         self.identity_labels = {"pad": True, "lot": True}
         self._pixel_positions = np.empty((0, 2))
+        self.manual_limits = {}
         self.status_callback = None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setAcceptHoverEvents(True)
@@ -68,9 +69,11 @@ class RadiusPanel(pg.GraphicsObject):
         if populated != (self.scatter is not None):
             return False
         previous = self.source
+        if any(previous.get(key) != source.get(key) for key in ("label", "metric", "unit")):
+            self.manual_limits.clear()
         self._source_geometry_changed = (populated and (previous["limit"] != source["limit"]
             or not np.array_equal(previous["radius"], source["radius"])
-            or not np.array_equal(previous["value"], source["value"])))
+            or not np.array_equal(previous["value"], source["value"]))) or bool(self.manual_limits)
         self.source = self._owned_source(source)
         if populated:
             values = source["value"]
@@ -96,14 +99,34 @@ class RadiusPanel(pg.GraphicsObject):
         self.box, self.base, self.identity_labels = QRectF(box), base, identity_labels
         if self.scatter is not None:
             self.clip.setRect(box)
-            limit = self.source["limit"]
-            low, high = self.y_limits
-            x = box.left()+(self.source["radius"]+limit)/(2*limit)*box.width()
+            left, right = self.axis_limits("X")
+            low, high = self.axis_limits("Y")
+            x = box.left()+(self.source["radius"]-left)/(right-left)*box.width()
             y = box.bottom()-(self.source["value"]-low)/(high-low)*box.height()
-            self.zero.setData(x=[box.center().x()]*2, y=[box.top(), box.bottom()])
+            zero = box.left()-left/(right-left)*box.width()
+            self.zero.setData(x=[zero]*2, y=[box.top(), box.bottom()])
             self._pixel_positions = np.column_stack((x, y)) if len(x) else np.empty((0, 2))
             self.refresh_point_visibility()
         self.update()
+
+    def axis_limits(self, axis):
+        limit = self.source["limit"]
+        return self.manual_limits.get(axis, (-limit, limit) if axis == "X" else self.y_limits)
+
+    def axis_at(self, point):
+        if self.scatter is None:
+            return None
+        box = self.box
+        if QRectF(box.left(), box.bottom(), box.width(), 24).contains(point):
+            return "X"
+        if QRectF(box.left()-53, box.top(), 53, box.height()).contains(point):
+            return "Y"
+        return None
+
+    def set_axis_limits(self, axis, limits):
+        self.manual_limits[axis] = limits
+        self._source_geometry_changed = True
+        self.set_geometry(self.box, self.base, self.identity_labels)
 
     def point_bounds(self):
         return self.box
@@ -198,8 +221,8 @@ class RadiusPanel(pg.GraphicsObject):
                                       self.source.get("caption_fields")).replace("\n", " · ")
         self.text(painter, caption, QRectF(box.left()-30, bottom-2*line, box.width()+60, line))
         self.text(painter, self.source["stats"], QRectF(box.left()-30, bottom-line, box.width()+60, line))
-        self._paint_ticks(painter, (-self.source["limit"], self.source["limit"]), horizontal=True)
-        self._paint_ticks(painter, self.y_limits, horizontal=False)
+        self._paint_ticks(painter, self.axis_limits("X"), horizontal=True)
+        self._paint_ticks(painter, self.axis_limits("Y"), horizontal=False)
         painter.setFont(self.font(max(6, base-1)))
         self.text(painter, f'Signed radius ({self.source["unit"]})',
                   QRectF(box.left(), box.bottom()+25, box.width(), 22))

@@ -6,7 +6,22 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QPointF, QRectF
 from PyQt6.QtGui import QColor, QFontMetricsF, QPalette
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QSpinBox
+
+
+class WaferWidthSpinBox(QSpinBox):
+    """Extra width per wafer in Qt logical pixels. Zero fits captions."""
+
+    MAXIMUM = 2000
+
+    def __init__(self):
+        super().__init__()
+        self.setRange(0, self.MAXIMUM)
+        self.setSpecialValueText("Auto")
+        self.setSuffix(" px")
+        self.setKeyboardTracking(False)
+        self.setAccessibleName("Extra width per Wafer")
+        self.setToolTip("Extra width per Wafer, added to the chart's fitted width. Auto fits the captions.")
 
 
 def elide_label(text, available, measure):
@@ -95,7 +110,7 @@ class WaferSpacing:
     other wafers. Normalize the display coordinates to the same full extent so
     Auto Range, saved views and linked comparison axes retain their bounds.
     """
-    def __init__(self, spans, limits, measure):
+    def __init__(self, spans, limits, measure, *, wafer_width=0):
         low, high = limits
         spans = [(max(low, start), min(high, end), label)
                  for start, end, label in spans if end > start and end > low and start < high]
@@ -103,13 +118,16 @@ class WaferSpacing:
         pixels = np.diff(self.source) * 2
         widths = {}
         for start, end, label in sorted(spans, key=lambda span: span[1] - span[0]):
-            for line in label.splitlines():
-                if line not in widths:
-                    widths[line] = measure(line)
-            needed = max((widths[line] for line in label.splitlines()), default=0) + 16
+            needed = wafer_width
+            if not needed:
+                lines = label.splitlines()
+                for line in lines:
+                    if line not in widths:
+                        widths[line] = measure(line)
+                needed = max((widths[line] for line in lines), default=0) + 16
             first, last = np.searchsorted(self.source, [start, end])
             allocated = pixels[first:last].sum()
-            if allocated < needed:
+            if wafer_width or allocated < needed:
                 pixels[first:last] *= needed / allocated
         total = pixels.sum()
         self.width = ceil(total)

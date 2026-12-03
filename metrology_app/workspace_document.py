@@ -206,7 +206,7 @@ PAGE_NAMES = ("plot_page", "radius_page", "correlation_page", "sequence_page",
 CONTROL_NAMES = ("x_column", "y_column", "diameter", "color_map", "opacity", "labels", "points",
                  "contour", "point_outline", "fill_edge", "shared", "scale_bar", "font_size",
                  "resolution", "columns", "min_rsq", "page_size", "axis_ratio", "axis_mode", "zoom", "expand_wafer_ids",
-                 "show_statistics")
+                 "show_statistics", "wafer_width")
 
 
 def _key(value):
@@ -310,7 +310,7 @@ def restore_analysis_state(window, state):
             continue
         controls = saved.get("controls", {})
         if hasattr(page, "expand_wafer_ids"):
-            controls = {"expand_wafer_ids": False, **controls}
+            controls = {"expand_wafer_ids": False, "wafer_width": 0, **controls}
         for field, value in controls.items():
             if field == "point_decimals":
                 continue  # Legacy document preference; the application setting wins.
@@ -360,6 +360,8 @@ def restore_analysis_state(window, state):
             page.parameter_filter.set_selection(saved.get("parameter_filter"))
         if name == "correlation_page":
             page.set_page(int(saved.get("page_index", 0)))
+        if name in ("sequence_page", "wafer_statistics_page"):
+            page.expand_layout()
         if name == "dynamic_trend":
             # Restoring the same measurement values can take the value-only
             # fast path. Rebuild once after every presentation control and

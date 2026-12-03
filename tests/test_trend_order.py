@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import pandas as pd
 
+from metrology_app.correlation_window import CorrelationWindow
 from metrology_app.match_groups import GroupPlan, participation_ids, row_ids
 from metrology_app.matching_window import MatchingWindow
 from tests.match_fixtures import assert_copied_workbook_raw, configure_match_fixture
@@ -28,6 +29,52 @@ def interleaved_sources():
 
 
 class TrendOrderTests(unittest.TestCase):
+    def test_original_wafer_radius_uses_the_selected_coordinates_and_preserves_row_order_mode(self):
+        _, raw = interleaved_sources()
+        raw["FIELD X"] = [3, 1, 1, 4, 5, -1, 1, 1]
+        raw["FIELD Y"] = [4, 0, 0, 0, 0, 0, 1, 0]
+        raw["X(mm)"] = [1, 9, "missing", 1, 3, 1, 9, 1]
+        raw["Y(mm)"] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+        def rows(order, basis, *, collect=False):
+            plan = GroupPlan(raw, state={"trend_order": order, "radius_order": True,
+                                         "radius_basis": basis})
+            return [row for span in plan.trend_spans(collect_wafers=collect) for row in span["rows"]]
+
+        self.assertEqual(rows("wafers", "field"), [6, 0, 1, 4, 2, 5, 3, 7])
+        self.assertEqual(rows("wafers", "absolute"), [0, 6, 4, 1, 5, 2, 3, 7])
+        self.assertEqual(rows("original", "field"), list(range(8)))
+        self.assertEqual(rows("original", "field", collect=True), [0, 6, 1, 4, 2, 5, 3, 7])
+
+    def test_radius_uses_common_units_and_updates_after_editing_coordinates(self):
+        raw = pd.DataFrame({"Wafer ID": ["W1", "W1"], "X(mm)": [0, 3], "Y(µm)": [5000, 0]})
+        plan = GroupPlan(raw, state={"trend_order": "wafers", "radius_order": True})
+        self.assertEqual(plan.trend_spans()[0]["rows"], [1, 0])
+        updated = plan.rebind_sources(raw.assign(**{"Y(µm)": [1000, 0]}), plan.reference)
+        self.assertEqual(updated.trend_spans()[0]["rows"], [0, 1])
+
+    def test_independent_correlation_applies_radius_from_local_group_settings(self):
+        window = CorrelationWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        ref, raw = interleaved_sources()
+        raw["Absolute X"] = [3, 1, 1, 4, 5, -1, 1, 1]
+        raw["Absolute Y"] = [4, 0, 0, 0, 0, 0, 1, 0]
+        window.set_table(raw, "Raw")
+        window.set_reference_table(ref)
+        window._set_checked_values(window.parameter_list, ["P"])
+        controls = window.group_controls
+        controls.order.setCurrentIndex(controls.order.findData("wafers"))
+        controls.radius_order.setChecked(True)
+        self.assertTrue(window.display_options.apply_groups())
+        page = window.sequence_page
+        window.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+        self.assertTrue(page.ready, page.status.text())
+        self.assertEqual([plot.listDataItems()[0].yData.tolist() for plot in page.plot_widgets],
+                         [[15., 3., 5., 11., 7., 13., 9., 17.], [7., 1., 2., 5., 3., 6., 4., 8.]])
+
     def test_original_wafer_order_collects_lot_and_pad_in_first_source_order(self):
         _, raw = interleaved_sources()
         original = raw.copy(deep=True)
@@ -72,6 +119,104 @@ class TrendOrderWindowTests(unittest.TestCase):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_radius_order_reaches_match_bias_and_linked_trend(self):
+        window = self.window
+        self.raw["FIELD X"] = [3, 1, 1, 4, 5, -1, 1, 1]
+        self.raw["FIELD Y"] = [4, 0, 0, 0, 0, 0, 1, 0]
+        window.set_raw_frame(self.raw)
+        window.run_analysis()
+        bias = window.result.series("P")["Bias"]
+        controls = window.group_controls
+        self.assertFalse(controls.radius_order.isEnabled())
+        controls.order.setCurrentIndex(controls.order.findData("wafers"))
+        controls.radius_order.setChecked(True)
+        controls.radius_basis.setCurrentIndex(controls.radius_basis.findData("field"))
+        controls.apply_button.click()
+        order = [6, 0, 1, 4, 2, 5, 3, 7]
+        plots = window.plot_groups["P"]["plots"]
+        self.assertEqual(plots["trend"]._match_trend_curves[1].yData.tolist(),
+                         self.reference["P Reference"].astype(float).iloc[order].tolist())
+        self.assertEqual(plots["bias"].listDataItems()[0].yData.tolist(), bias.iloc[order].tolist())
+        child = window.open_correlation_workspace()
+        child.set_reference_table(self.reference, "Manual Reference")
+        page = child.sequence_page
+        child.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+        self.assertTrue(page.ready, page.status.text())
+        self.assertEqual([plot.listDataItems()[0].yData.tolist() for plot in page.plot_widgets],
+                         [[15., 3., 5., 11., 7., 13., 9., 17.], [7., 1., 2., 5., 3., 6., 4., 8.]])
+        pd.testing.assert_frame_equal(self.raw.astype(str), window.raw_model.frame())
+
+    def test_match_trend_dual_y_axes_move_only_reference_and_survive_reopen(self):
+        window = self.window
+        action = window.trend_dual_y_axes_action
+        self.assertIn(action, window.analysis_menu.actions())
+        for grouped in (False, True):
+            window.group_controls.enabled.setChecked(grouped)
+            window.group_controls.apply_button.click()
+            plot = window.plot_groups["P"]["plots"]["trend"]
+            raw, ref = plot._match_trend_curves
+            action.setChecked(True)
+            right = plot.secondary_views[0]
+            self.assertIs(raw.getViewBox(), plot.view_box)
+            self.assertIs(ref.getViewBox(), right)
+            self.assertIs(plot.getAxis("right").linkedView(), right)
+            self.assertIs(right.linkedView(right.XAxis), plot.view_box)
+            self.assertEqual(tuple(right.addedItems), (ref,))
+            stacking = plot.scene().items()
+            self.assertLess(stacking.index(ref), stacking.index(raw))
+            self.assertLess(stacking.index(ref.scatter), stacking.index(raw.scatter))
+            plot.card_checkbox.toggle()
+            self.assertEqual(tuple(right.addedItems), (plot._match_trend_curves[1],))
+            raw, ref = plot._match_trend_curves
+            stacking = plot.scene().items()
+            self.assertLess(stacking.index(ref), stacking.index(raw))
+            action.setChecked(False)
+            self.assertEqual(right.addedItems, [])
+            self.assertFalse(plot.getAxis("right").style["showValues"])
+            self.assertIs(plot._match_trend_curves[1].getViewBox(), plot.view_box)
+        action.setChecked(True)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "dual-axis.mwkb"
+            window.save_workbook(path)
+            action.setChecked(False)
+            window.load_workbook(path)
+        self.assertTrue(action.isChecked())
+        plot = window.plot_groups["P"]["plots"]["trend"]
+        self.assertIs(plot._match_trend_curves[1].getViewBox(), plot.secondary_views[0])
+
+    def test_grouped_radius_preserves_group_and_wafer_order_in_the_drawn_trend(self):
+        window = self.window
+        raw = self.raw.assign(**{"FIELD X": [1, 2, 4, 3, 6, 8, 7, 9], "FIELD Y": 0})
+        window.set_raw_frame(raw)
+        controls = window.group_controls
+        controls.restore({"enabled": True, "group_order": ["All:1", "All:0"]},
+                         pd.DataFrame({"TestFlag": [1, 0, 1, 0, 0, 1, 1, 0]}))
+        window.run_analysis()
+        previous = window.result.group_plan.trend_spans()
+        self.assertTrue(controls.radius_order.isEnabled())
+        self.assertEqual(controls.order.currentText(), "Group → Wafer → Die Seq")
+        controls.radius_order.setChecked(True)
+        controls.radius_basis.setCurrentIndex(controls.radius_basis.findData("field"))
+        controls.apply_button.click()
+        self.assertEqual(controls.order.currentText(), "Group → Wafer → Radius")
+        spans = window.result.group_plan.trend_spans()
+        self.assertEqual([(span["group"], span["label"], set(span["rows"])) for span in spans],
+                         [(span["group"], span["label"], set(span["rows"])) for span in previous])
+        expected = {frozenset({0, 6}): [0, 6], frozenset({2, 5}): [2, 5], frozenset({1, 4}): [1, 4]}
+        rows = [row for span in previous for row in expected.get(frozenset(span["rows"]), span["rows"])]
+        plots = window.plot_groups["P"]["plots"]
+        self.assertEqual(plots["trend"]._match_trend_curves[1].yData.tolist(),
+                         self.reference["P Reference"].astype(float).iloc[rows].tolist())
+        self.assertEqual(plots["bias"].listDataItems()[0].yData.tolist(),
+                         window.result.series("P")["Bias"].iloc[rows].tolist())
+        controls.order.setCurrentIndex(controls.order.findData("original"))
+        self.assertFalse(controls.radius_order.isEnabled())
+        controls.apply_button.click()
+        self.assertEqual([row for span in window.result.group_plan.trend_spans() for row in span["rows"]],
+                         list(range(len(raw))))
 
     def test_grouped_controls_offer_only_group_and_original_order(self):
         controls = self.window.group_controls

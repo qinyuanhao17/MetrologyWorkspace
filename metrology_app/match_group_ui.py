@@ -584,7 +584,7 @@ class GroupControls(QWidget):
     apply_requested = pyqtSignal()
     combined_imported = pyqtSignal(object, object, object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, wafer_radius_order=False):
         super().__init__(parent)
         self.owner = parent
         self.state = group_state()
@@ -608,6 +608,14 @@ class GroupControls(QWidget):
         self.names_button.setEnabled(False)
         self.new_button = QPushButton("Marks…")
         self.order = QComboBox()
+        self.radius_order = QCheckBox("Sort by Radius within Wafer")
+        self.radius_order.setToolTip(
+            "Sort each wafer by increasing radius in Group order or Original Wafer order. "
+            "Rows with missing coordinates go last when the chosen X / Y columns are present."
+        )
+        self.radius_basis = QComboBox()
+        self.radius_basis.addItem("Absolute X / Y", "absolute")
+        self.radius_basis.addItem("FIELD X / FIELD Y", "field")
         self.order.setToolTip("Choose original row order or collect Wafer / Lot / PAD identities\n"
                              "in their first source order without changing source tables.")
         self._refresh_order_choices()
@@ -621,6 +629,13 @@ class GroupControls(QWidget):
         form.addRow(self.enabled, self.names_button)
         form.addRow(self.mark_enabled, self.new_button)
         form.addRow("Trend order", self.order)
+        if wafer_radius_order:
+            form.addRow(self.radius_order, self.radius_basis)
+        else:
+            self.radius_order.setParent(self)
+            self.radius_basis.setParent(self)
+            self.radius_order.hide()
+            self.radius_basis.hide()
         form.addRow("Group sequence", self.group_order_button)
         self.script_button = QPushButton("Group Script…", objectName="groupScript")
         self.script_button.clicked.connect(self.open_group_script)
@@ -633,6 +648,8 @@ class GroupControls(QWidget):
         self.enabled.toggled.connect(lambda value: self.change("enabled", value))
         self.mark_enabled.toggled.connect(lambda value: self.change("mark_enabled", value))
         self.order.currentIndexChanged.connect(lambda: self.change("trend_order", self.order.currentData()))
+        self.radius_order.toggled.connect(lambda value: self.change("radius_order", value))
+        self.radius_basis.currentIndexChanged.connect(lambda: self.change("radius_basis", self.radius_basis.currentData()))
         self.names_button.clicked.connect(self.edit_names)
         self.new_button.clicked.connect(self.mark_new)
         self.group_order_button.clicked.connect(self.edit_group_order)
@@ -747,19 +764,27 @@ class GroupControls(QWidget):
             ("Original row order", "original", "Keep the original input row order, ignoring table sorting."),
         ]
         if classified:
-            choices.insert(0, ("Group → Wafer → Die Seq", "groups", "Arrange by Group, Wafer and Die Seq."))
+            die_order = "Radius" if self.state["radius_order"] else "Die Seq"
+            choices.insert(0, (f"Group → Wafer → {die_order}", "groups", f"Arrange by Group, Wafer and {die_order}."))
         else:
-            choices.append(("Original Wafer order", "wafers", "Collect Wafer / Lot / PAD identities in first source order; keep original rows within each identity."))
+            choices.append(("Original Wafer order", "wafers", "Collect Wafer / Lot / PAD identities in first source order."))
         value = self.state["trend_order"]
         if value not in [choice[1] for choice in choices]:
             value = "original"
         with QSignalBlocker(self.order):
-            if [self.order.itemData(i) for i in range(self.order.count())] != [choice[1] for choice in choices]:
+            current = [(self.order.itemText(i), self.order.itemData(i)) for i in range(self.order.count())]
+            if current != [(label, data) for label, data, _ in choices]:
                 self.order.clear()
                 for label, data, tip in choices:
                     self.order.addItem(label, data)
                     self.order.setItemData(self.order.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
             self.order.setCurrentIndex(self.order.findData(value))
+        with QSignalBlocker(self.radius_order), QSignalBlocker(self.radius_basis):
+            self.radius_order.setChecked(self.state["radius_order"])
+            self.radius_basis.setCurrentIndex(self.radius_basis.findData(self.state["radius_basis"]))
+        can_sort_radius = value in ("wafers", "groups")
+        self.radius_order.setEnabled(can_sort_radius)
+        self.radius_basis.setEnabled(can_sort_radius and self.radius_order.isChecked())
 
     def flags_frame(self):
         return self.order_model.flags_frame(max(len(self.raw), len(self.reference)))
@@ -1400,6 +1425,7 @@ def set_group_axes(plot, result, data, *, show_wafers=None):
     die_values = plan.raw[die_column].to_numpy() if die_column else None
     die = [str(die_values[row]) if die_values is not None else str(row + 1) for row in rows]
     plot._group_tick_data = (die, spans, wafer_spans)
+    plot._group_spacing_plan = plan, getattr(plot, "_combined_scope", None) or "all"
     plot._combined_group_spans = combined
     for line in getattr(plot, "_group_boundaries", []):
         plot.removeItem(line)

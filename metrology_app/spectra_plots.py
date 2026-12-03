@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .sme_spectra import M_COLS, ChannelKey, natural_key
+from .plotting.axis_range import ManualRangeAxis, PlotAxisRangeEditor
 from .plotting.curve import cache_curve_image
 from .plotting.selection import BoxDrag, add_selection_actions
 
@@ -354,7 +355,7 @@ class SpectrumViewMenu(QMenu):
         super().keyPressEvent(event)
 
 
-class DecimalAxisItem(pg.AxisItem):
+class DecimalAxisItem(ManualRangeAxis):
     """Use plain decimal/scientific labels instead of SI prefixes."""
 
     def __init__(self, orientation, *, parent=None):
@@ -477,6 +478,8 @@ class SpectrumPlotPanel(QWidget):
         else:
             self.secondary = None
         BoxDrag(self.plot, self._box_view, self._select_spectra_box, self._zoom_spectra_box, select_click=False)
+        # Tick clicks take priority over the chart's point/floating-window gesture.
+        self.axis_range_editor = PlotAxisRangeEditor(self.plot)
         menu = self.plot.getViewBox().getMenu(None)
         actions = []
 
@@ -582,6 +585,7 @@ class SpectrumPlotPanel(QWidget):
         return super().eventFilter(watched, event)
 
     def view_all(self):
+        self.axis_range_editor.clear_y_ticks()
         view = self.plot.getPlotItem().getViewBox()
         view.autoRange()
         view.enableAutoRange(axis="y", enable=True)
@@ -638,7 +642,8 @@ class SpectrumPlotPanel(QWidget):
 
     @property
     def display_title(self):
-        suffix = {"original": "", "residual": " · Residual", "3sigma": " · 3σ"}[self._analysis_mode]
+        suffix = {"original": "", "residual": " · Residual",
+                  "average": " · Wafer Average", "3sigma": " · 3σ"}[self._analysis_mode]
         return self.title + suffix
 
     def set_analysis_mode(self, mode):

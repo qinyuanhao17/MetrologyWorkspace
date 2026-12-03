@@ -316,8 +316,9 @@ class SpectraWorkbookTests(unittest.TestCase):
                 viewer.check_selected_spectra()
                 target = Path(folder) / "exported"
                 action = next(a for a in viewer.build_tree_menu().actions() if a.text() == "Export Checked Spectra…")
+                original = next(option for option in action.menu().actions() if option.text() == "Original Folder")
                 with patch("metrology_app.spectra_viewer.QFileDialog.getExistingDirectory", return_value=str(target)):
-                    action.trigger()
+                    original.trigger()
                 deadline = time.monotonic() + 10
                 while viewer._exporter is not None and time.monotonic() < deadline:
                     QTest.qWait(10)
@@ -331,6 +332,11 @@ class SpectraWorkbookTests(unittest.TestCase):
                 self.assertEqual(len(load_folder(target).spectra), 2)
                 self.assertIn("Export Succeeded√", viewer.export_dialog.status_label.text())
                 self.assertIn("Export Succeeded√", viewer.export_dialog.summary.toPlainText())
+                button = viewer.export_dialog.open_folder_button
+                self.assertTrue(button.isVisible())
+                with patch("metrology_app.spectra_export_dialog.QDesktopServices.openUrl") as open_url:
+                    button.click()
+                self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), target.resolve())
         finally:
             viewer.document.force_close = True
             viewer.close()
@@ -363,6 +369,48 @@ class SpectraWorkbookTests(unittest.TestCase):
         finally:
             viewer.document.force_close = True
             viewer.close()
+
+    def test_context_export_offers_wafer_and_group_folders_for_checked_spectra(self):
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            spectra = []
+            for die, wafer in ((1, "W1"), (2, "W1"), (3, "W2"), (4, "W3")):
+                source = root / f"run{die}" / f"sample{die}.sme"
+                source.parent.mkdir()
+                source.write_bytes(f"spectrum {die}".encode())
+                spectra.append(replace(make_spectrum(die, wafer=wafer), path=source, key=str(source)))
+            viewer.apply_load_result(LoadResult(tuple(spectra), ()), replace=True)
+            viewer.set_spectrum_checks({s.key: i < 3 for i, s in enumerate(spectra)})
+            viewer.group_options.add_named_mark({spectra[0].key, spectra[1].key}, "DOE")
+            viewer.group_options.add_named_mark({spectra[0].key, spectra[1].key}, "POR", append=True)
+            saved = viewer.group_options.snapshot()
+            del saved["records"][spectra[2].key]
+            viewer.group_options.restore(saved)
+            viewer.set_color_mode("group")
+            levels = viewer.group_color_level_combo
+            levels.setCurrentIndex(levels.findData(1))
+
+            for option, relative_paths in (
+                ("Wafer Folder", ["W1/sample1.sme", "W1/sample2.sme", "W2/sample3.sme"]),
+                ("Group Folder", ["DOE/W1/sample1.sme", "DOE/W1/sample2.sme", "Unassigned/W2/sample3.sme"]),
+            ):
+                target = root / option
+                menu = viewer.build_tree_menu()
+                export = next(a for a in menu.actions() if a.text() == "Export Checked Spectra…")
+                layouts = export.menu().actions()
+                self.assertEqual([a.text() for a in layouts], ["Original Folder", "Wafer Folder", "Group Folder"])
+                with patch("metrology_app.spectra_viewer.QFileDialog.getExistingDirectory", return_value=str(target)):
+                    next(a for a in layouts if a.text() == option).trigger()
+                deadline = time.monotonic() + 5
+                while viewer._exporter is not None and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertIsNone(viewer._exporter)
+                self.assertEqual([path.read_bytes() for path in map(target.joinpath, relative_paths)],
+                                 [s.path.read_bytes() for s in spectra[:3]])
+                self.assertEqual(len(list(target.rglob("*.sme"))), 3)
 
     def test_spectra_data_selection_updates_checks_and_survives_spec_save(self):
         viewer = SpectraViewerWindow()

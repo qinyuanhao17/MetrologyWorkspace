@@ -79,7 +79,7 @@ from .data import inspect_table, trim_trailing_blank_rows
 from .excel_export import write_workbook
 from .trend import MAGNITUDE_RATIO_LIMIT, ZOOM_BAR_Y_AXIS, parse_unit
 from .diagnostics import get_logger
-from .matching import MATCH_TYPES, MAX_ROWS, MatchWorkbook, ParameterMapping, extrema_sample_indices
+from .matching import MATCH_TYPES, MAX_ROWS, PARAMETER_UNITS, MatchWorkbook, ParameterMapping, extrema_sample_indices
 from .match_groups import copy_group_state, group_state, row_ids, stage_rows_align, trim_match_raw_tail
 from .match_wafer_statistics_page import MatchWaferStatisticsPage
 from .measurements import compare_match_row_order
@@ -87,7 +87,7 @@ from .match_group_ui import (CombinedGroupDialog, GroupControls, GroupPlotPage, 
                              draw_group_trend, refresh_group_wafer_labels, set_group_axes)
 from .data_selection import DataSelectionDialog
 from .plotting import InteractivePlotWidget, place_legend_above_frame
-from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis, space_wafer_plot
+from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis, WaferWidthSpinBox, space_wafer_plot
 from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_statistics
 from .plotting.identity_labels import plot_label_options
 from .settings import (
@@ -108,6 +108,7 @@ _PARAMETER_MIME = "application/x-metrology-match-parameter"
 LOGGER = get_logger()
 DEFAULT_METRIC_HIGHLIGHTING = {"slope_min": .9, "slope_max": 1.1, "rsq_min": .9}
 WORKBOOK_NAME_FIELDS = ("Project", "Layer", "Site", "Version")
+MAPPING_UNIT_COLUMN = 13
 
 
 def _mapping_choice_rows(selected):
@@ -136,6 +137,9 @@ def _mapping_choice_rows(selected):
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
                                   or not np.isfinite(limit) or limit < 0):
             raise ValueError("Invalid parameter mapping Bias limit.")
+        unit = state.get("unit")
+        if unit is not None and (not isinstance(unit, str) or unit not in PARAMETER_UNITS):
+            raise ValueError("Invalid parameter mapping unit.")
         rows.append(dict(state))
     return rows
 
@@ -693,6 +697,8 @@ class _TrendPlotWidget(InteractivePlotWidget):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._right_curve = None
+        self.clear = self._clear_trend_items
         item = self.getPlotItem()
         # The legend is the only layout item in the header row; the title moves
         # into an overlay label (same pattern as the Match plot heading) because
@@ -712,6 +718,56 @@ class _TrendPlotWidget(InteractivePlotWidget):
             "Show PMISH after applying the fitted Card; clear to show Raw Data."
         )
         self.card_checkbox.adjustSize()
+
+    def _return_reference_to_primary(self):
+        if self._right_curve is not None:
+            self.secondary_views[0].removeItem(self._right_curve)
+            self.view_box.addItem(self._right_curve)
+            self._right_curve = None
+
+    def _clear_trend_items(self):
+        self._return_reference_to_primary()
+        self.getPlotItem().clear()
+        self._match_trend_curves = ()
+
+    def set_dual_y_axes(self, enabled, title, labels):
+        curves = getattr(self, "_match_trend_curves", ())
+        if enabled and len(curves) == 2:
+            color = "#ed7d31"
+            if self.secondary_views:
+                right = self.secondary_views[0]
+                axis = self.secondary_axes[0]
+                right.show()
+                axis.setStyle(showValues=True, tickLength=-5, autoExpandTextSpace=True)
+                axis.setWidth(None)
+                axis.setMinimumWidth(70)
+                axis.setPen(pg.mkPen(color))
+                axis.setTextPen(pg.mkPen(color))
+                axis.setLabel(escape(labels[1]), color=color)
+            else:
+                right = self.add_secondary_axis(escape(labels[1]), color, above_primary=True)
+                right.setMouseEnabled(x=False, y=False)
+                right.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            if self._right_curve is not curves[1]:
+                self._return_reference_to_primary()
+                self._right_curve = curves[1]
+                self.view_box.removeItem(self._right_curve)
+                right.addItem(self._right_curve)
+                right.enableAutoRange(axis=right.YAxis)
+                self.view_box.enableAutoRange(axis=self.view_box.YAxis)
+            self.setLabel("left", escape(labels[0]), color="#5b9bd5")
+        else:
+            changed = self._right_curve is not None
+            self._return_reference_to_primary()
+            if self.secondary_views:
+                self.secondary_views[0].hide()
+                axis = self.secondary_axes[0]
+                axis.setLabel(None)
+                axis.setMinimumWidth(0)
+                self._frame_axes(0)
+            self.setLabel("left", title, color="#30343b")
+            if changed:
+                self.view_box.enableAutoRange(axis=self.view_box.YAxis)
 
     def set_scope_title(self, title):
         self._scope_title = title
@@ -853,7 +909,7 @@ class MatchingWindow(QMainWindow):
         self.reference_model = SheetModel()
         self.raw_model = SheetModel()
         self.final_raw_model = SheetModel()
-        self.group_controls = GroupControls(self)
+        self.group_controls = GroupControls(self, wafer_radius_order=True)
         self._group_proxies = {"reference": ProjectedSheetModel(self.reference_model, self),
                                "preview": ProjectedSheetModel(self.raw_model, self),
                                "final": ProjectedSheetModel(self.final_raw_model, self)}
@@ -929,10 +985,12 @@ class MatchingWindow(QMainWindow):
               "plot_layouts": capture(self._plot_layout_states),
               "wafer_statistics_plot_type": self.match_statistics_page.plot_type,
               "wafer_statistics_zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
+              "trend_dual_y_axes": self.trend_dual_y_axes_action.isChecked(),
               "plot_labels": capture(self._plot_label_options),
               "filename_fields": dict(self._filename_fields),
               "raw_legend": self._raw_legend,
               "expand_wafer_ids": self.expand_wafer_ids.isChecked(),
+              "wafer_width": self.wafer_width.value(),
               "trend_cards": [[list(key), value] for key, value in self._trend_card_state.items()],
               "statistics": [[list(key), value] for key, value in self._statistics_state.items()]}
         if self._grr_scope is not None:
@@ -988,6 +1046,9 @@ class MatchingWindow(QMainWindow):
         if not isinstance(statistics_plot_type, str) or statistics_plot_type not in MatchWaferStatisticsPage.PLOT_TYPES:
             raise ValueError("Invalid Wafer Mean / Sigma plot type.")
         ui = snapshot.states.get("match_ui", {})
+        dual_y_axes = ui.get("trend_dual_y_axes", False)
+        if type(dual_y_axes) is not bool:
+            raise ValueError("Invalid Trend dual Y axes setting.")
         labels = plot_label_options(ui.get("plot_labels"))
         filename_fields = ui.get("filename_fields", {})
         if (not isinstance(filename_fields, dict) or set(filename_fields) - set(WORKBOOK_NAME_FIELDS)
@@ -999,6 +1060,9 @@ class MatchingWindow(QMainWindow):
         expanded = snapshot.states.get("match_ui", {}).get("expand_wafer_ids", False)
         if type(expanded) is not bool:
             raise ValueError("Invalid Expand Wafers setting.")
+        wafer_width = ui.get("wafer_width", 0)
+        if type(wafer_width) is not int or not 0 <= wafer_width <= WaferWidthSpinBox.MAXIMUM:
+            raise ValueError("Invalid Wafer width setting.")
         removed = snapshot.states.get("match_ui", {}).get("removed_mapping_columns", [])
         if not isinstance(removed, list) or any(not isinstance(name, str) for name in removed):
             raise ValueError("Invalid removed parameter mappings.")
@@ -1035,9 +1099,13 @@ class MatchingWindow(QMainWindow):
             close_children(self)
         self._close_stage_workspaces(tuple(self._stage_windows))
         self._clear_plot_groups()
+        with QSignalBlocker(self.trend_dual_y_axes_action):
+            self.trend_dual_y_axes_action.setChecked(dual_y_axes)
         self._filename_fields = dict(filename_fields)
         self.set_raw_legend(raw_legend, refresh_identity=False)
         self.set_plot_labels(labels)
+        with QSignalBlocker(self.wafer_width):
+            self.wafer_width.setValue(wafer_width)
         self.expand_wafer_ids.setChecked(expanded)
         self._removed_mapping_columns = set(removed)
         self.set_metric_highlighting(metric_limits, refresh=False)
@@ -1376,6 +1444,9 @@ class MatchingWindow(QMainWindow):
 
         # One explicit mode choice plus a decimal auto threshold. Plain menu
         # actions use a radio-style text marker instead of misleading boxes.
+        self.trend_dual_y_axes_action = self.analysis_menu.addAction("Trend Dual Y Axes")
+        self.trend_dual_y_axes_action.setCheckable(True)
+        self.trend_dual_y_axes_action.toggled.connect(self._apply_trend_dual_y_axes)
         self.second_axis_menu = QMenu("Trend Y axes", self)
         self.second_axis_actions = {}
         for mode, label in AXIS_MODE_LABELS.items():
@@ -1550,12 +1621,25 @@ class MatchingWindow(QMainWindow):
             if legend is not None:
                 legend.updateSize()
                 place_legend_above_frame(trend)
+            if self.trend_dual_y_axes_action.isChecked():
+                trend.set_dual_y_axes(True, block["parameter"], labels)
             statistics = getattr(trend, "_statistics_series", ())
             if len(statistics) == len(labels):
                 set_plot_statistics(trend, [(name, series) for name, (_, series) in zip(labels, statistics)])
         self.match_statistics_page.set_raw_legend(label)
         if refresh_identity:
             self.document.refresh_identity()
+
+    def _apply_trend_dual_y_axes(self, checked):
+        blocks = [*self.plot_groups.values(), *self.group_plot_page.plot_groups.values()]
+        for _, groups in self._stage_plot_cache.values():
+            blocks.extend(groups.values())
+        blocks += [detail for block in blocks for detail in block.get("wafer_details", {}).values()]
+        for block in blocks:
+            if "annotation_data" in block:
+                labels = self._source_plot_labels(block["annotation_data"][2])
+                block["plots"]["trend"].set_dual_y_axes(checked, block["parameter"], labels)
+        self.document.refresh_identity()
 
     def _offer_plot_labels(self, workspace):
         for name, attribute in (("trend", "sequence_page"), ("map", "plot_page"), ("radius", "radius_page")):
@@ -1891,12 +1975,12 @@ class MatchingWindow(QMainWindow):
         self.analyze_button.clicked.connect(self._run_analysis_clicked)
         heading.addWidget(self.analyze_button)
         mapping_layout.addLayout(heading)
-        self.mapping_table = RangeSelectionTableWidget(0, 13)
+        self.mapping_table = RangeSelectionTableWidget(0, MAPPING_UNIT_COLUMN + 1)
         attach_copy_feedback(self.mapping_table)
         self.mapping_table.setHorizontalHeaderLabels([
             "Use", "Parameter", "Reference column", "Raw Data column",
             "Slope", "Intercept", "R²", "Valid pairs", "Match type", "Result mode",
-            "Bias limit ±", "Bias out of range", "Die Map",
+            "Bias limit ±", "Bias out of range", "Die Map", "Unit",
         ])
         self.mapping_table.verticalHeader().setVisible(False)
         self.mapping_table.verticalHeader().setDefaultSectionSize(48)
@@ -1908,13 +1992,15 @@ class MatchingWindow(QMainWindow):
         for column, width in enumerate((52, 150, 180, 210, 100, 100, 90, 95, 100, 105, 185, 150)):
             self.mapping_table.setColumnWidth(column, width)
         self.mapping_table.setColumnWidth(12, 145)
+        self.mapping_table.setColumnWidth(MAPPING_UNIT_COLUMN, 100)
+        header.moveSection(header.visualIndex(MAPPING_UNIT_COLUMN), 4)
         self.mapping_table.itemChanged.connect(self._mapping_item_changed)
         self.mapping_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.mapping_table.customContextMenuRequested.connect(self._mapping_context_menu)
         self.mapping_table.setToolTip("Right-click a row to Delete that mapping. Source measurements stay unchanged.")
         mapping_layout.addWidget(self.mapping_table, 1)
         mapping_footer = QHBoxLayout()
-        self.mapping_size = _label("0 rows × 13 columns", "hint")
+        self.mapping_size = _label(f"0 rows × {self.mapping_table.columnCount()} columns", "hint")
         mapping_footer.addWidget(self.mapping_size)
         mapping_footer.addStretch()
         mapping_layout.addLayout(mapping_footer)
@@ -2018,6 +2104,9 @@ class MatchingWindow(QMainWindow):
         )
         self.expand_wafer_ids.toggled.connect(self._expand_sequence_plots)
         corner_layout.addWidget(self.expand_wafer_ids)
+        self.wafer_width = WaferWidthSpinBox()
+        self.wafer_width.valueChanged.connect(self._resize_expanded_sequence_plots)
+        corner_layout.addWidget(self.wafer_width)
         self.results_tabs.setCornerWidget(corner)
         self.plot_groups_widget = QWidget()
         self.plot_groups_layout = QVBoxLayout(self.plot_groups_widget)
@@ -2053,6 +2142,9 @@ class MatchingWindow(QMainWindow):
 
     def _expand_sequence_plots(self, *_):
         self._refresh_collected_trends()
+        self._resize_expanded_sequence_plots()
+
+    def _resize_expanded_sequence_plots(self, *_):
         groups = [*self.plot_groups.values(), *self.group_plot_page.plot_groups.values()]
         groups += [detail for group in self.plot_groups.values() for detail in group.get("wafer_details", {}).values()]
         for group in groups:
@@ -2065,7 +2157,7 @@ class MatchingWindow(QMainWindow):
 
     def _expand_parameter_group(self, group):
         enabled = self.expand_wafer_ids.isChecked()
-        group["plot_area"].set_sequence_expanded(enabled)
+        group["plot_area"].set_sequence_expanded(enabled, self.wafer_width.value())
         scroll = group["plot_scroll"]
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if enabled else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFixedHeight(group["plot_area"].height() + (scroll.horizontalScrollBar().sizeHint().height() if enabled else 0))
@@ -2097,7 +2189,7 @@ class MatchingWindow(QMainWindow):
         identity = self._plot_group_identity()
         for parameter, group in self.plot_groups.items():
             mapping = next((m for m in self.workbook.mappings if m.name == parameter), None)
-            source_mapping = None if mapping is None else (mapping.reference_column, mapping.raw_column)
+            source_mapping = None if mapping is None else (mapping.reference_column, mapping.raw_column, mapping.unit)
             data = self._parameter_plot_data(parameter)
             if (group.get("source_identity") == identity
                     and group.get("source_mapping") == source_mapping
@@ -2908,6 +3000,7 @@ class MatchingWindow(QMainWindow):
                 "raw_column": str(requested_raw or ""),
                 "bias_limit": self.mapping_table.cellWidget(row, 10).findChild(QDoubleSpinBox).value(),
                 "show_bias_limit": self.mapping_table.cellWidget(row, 10).findChild(QCheckBox).isChecked(),
+                "unit": self.mapping_table.cellWidget(row, MAPPING_UNIT_COLUMN).currentData(),
             })
         return state
 
@@ -3082,8 +3175,21 @@ class MatchingWindow(QMainWindow):
             limit_spin.setSingleStep(.1)
             limit_spin.setKeyboardTracking(False)
             limit_spin.setValue(mapping_state.get("bias_limit") if mapping_state.get("bias_limit") is not None else self._default_bias_limit)
-            unit = parse_unit(reference_column)
-            limit_spin.setSuffix(" " + unit)
+            auto_unit = parse_unit(reference_column)
+            unit_picker = ScrollSafeComboBox()
+            unit_picker.addItem("Auto", None)
+            for unit in PARAMETER_UNITS:
+                unit_picker.addItem(unit, unit)
+            unit_picker.setCurrentIndex(unit_picker.findData(mapping_state.get("unit")))
+            unit_picker.setAccessibleName(f"Unit for {reference_column}")
+            unit_picker.setToolTip(f"Auto uses {auto_unit} from the Reference column. This setting labels values without converting them.")
+            self.mapping_table.setCellWidget(row, MAPPING_UNIT_COLUMN, unit_picker)
+            self._mapping_cell_context_menu(unit_picker)
+            limit_spin.setSuffix(" " + (unit_picker.currentData() or auto_unit))
+            unit_picker.currentIndexChanged.connect(
+                lambda _index, picker=unit_picker, spin=limit_spin, inferred=auto_unit:
+                    self._mapping_unit_changed(picker.currentData() or inferred, spin)
+            )
             limit_spin.setToolTip("Count |Bias| > limit in this parameter's unit. Equal-to-limit and non-finite values are not counted.\n"
                                   "The checkbox controls only the red limit lines, not the count. Bias % is not used.")
             limit_spin.setAccessibleName(f"Bias limit for {reference_column}")
@@ -3178,6 +3284,10 @@ class MatchingWindow(QMainWindow):
         picker.setProperty("requestedRawColumn", text)
         self._analysis_input_changed()
 
+    def _mapping_unit_changed(self, unit, spin):
+        spin.setSuffix(" " + unit)
+        self._analysis_input_changed(prepare_groups=False)
+
     def _mapping_item_changed(self, item):
         if item is not None and item.column() == 0:
             self._sync_select_all_mappings()
@@ -3226,7 +3336,8 @@ class MatchingWindow(QMainWindow):
             cell = self.mapping_table.cellWidget(row, 10)
             mappings.append(ParameterMapping(name, reference_column, raw_column,
                                              cell.findChild(QDoubleSpinBox).value(),
-                                             cell.findChild(QCheckBox).isChecked()))
+                                             cell.findChild(QCheckBox).isChecked(),
+                                             unit=self.mapping_table.cellWidget(row, MAPPING_UNIT_COLUMN).currentData()))
         if not mappings:
             raise ValueError("Select at least one parameter mapping.")
         return tuple(mappings)
@@ -5341,11 +5452,14 @@ class MatchingWindow(QMainWindow):
         die_identity = (die_column, tuple(plan.raw[die_column].astype(str))) if (
             die_column is not None and die_column != "Die Seq"
         ) else (die_column,)
+        radius_rows = (tuple(tuple(span["rows"]) for span in plan.trend_spans())
+                       if plan.sorts_wafer_radius else ())
         if not plan.enabled:
             # Classification names are irrelevant without Groups, but collecting
             # Wafer identities changes both the curve order and its captions.
             return (False, plan.ids, plan.included_rows, die_identity,
                     plan.state["trend_order"] == "wafers" or self._trend_collects_wafers(),
+                    radius_rows,
                     tuple(self._plot_label_options["trend"].items()))
         return (
             plan.ids,
@@ -5356,6 +5470,7 @@ class MatchingWindow(QMainWindow):
             plan.group_keys,
             tuple((spec["id"], spec["name"], tuple(spec["members"])) for spec in plan.state["combined_groups"]),
             plan.state["trend_order"],
+            radius_rows,
             tuple(plan.state["show_wafer_groups"]),
             tuple(plan.identity_columns or ()),
             tuple(self._plot_label_options["trend"].items()),
@@ -5506,7 +5621,7 @@ class MatchingWindow(QMainWindow):
     def _draw_one_parameter(self, parameter, identity):
         data = self._parameter_plot_data(parameter)
         mapping = next(m for m in self.workbook.mappings if m.name == parameter)
-        source_mapping = (mapping.reference_column, mapping.raw_column)
+        source_mapping = (mapping.reference_column, mapping.raw_column, mapping.unit)
         group = self.plot_groups.get(parameter)
         same_data = (group is not None and group.get("source_mapping") == source_mapping
                      and data.equals(group.get("source_data")))
@@ -5742,7 +5857,7 @@ class MatchingWindow(QMainWindow):
     def _parameter_plot_layout_changed(self, parameter, stage, variant, area, scroll):
         layouts = normalize_plot_layouts({stage: {parameter: {variant: area.saveState()}}})
         self._plot_layout_states.setdefault(stage, {}).setdefault(parameter, {})[variant] = layouts[stage][parameter][variant]
-        area.set_sequence_expanded(self.expand_wafer_ids.isChecked())
+        area.set_sequence_expanded(self.expand_wafer_ids.isChecked(), self.wafer_width.value())
         scroll.setFixedHeight(area.height() + (scroll.horizontalScrollBar().sizeHint().height() if self.expand_wafer_ids.isChecked() else 0))
         sizes = self.setup_splitter.sizes()
         self._resize_results_for_plot_groups()
@@ -5954,7 +6069,7 @@ class MatchingWindow(QMainWindow):
         if bias_plot is not None and sequence_only:
             self._reorder_curve(bias_plot, row, bias)
         if bias_plot is not None and not axes_only and not sequence_only and not values_only:
-            unit = parse_unit(mapping.reference_column if mapping is not None else parameter)
+            unit = mapping.effective_unit if mapping is not None else parse_unit(parameter)
             bias_plot.setLabel("left", "Bias" if unit == "1" else f"Bias ({unit})")
             bias_plot.plot(
                 row,
@@ -6147,7 +6262,7 @@ class MatchingWindow(QMainWindow):
             line = pg.InfiniteLine(value, angle=0,
                                    pen=pg.mkPen("#dc2626", width=2, style=Qt.PenStyle.DashLine))
             line.setZValue(8)
-            line.setToolTip(f"Bias limit: {value:+g} {parse_unit(mapping.reference_column)}")
+            line.setToolTip(f"Bias limit: {value:+g} {mapping.effective_unit}")
             plot.addItem(line)
             plot._bias_limit_lines.append(line)
 
@@ -6180,6 +6295,7 @@ class MatchingWindow(QMainWindow):
                 data["Trend value"] = data["Card Value"] if mode == "global" else data["Raw"]
             draw_group_trend(trend_plot, result, parameter, card_mode=mode,
                              group_only=not group.get("show_wafers", False), data=data, labels=labels)
+            trend_plot.set_dual_y_axes(self.trend_dual_y_axes_action.isChecked(), parameter, labels)
             return
         curves = tuple(trend_plot.listDataItems())
         row, reference, raw, card_value = group["trend_data"]
@@ -6188,6 +6304,7 @@ class MatchingWindow(QMainWindow):
             curves[0].setData(row, raw_values)
             curves[1].setData(row, reference)
         else:
+            trend_plot._return_reference_to_primary()
             for item in curves:
                 trend_plot.removeItem(item)
             legend = place_legend_above_frame(trend_plot)
@@ -6202,7 +6319,7 @@ class MatchingWindow(QMainWindow):
         legend = place_legend_above_frame(trend_plot)
         legend.setLabelTextColor("#30343b")
         title = parameter
-        trend_plot.setLabel("left", title)
+        trend_plot.set_dual_y_axes(self.trend_dual_y_axes_action.isChecked(), title, labels)
         if hasattr(trend_plot, "set_scope_title"):
             trend_plot.set_scope_title(title)
         else:

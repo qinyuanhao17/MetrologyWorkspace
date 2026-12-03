@@ -11,6 +11,25 @@ from tests.test_sme_spectra import SAMPLE_ROOT
 
 
 class SpectrumExportTests(unittest.TestCase):
+    def test_metadata_folders_keep_one_group_level_and_preserve_originals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            sources = [first / "sample.sme", second / "sample.sme", first / "sample__2.sme"]
+            sources[0].write_bytes(b"first SME")
+            sources[1].write_bytes(b"second SME")
+            sources[2].write_bytes(b"existing suffix")
+            destination = root / "export"
+            targets = export_spectra(sources, destination,
+                                     folders={path: ("DOE/POR", "W1") for path in sources})
+            self.assertEqual([path.relative_to(destination).as_posix() for path in targets],
+                             ["DOE%2FPOR/W1/sample.sme", "DOE%2FPOR/W1/sample__3.sme", "DOE%2FPOR/W1/sample__2.sme"])
+            self.assertEqual([path.read_bytes() for path in targets], [b"first SME", b"second SME", b"existing suffix"])
+            with self.assertRaisesRegex(ValueError, "overwrite"):
+                export_spectra(sources, destination, folders={path: ("DOE/POR", "W1") for path in sources})
+
     @unittest.skipUnless(os.name == "nt" and SAMPLE_ROOT.is_dir(), "Windows and supplied SME fixture")
     def test_exported_long_paths_can_be_loaded_back_without_changing_sme_bytes(self):
         with tempfile.TemporaryDirectory() as folder:

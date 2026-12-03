@@ -132,11 +132,13 @@ def refresh_bias_map(owner, window, parameter):
         window._bias_points_signature = signature
     points = window._bias_points
     selected = {f"source-row:{row}" for row in selected_rows}
-    wafers = {(p.identity.wafer, p.identity.lot, p.identity.pad) for p in points if p.key in selected}
+    previewed = {f"source-row:{row}" for row in owner._chart_edits.preview_rows}
+    in_scope = selected | previewed
+    wafers = {(p.identity.wafer, p.identity.lot, p.identity.pad) for p in points if p.key in in_scope}
     context = tuple(p for p in points if (p.identity.wafer, p.identity.lot, p.identity.pad) in wafers)
     _refresh_test_flags(owner, window)
     window.install_points(context, checked=selected,
-                          participating={f"source-row:{row}" for row in participation})
+                          participating={f"source-row:{row}" for row in participation}, group_plan=result.group_plan)
     window.setWindowTitle(f"{parameter} — Out-of-range Die Map")
     window.empty.setText("No out-of-range points." if not selected else "No matching XY coordinates in mm. Load spectra or supply X (mm) / Y (mm).")
     missing = len(selected - {p.key for p in points})
@@ -168,6 +170,5 @@ def open_bias_map(owner, parameter):
         window.set_source_editors(set_checked, set_flags)
         owner._bias_die_maps[parameter] = window
     refresh_bias_map(owner, window, parameter)
-    window.show()
-    window.raise_()
+    window.show_selection()
     return window

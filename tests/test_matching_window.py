@@ -748,7 +748,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertEqual(window.order_view.model().rowCount(), 3)
         self.assertEqual(window.reference_source.text(), "3 rows × 1 columns")
         self.assertEqual(window.raw_source.text(), "3 rows × 2 columns")
-        self.assertEqual(window.mapping_size.text(), "1 rows × 13 columns")
+        self.assertEqual(window.mapping_size.text(), "1 rows × 14 columns")
         self.assertNotIn("Clipboard", window.reference_source.text())
         self.assertNotIn("Clipboard", window.raw_source.text())
 
@@ -2578,6 +2578,52 @@ class MatchingWindowTests(unittest.TestCase):
             action.trigger()
             self.assertEqual(clipboard_rows(APP.clipboard().text()), expected)
 
+    def test_parameter_mapping_unit_updates_bias_and_survives_reopen(self):
+        window = self.window
+        window.set_reference_frame(self.reference(), "Clipboard")
+        window.set_raw_frame(self.raw(), "Clipboard")
+        configure_match_fixture(window)
+        window.run_analysis()
+
+        def unit_picker(owner):
+            table = owner.mapping_table
+            column = next(i for i in range(table.columnCount())
+                          if table.horizontalHeaderItem(i).text() == "Unit")
+            self.assertEqual(table.horizontalHeader().visualIndex(column), 4)
+            return table.cellWidget(0, column)
+
+        picker = unit_picker(window)
+        self.assertEqual(picker.currentData(), None)
+        self.assertEqual([picker.itemData(i) for i in range(picker.count())],
+                         [None, "nm", "Å", "degree"])
+        before = window.result.series("CD_Bot")["Bias"].copy()
+        picker.setCurrentIndex(picker.findData("Å"))
+        self.assertEqual(window.mapping_table.cellWidget(0, 10).findChild(QDoubleSpinBox).suffix(), " Å")
+        window.run_analysis()
+        self.assertEqual(window.result.summary["Bias unit"].tolist(), ["Å", "nm"])
+        self.assertEqual(window.plot_groups["CD_Bot"]["plots"]["bias"].getAxis("left").labelText, "Bias (Å)")
+        pd.testing.assert_series_equal(before, window.result.series("CD_Bot")["Bias"])
+        with tempfile.TemporaryDirectory() as folder:
+            from openpyxl import load_workbook
+
+            report = load_workbook(window.export_excel(Path(folder) / "units.xlsx"), read_only=True)
+            try:
+                units = {unit for label, unit in report["_Plot data"].iter_rows(min_col=10, max_col=11, values_only=True)
+                         if label == "Unit"}
+                self.assertEqual(units, {"Å", "nm"})
+            finally:
+                report.close()
+            path = window.save_workbook(Path(folder) / "units.mwkb")
+            reopened = MatchingWindow()
+            reopened.document.force_close = True
+            try:
+                reopened.load_workbook(path)
+                self.assertEqual(unit_picker(reopened).currentData(), "Å")
+                self.assertEqual(reopened.result.summary["Bias unit"].tolist(), ["Å", "nm"])
+            finally:
+                reopened.close()
+                reopened.deleteLater()
+
     def test_bias_limit_updates_mapping_count_without_redrawing_and_reopens(self):
         window = self.window
         window.match_type.setCurrentText("TEM")
@@ -3866,7 +3912,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertEqual(headers, [
             "Use", "Parameter", "Reference column", "Raw Data column",
             "Slope", "Intercept", "R²", "Valid pairs", "Match type", "Result mode",
-            "Bias limit ±", "Bias out of range", "Die Map",
+            "Bias limit ±", "Bias out of range", "Die Map", "Unit",
         ])
         self.assertEqual(self.window.mapping_table.item(0, 7).text(), "3")
         self.assertEqual(self.window.mapping_table.item(0, 8).text(), "KLA")

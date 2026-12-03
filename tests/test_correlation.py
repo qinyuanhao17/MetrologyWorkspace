@@ -2158,9 +2158,11 @@ class CorrelationTests(unittest.TestCase):
             seen = []
             real = sequence_module.widget_to_qimage
 
-            def spy(widget, scale, max_pixels):
-                seen.append(page.panel_hosts[0].side_widget.isHidden())
-                return real(widget, scale, max_pixels)
+            def spy(widget, scale, max_pixels, *, regions):
+                control = page.panel_hosts[0].side_widget
+                control_rect = control.rect().translated(control.mapTo(widget, QPoint()))
+                seen.append(all(not source.intersects(control_rect) for source, _ in regions))
+                return real(widget, scale, max_pixels, regions=regions)
 
             with patch("metrology_app.sequence_page.widget_to_qimage", side_effect=spy):
                 page.copy_png()

@@ -1,7 +1,7 @@
 """Resizable panel grid shared by the PyQtGraph workspace pages."""
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtCore import QPoint, QRect, Qt
+from PyQt6.QtGui import QColor, QPalette, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QHBoxLayout, QSizePolicy, QSplitter, QSplitterHandle, QVBoxLayout, QWidget,
 )
@@ -28,6 +28,7 @@ class PlotPanel(QWidget):
         heading.setMinimumWidth(0)
         heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.side_widget = side_widget
+        self.plot_widget = plot_widget
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
@@ -158,6 +159,36 @@ class PanelGrid(_Splitter):
             if splitter.count():
                 splitter.setSizes([1] * splitter.count())
         self.sync_columns(self.row_splitters[0] if self.row_splitters else self)
+
+    def copy_regions(self):
+        """Pack the chart panels together without their controls or filler."""
+        if not self.isVisible():
+            # Qt settles a hidden widget's layout on its first render. Probe
+            # one pixel before measuring so the actual capture uses that layout.
+            self.render(QPixmap(1, 1), QPoint(), QRegion(0, 0, 1, 1))
+        regions = []
+        y = 0
+        for row in self.row_splitters:
+            x = 0
+            row_height = 0
+            for index in range(row.count()):
+                panel = row.widget(index)
+                if not isinstance(panel, PlotPanel) or panel.width() == 0 or panel.height() == 0:
+                    continue
+                origin = panel.mapTo(self, QPoint())
+                width = panel.plot_widget.geometry().right() + 1
+                header = panel.plot_widget.y()
+                if header:
+                    # The on-screen heading is centred over the full panel.
+                    title_left = origin.x() + (panel.width() - width) // 2
+                    regions.append((QRect(title_left, origin.y(), width, header), QPoint(x, y)))
+                regions.append((QRect(origin.x(), origin.y() + header, width, panel.height() - header),
+                                QPoint(x, y + header)))
+                x += width + row.handleWidth()
+                row_height = max(row_height, panel.height())
+            if row_height:
+                y += row_height + self.handleWidth()
+        return tuple(regions)
 
     def sync_columns(self, source):
         sizes = source.sizes()

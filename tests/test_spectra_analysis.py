@@ -17,6 +17,17 @@ def channel(x, y, *, azi=45, instrument="UVSE", channel_id=1):
 
 
 class SpectraAnalysisTests(unittest.TestCase):
+    def test_wafer_average_uses_finite_values_at_each_exact_wavelength(self):
+        from metrology_app.spectra_analysis import average_series
+
+        first = SpectralSeries(np.array([300., 200., 400.]), np.array([5., 2., np.nan]))
+        second = SpectralSeries(np.array([200., 250., 300.]), np.array([4., 8., 9.]))
+        result = average_series((first, second))
+        np.testing.assert_equal(result.wavelength, [200, 250, 300, 400])
+        np.testing.assert_equal(result.values, [3, 8, 7, np.nan])
+        np.testing.assert_equal(result.counts, [2, 1, 2, 0])
+        np.testing.assert_equal(average_series((second,)).values, [4, 8, 9])
+
     def test_residual_uses_only_exact_wavelengths_and_retains_gaps_and_sources(self):
         source = channel([200, 250, 300, 400, 500], [15, 22, 35, np.nan, 9])
         baseline = channel([200, 300, 400], [5, 20, 30])

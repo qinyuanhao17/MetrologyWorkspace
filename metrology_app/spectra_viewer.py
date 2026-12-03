@@ -50,7 +50,7 @@ from .sme_spectra import (
     natural_key,
 )
 from .spectra_map import SpectraMapWindow
-from .spectra_analysis import SpectralSeries, residual_series, three_sigma_series
+from .spectra_analysis import SpectralSeries, average_series, residual_series, three_sigma_series
 from .spectra_export_dialog import SpectraExportDialog, SpectraExportThread
 from .spectra_plots import (
     CurveGroup,
@@ -74,6 +74,7 @@ ROLE_BASE_TEXT = Qt.ItemDataRole.UserRole + 5
 ROLE_HIGHLIGHT = Qt.ItemDataRole.UserRole + 6
 GROUP_LABELS = (("wafer", "Wafer ID"), ("lot", "Lot"), ("pad", "PAD Name"), ("die", "Die"), ("folder", "Folder"))
 GROUP_KINDS = {key for key, _ in GROUP_LABELS}
+WAFER_AGGREGATES = {"average": average_series, "3sigma": three_sigma_series}
 TREE_COLUMNS = (
     "Wafer / Spectrum",
     "SME Name",
@@ -272,7 +273,7 @@ class SpectraViewerWindow(QMainWindow):
         self._analysis_mode = "original"
         self._analysis_cache_revision = None
         self._residual_cache = {}
-        self._sigma_cache = {}
+        self._aggregate_cache = {}
         self._analysis_segments = {}
         self._analysis_notes = {}
         self.floating_plot_windows: dict[SpectrumPlotPanel, FloatingPlotWindow] = {}
@@ -456,7 +457,8 @@ class SpectraViewerWindow(QMainWindow):
         self.analysis_menu = self.options_menu.addMenu("Plot Mode")
         self.analysis_action_group = QActionGroup(self)
         self.analysis_actions = {}
-        for key, label in (("original", "Original"), ("residual", "Residual"), ("3sigma", "3-Sigma")):
+        for key, label in (("original", "Original"), ("residual", "Residual"),
+                           ("average", "Wafer Average"), ("3sigma", "3-Sigma")):
             action = self.analysis_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(key == "original")
@@ -465,6 +467,7 @@ class SpectraViewerWindow(QMainWindow):
             self.analysis_actions[key] = action
         self.analysis_actions["residual"].setEnabled(False)
         self.analysis_actions["residual"].setToolTip("Measured − BSL at exactly matching wavelengths; no interpolation.")
+        self.analysis_actions["average"].setToolTip("Mean of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength.")
         self.analysis_actions["3sigma"].setToolTip("3 × sample SD (n−1) per Wafer/channel; at least two finite observations per exact wavelength.")
 
     def _build_compression_option(self):
@@ -1243,8 +1246,10 @@ class SpectraViewerWindow(QMainWindow):
             menu.addAction("Delete Tree", self.delete_selected_tree).setEnabled(
                 bool(self._selected_keys) and self._loader is None)
         menu.addSeparator()
-        menu.addAction("Export Checked Spectra…", self.choose_spectra_export).setEnabled(
-            bool(self._checked_keys) and self._loader is None and self._exporter is None)
+        export = menu.addMenu("Export Checked Spectra…")
+        for mode, label in (("original", "Original Folder"), ("wafer", "Wafer Folder"), ("group", "Group Folder")):
+            export.addAction(label, lambda _checked=False, mode=mode: self.choose_spectra_export(mode))
+        export.setEnabled(bool(self._checked_keys) and self._loader is None and self._exporter is None)
         return menu
 
     def apply_to_similar_wafer(self, wafer, *, flags_only=False):
@@ -1264,20 +1269,28 @@ class SpectraViewerWindow(QMainWindow):
             self.map_window.statusBar().showMessage(message)
             self.map_window.statusBar().setToolTip(self.status.toolTip())
 
-    def choose_spectra_export(self):
+    def choose_spectra_export(self, layout="original"):
         if self._exporter is not None or not self._checked_keys:
             return
         folder = QFileDialog.getExistingDirectory(self, "Export checked spectra")
         if folder:
-            self.export_checked_spectra(folder)
+            self.export_checked_spectra(folder, layout=layout)
 
-    def export_checked_spectra(self, folder):
+    def export_checked_spectra(self, folder, *, layout="original"):
         if self._exporter is not None or self._loader is not None:
             return
         if self.export_dialog is not None:
             self.export_dialog.close()
             self.export_dialog.deleteLater()
-        self.export_dialog = SpectraExportDialog([s.path for s in self.checked_spectra()], folder, self)
+        spectra = self.checked_spectra()
+        folders = None
+        if layout == "wafer":
+            folders = {s.path: (s.identity.wafer,) for s in spectra}
+        elif layout == "group":
+            groups = self.group_options.labels()
+            folders = {s.path: (self._group_caption(groups.get(s.key, {})) or "Unassigned", s.identity.wafer)
+                       for s in spectra}
+        self.export_dialog = SpectraExportDialog([s.path for s in spectra], folder, self, folders=folders)
         self._exporter = self.export_dialog.worker
         self._exporter.progress.connect(self._export_progress)
         self._exporter.completed.connect(self._export_completed)
@@ -1905,7 +1918,7 @@ class SpectraViewerWindow(QMainWindow):
     @property
     def color_mode(self):
         # A 3σ curve represents multiple files, so retain one wafer/channel key.
-        return "wafer" if self._analysis_mode == "3sigma" else self._color_mode
+        return "wafer" if self._analysis_mode in WAFER_AGGREGATES else self._color_mode
 
     def set_color_mode(self, mode):
         if mode not in ("wafer", "sme", "folder", "testflag", "group"):
@@ -1917,6 +1930,11 @@ class SpectraViewerWindow(QMainWindow):
         self._group_color_level = self.group_color_level_combo.itemData(index)
         self._refresh_plots()
 
+    def _group_caption(self, labels):
+        parts = labels.get("mark", "").split("/")
+        mark = "/".join(parts[:self._group_color_level or None])
+        return " ".join(part for part in (mark, labels.get("head")) if part)
+
     def _refresh_group_color_levels(self):
         combo = self.group_color_level_combo
         active = self.color_mode == "group"
@@ -1927,10 +1945,8 @@ class SpectraViewerWindow(QMainWindow):
         depth = 1
         colors = {}
         for key, labels in self.group_options.labels().items():
-            parts = labels["mark"].split("/") if labels["mark"] else ()
-            depth = max(depth, len(parts))
-            mark = "/".join(parts[:self._group_color_level or None])
-            group = " ".join(part for part in (mark, labels["head"]) if part)
+            depth = max(depth, labels["mark"].count("/") + 1)
+            group = self._group_caption(labels)
             if group:
                 colors[key] = group
         self._group_color_labels = colors
@@ -1985,7 +2001,7 @@ class SpectraViewerWindow(QMainWindow):
         if revision != self._analysis_cache_revision:
             self._analysis_cache_revision = revision
             self._residual_cache.clear()
-            self._sigma_cache.clear()
+            self._aggregate_cache.clear()
             self._analysis_segments.clear()
         signature = revision, self._analysis_mode, self.color_mode, self._color_assignments(), frozenset(self._checked_keys)
         cached = self._analysis_segments.get(metric)
@@ -2020,23 +2036,24 @@ class SpectraViewerWindow(QMainWindow):
                         values,
                     )
                 )
-        if self._analysis_mode == "3sigma":
+        aggregate = WAFER_AGGREGATES.get(self._analysis_mode)
+        if aggregate is not None:
             aggregated = {}
             for key, segments in groups.items():
                 membership = tuple(s.spectrum_key for s in segments)
-                cache_key = metric, key
-                previous = self._sigma_cache.get(cache_key)
+                cache_key = self._analysis_mode, metric, key
+                previous = self._aggregate_cache.get(cache_key)
                 if previous is None or previous[0] != membership:
                     try:
-                        result = three_sigma_series(SpectralSeries(s.x, s.y) for s in segments)
+                        result = aggregate(SpectralSeries(s.x, s.y) for s in segments)
                     except ValueError as error:
                         result = str(error)
-                    self._sigma_cache[cache_key] = membership, result
-                result = self._sigma_cache[cache_key][1]
+                    self._aggregate_cache[cache_key] = membership, result
+                result = self._aggregate_cache[cache_key][1]
                 if isinstance(result, str):
                     notes[key, metric] = f"{key.legend_label} · {metric}: {result}"
                     continue
-                aggregated[key] = [CurveSegment(f"3sigma:{key!r}", result.wavelength, result.values,
+                aggregated[key] = [CurveSegment(f"{self._analysis_mode}:{key!r}", result.wavelength, result.values,
                                                 frozenset(membership))]
             groups = aggregated
         if self._analysis_mode != "original":
@@ -2097,6 +2114,8 @@ class SpectraViewerWindow(QMainWindow):
                 f"Angle 2: {angle}\n"
                 + ("3σ = 3 × sample SD (n−1), per Wafer/channel; n ≥ 2 at each exact wavelength."
                    if self._analysis_mode == "3sigma" else
+                   "Average of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength."
+                   if self._analysis_mode == "average" else
                    "Residual = measured − BSL at exact wavelengths; no interpolation or phase wrapping."
                    if self._analysis_mode == "residual" else "Original measured spectrum.")
                 )
@@ -2169,12 +2188,13 @@ class SpectraViewerWindow(QMainWindow):
         blocked = self.color_by_combo.blockSignals(True)
         self.color_by_combo.setCurrentIndex(self.color_by_combo.findData(self.color_mode))
         self.color_by_combo.blockSignals(blocked)
-        self.color_by_combo.setEnabled(self._analysis_mode != "3sigma")
+        aggregate_by_wafer = self._analysis_mode in WAFER_AGGREGATES
+        self.color_by_combo.setEnabled(not aggregate_by_wafer)
         self._refresh_group_color_levels()
         self._refresh_folder_levels()
         self.color_by_combo.setToolTip(
-            "3σ summarizes checked files per Wafer/channel; colors remain per Wafer/channel."
-            if self._analysis_mode == "3sigma" else
+            "Colors follow Wafer ID / Lot / PAD and channel in this plot mode."
+            if aggregate_by_wafer else
             "Color by Wafer ID/Lot/PAD, SME file, source Folder, TestFlag or applied Group, with distinct channel colors.")
         self._legend_angles = {}
         self._color_members = {}
@@ -2601,9 +2621,7 @@ class SpectraViewerWindow(QMainWindow):
     def open_wafer_map(self):
         if self.map_window is not None and not sip.isdeleted(self.map_window):
             self._sync_map()
-            self.map_window.show()
-            self.map_window.raise_()
-            self.map_window.activateWindow()
+            self.map_window.show_selection()
             return self.map_window
         self.map_window = SpectraMapWindow(pin_owner=self)
         self.map_window.selection_menu_factory = self.build_tree_menu
@@ -2616,9 +2634,7 @@ class SpectraViewerWindow(QMainWindow):
         self.map_window.test_flags_changed.connect(self.set_test_flags)
         self.map_window.destroyed.connect(self._map_window_destroyed)
         self._sync_map()
-        self.map_window.show()
-        self.map_window.raise_()
-        self.map_window.activateWindow()
+        self.map_window.show_selection()
         return self.map_window
 
     def _map_window_destroyed(self, *_args):

@@ -217,6 +217,7 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self.change_tab)
         self._analysis_die_map = None
         if self.workspace_type in ("wafer_map", "correlation_trend") and not getattr(self, "derived_table", False):
+            self.tabs.tabBar().setObjectName("analysisToolTabBar")
             self.die_map_button = QPushButton("Die Map")
             self.die_map_button.clicked.connect(self.open_analysis_die_map)
             self.tabs.setCornerWidget(self.die_map_button, Qt.Corner.TopRightCorner)
@@ -1158,10 +1159,14 @@ class MainWindow(QMainWindow):
 
         if self._analysis_die_map is None:
             self._analysis_die_map = AnalysisDieMapWindow(self)
+            self._analysis_die_map.destroyed.connect(self._analysis_die_map_destroyed)
         self._analysis_die_map.refresh_source()
-        self._analysis_die_map.show()
-        self._analysis_die_map.raise_()
-        return self._analysis_die_map
+        mapping = self._analysis_die_map
+        mapping.show_selection()
+        return mapping
+
+    def _analysis_die_map_destroyed(self):
+        self._analysis_die_map = None
 
     def _refresh_analysis_die_map(self):
         if self._analysis_die_map is not None and self._analysis_die_map.isVisible():

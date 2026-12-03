@@ -1481,6 +1481,53 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.assertTrue(self.window.plot_panels["S"].groups)
         self.assertFalse(self.window.status.text().startswith("Analysis:"))
 
+    def test_wafer_average_menu_keeps_lot_pad_and_channels_separate(self):
+        spectra = []
+        for wafer, lot, pad, die, value in (
+            ("W1", "L1", "P1", 1, 10), ("W1", "L1", "P1", 2, 30),
+            ("W1", "L2", "P1", 1, 100), ("W1", "L1", "P2", 1, 200),
+            ("W2", "L1", "P1", 1, 500),
+        ):
+            source = make_spectrum(die, wafer=wafer, lot=lot, pad=pad)
+            original = source.channels[0]
+            first, second = original.numeric.copy(), original.numeric.copy()
+            first[:, 5], second[:, 5] = value, value * 2
+            channels = (replace(original, numeric=first),
+                        replace(original, numeric=second,
+                                metadata={**original.metadata, "channel_id": 2, "angle_3_deg": 90}))
+            spectra.append(replace(source, channels=channels))
+        self.window.apply_load_result(LoadResult(tuple(spectra), ()), replace=True)
+        self.window.check_all_spectra()
+        self.window.set_color_mode("sme")
+        menu = next(action.menu() for action in self.window.options_menu.actions() if action.text() == "Plot Mode")
+        average = next(action for action in menu.actions() if action.text() == "Wafer Average")
+        average.trigger()
+        panel = self.window.plot_panels["S"]
+
+        def curves():
+            return {(group.key.wafer, group.key.lot, group.key.pad, group.key.channel.channel_id): group.segments
+                    for group in panel.groups}
+
+        values = {("W1", "L1", "P1"): 20, ("W1", "L2", "P1"): 100,
+                  ("W1", "L1", "P2"): 200, ("W2", "L1", "P1"): 500}
+        self.assertIn("Wafer Average", panel.display_title)
+        self.assertEqual(len(curves()), 8)
+        for (*wafer, channel_id), segments in curves().items():
+            segment, = segments
+            np.testing.assert_equal(segment.y, [values[tuple(wafer)] * channel_id] * 3)
+        first_group = ("W1", "L1", "P1", 1)
+        self.assertEqual(curves()[first_group][0].spectrum_keys, {spectra[0].key, spectra[1].key})
+        self.window.select_spectrum_keys({spectra[1].key})
+        self.window.uncheck_selected_spectra()
+        np.testing.assert_equal(curves()[first_group][0].y, [10] * 3)
+
+        snapshot = self.window.workspace_snapshot()
+        self.window.analysis_actions["original"].trigger()
+        self.assertEqual(self.window.color_mode, "sme")
+        self.window.restore_workspace(snapshot)
+        self.assertTrue(average.isChecked())
+        np.testing.assert_equal(curves()[first_group][0].y, [10] * 3)
+
     def test_clear_bsl_exits_residual_and_keeps_checked_sources(self):
         self.window.check_all_spectra()
         self.window.select_spectrum_keys({self.spectra[0].key})

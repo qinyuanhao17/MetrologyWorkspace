@@ -146,6 +146,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.tabs.addTab(self.sequence_page, "4. Trend")
         self.wafer_statistics_page = WaferStatisticsPage()
         self.wafer_statistics_page.data_point_edits = self._chart_edits
+        self.wafer_statistics_page.show_bar_values.toggled.connect(self.document.refresh_identity)
         self.wafer_statistics_page.point_double_clicked.connect(self._toggle_correlation_point)
         self.tabs.addTab(self.wafer_statistics_page, "5. Wafer Mean / Sigma")
         self._build_chart_analysis_menu()
@@ -1381,6 +1382,7 @@ class CorrelationWindow(DataWorkspaceWindow):
             "mean_sigma_axis_mode": self.wafer_statistics_page.axis_mode_value(),
             "wafer_statistics_plot_type": self.wafer_statistics_page.plot_type,
             "wafer_statistics_zoom_bar_y_axis": self.wafer_statistics_page.zoom_bar_y_axis,
+            "wafer_statistics_show_bar_values": self.wafer_statistics_page.show_bar_values.isChecked(),
             "plot_decimal_places": self.plot_decimal_places.value(),
         }
         for source, picker in (("reference", self.reference_die_picker), ("raw", self.die_picker)):
@@ -1430,6 +1432,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.set_wafer_statistics_zoom_bar_y_axis(
             state.get("wafer_statistics_zoom_bar_y_axis") is True, redraw=False,
         )
+        self.wafer_statistics_page.show_bar_values.setChecked(state.get("wafer_statistics_show_bar_values") is True)
         self._apply_selection_state(state)
         self.update_plan()
         if state.get("trend_axis_local") or "trend_axis_mode" in state or "trend_axis_ratio" in state:

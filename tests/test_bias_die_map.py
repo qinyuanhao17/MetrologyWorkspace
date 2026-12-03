@@ -95,6 +95,23 @@ class BiasDieMapTests(unittest.TestCase):
         self.assertEqual(map_window._selected_keys, {"source-row:2"})
         self.assertEqual(owner._chart_edits.preview_rows, {2})
 
+    def test_bias_die_map_opens_on_selected_wafer_outside_the_first_page(self):
+        owner = MatchingWindow()
+        owner.document.force_close = True
+        self.addCleanup(owner.close)
+        owner.result_mode.setCurrentText("Final")
+        owner.set_reference_frame(pd.DataFrame({"CD Reference": range(15)}))
+        owner.set_raw_frame(pd.DataFrame({"Wafer ID": [f"W{i:02}" for i in range(15)], "Die Seq": 1,
+                                          "X(mm)": 10., "Y(mm)": 20., "CD": [*range(1, 15), 14]}))
+        configure_match_fixture(owner)
+        owner.run_analysis()
+        owner._chart_edits.highlight((), rows={14})
+        mapping = owner.show_bias_die_map(0)
+        self.assertNotIn("source-row:14", mapping._checked_keys)
+        self.assertEqual(mapping.page_index, 1)
+        QTest.qWait(100)
+        self.assertEqual(mapping.wafer_plots[("W14", "", "")]._selected_keys, {"source-row:14"})
+
     def test_closed_deferred_spectra_supply_metadata_coordinates_without_opening_viewer(self):
         from metrology_app.workspace_store import WorkspaceSnapshot, save_workspace, load_workspace
         owner = MatchingWindow()

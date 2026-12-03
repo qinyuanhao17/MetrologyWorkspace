@@ -10,6 +10,7 @@ from .selection_script import canonical_die
 FIELDS = ('waferid', 'lotid', 'padname', 'dieseq')
 OPTIONS = ('enabled', 'mark_enabled', 'head_names', 'mark_values', 'combined_groups',
            'group_order', 'show_wafer_groups', 'trend_order', 'use_group_card')
+RADIUS_DEFAULTS = {'radius_order': False, 'radius_basis': 'absolute'}
 
 
 def _identities(raw):
@@ -36,8 +37,10 @@ def export_group_script(raw, flags, state):
         if identity in records and records[identity] != value:
             raise ValueError('Conflicting Groups for the same Wafer / Lot / PAD / Die.')
         records[identity] = value
+    definition = {key: state[key] for key in OPTIONS}
+    definition.update({key: state[key] for key, default in RADIUS_DEFAULTS.items() if state[key] != default})
     return json.dumps({'format':'metrology-group-script', 'version':1,
-                       'definition':{k:state[k] for k in OPTIONS},
+                       'definition':definition,
                        'records':list(records.values())}, ensure_ascii=False, indent=2)
 
 
@@ -46,9 +49,11 @@ def import_group_script(text, raw, current):
         script = json.loads(text)
         if (not isinstance(script, dict) or script.get('format') != 'metrology-group-script'
                 or script.get('version') != 1 or not isinstance(script.get('definition'), dict)
-                or set(script['definition']) != set(OPTIONS) or not isinstance(script.get('records'), list)):
+                or not set(OPTIONS) <= script['definition'].keys() <= (set(OPTIONS) | RADIUS_DEFAULTS.keys())
+                or not isinstance(script.get('records'), list)):
             raise ValueError('Invalid Group Script format or version.')
         state = deepcopy(current)
+        state.update(RADIUS_DEFAULTS)
         state.update(script['definition'])
         state['mark_rows'] = {}
         state = group_state(state)

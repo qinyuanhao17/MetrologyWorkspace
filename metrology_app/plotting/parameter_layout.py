@@ -158,32 +158,47 @@ class ParameterPlotArea(DockArea):
         self._building = False
         self._sync_height()
 
-    def set_sequence_expanded(self, enabled):
+    def set_sequence_expanded(self, enabled, wafer_width=0):
         """Give sequence captions room without replacing plots or docking."""
         enabled = bool(enabled)
         self._compact_restore_timer.stop()
         if enabled and not self._sequence_expanded:
             self._compact_sizes = {splitter: splitter.sizes() for splitter in self.findChildren(QSplitter)}
-            self._compact_match_width = self.docks["match"].width()
+            self._compact_width = self.width()
+            self._compact_dock_widths = {name: dock.width() for name, dock in self.docks.items()}
         self._sequence_expanded = enabled
+        scale = 1.0
+        if enabled and wafer_width and self.parentWidget() is not None:
+            scale = self.parentWidget().width() / max(1, self._compact_width)
         match = self.docks["match"]
-        match.setMinimumWidth(self._compact_match_width if enabled else 120)
-        match.setMaximumWidth(self._compact_match_width if enabled else 16777215)
+        match_width = round(self._compact_dock_widths["match"] * scale) if enabled else 120
+        match.setMinimumWidth(match_width)
+        match.setMaximumWidth(match_width if enabled else 16777215)
         for name, dock in self.docks.items():
             if name == "match":
                 continue
             plot = dock.widgets[0]
             spans = getattr(getattr(plot, "_wafer_axis", None), "spans", ())
             if hasattr(plot, "_group_tick_data"):
-                spans = [*plot._group_tick_data[1], *plot._group_tick_data[2]]
+                if enabled and wafer_width:
+                    plan, scope = plot._group_spacing_plan
+                    spans = []
+                    start = .5
+                    for part in plan.trend_spans(scope):
+                        end = start + len(part["rows"])
+                        spans.append((start, end, ""))
+                        start = end
+                else:
+                    spans = [*plot._group_tick_data[1], *plot._group_tick_data[2]]
             width = 0
             spacing = None
             if enabled and spans:
                 axis = plot.getAxis("bottom")
                 metrics = QFontMetricsF(axis.style.get("tickFont") or plot.font())
                 limits = (min(start for start, _, _ in spans), max(end for _, end, _ in spans))
-                spacing = WaferSpacing(spans, limits, metrics.horizontalAdvance)
-                width = max(360, spacing.width + 160)
+                spacing = WaferSpacing(spans, limits, metrics.horizontalAdvance, wafer_width=wafer_width)
+                base = max(360, round(self._compact_dock_widths[name] * scale)) if wafer_width else 160
+                width = max(360, base + spacing.width)
             space_wafer_plot(plot, spacing)
             plot.setMinimumWidth(width)
             dock.setMinimumWidth(max(120, width))

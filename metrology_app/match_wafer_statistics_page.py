@@ -405,6 +405,7 @@ class MatchWaferStatisticsPage(QWidget):
             if self.plot_type == "line":
                 item = plot.plot(x, series, connect="finite", pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
                                  symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None)
+                item.opts["name"] = label
                 if color == self.REFERENCE_COLOR:
                     item.setZValue(5)
                 attach_point_hover(

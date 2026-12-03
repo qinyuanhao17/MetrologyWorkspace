@@ -347,6 +347,7 @@ class WaferStatisticsTests(unittest.TestCase):
     def test_add_compare_aligns_ref_and_raw_bars_in_the_same_panels(self):
         window, page = self.draw_sources()
         page.restore_axis_mode("single")
+        window.tabs.setCurrentWidget(page)
         window.resize(1200, 900)
         window.show()
         APP.processEvents()
@@ -364,6 +365,10 @@ class WaferStatisticsTests(unittest.TestCase):
         self.assertEqual(
             panel["comparisons"], (("Raw Data", "CD Raw"),)
         )
+        widget = page.plot_widgets[index]
+        legend = widget.getPlotItem().legend
+        self.assertEqual(len(legend.items), 2)
+        self.assertLessEqual(legend.sceneBoundingRect().bottom(), widget.view_box.sceneBoundingRect().top())
         bars = [
             item for item in page.plot_widgets[index].listDataItems()
             if isinstance(item, pg.BarGraphItem)
@@ -476,6 +481,9 @@ class WaferStatisticsTests(unittest.TestCase):
             "CD Ref", "Alt Raw", "Reference", "Raw Data"
         ))
         self.assertTrue(page.set_overlay(
+            "CD Ref", "Alt Ref", "Reference", "Reference"
+        ))
+        self.assertTrue(page.set_overlay(
             "CD Raw", "CD Ref", "Raw Data", "Reference"
         ))
         APP.processEvents()
@@ -494,7 +502,7 @@ class WaferStatisticsTests(unittest.TestCase):
         ]
         self.assertEqual([
             bar.opts["brush"].color().name().upper() for bar in bars
-        ], ["#ED7D31", "#5B9BD5", "#2F75B5"])
+        ], ["#ED7D31", "#5B9BD5", "#007C83", "#BA1746"])
 
         raw_panel = next(
             panel for panel in page.panel_specs
@@ -539,6 +547,98 @@ class WaferStatisticsTests(unittest.TestCase):
         self.assertEqual(
             mean_panel["comparisons"], (("Raw Data", "CD Raw"),)
         )
+
+    def test_show_bar_values_labels_finite_bars_and_persists_the_option(self):
+        window = self.window()
+        window.set_table(self.single_source_frame(), "Raw Data")
+        page = window.wafer_statistics_page
+        page.selector.selectAll()
+        page.draw_plot()
+        mean = page.plot_widgets[0]
+        bar, = mean.listDataItems()
+
+        def visible_labels():
+            return [item.toPlainText() for item in bar.childItems()
+                    if isinstance(item, pg.TextItem) and item.isVisible()]
+
+        self.assertEqual(visible_labels(), [])
+        page.show_bar_values.click()
+        self.assertEqual(visible_labels(), ["3", "4"])
+        self.assertIs(page.plot_widgets[0], mean)
+        self.assertIs(mean.listDataItems()[0], bar)
+        page.ensure_export_figure()
+        self.assertTrue({"3", "4"}.issubset(text.get_text() for text in page.figure.axes[0].texts))
+        mean.point_selection.remove({(bar, 0)}, remember=False)
+        mean.view_box.setXRange(.9, 2.1, padding=0)
+        self.assertEqual(visible_labels(), ["4"])
+        mean.point_selection.restore()
+        self.assertEqual(visible_labels(), ["3", "4"])
+        restored = self.window()
+        restored.restore_workspace(window.workspace_snapshot())
+        self.assertTrue(restored.wafer_statistics_page.show_bar_values.isChecked())
+        page.show_bar_values.click()
+        self.assertEqual(visible_labels(), [])
+
+    def test_copy_png_crops_the_compare_column_and_bottom_filler(self):
+        window = self.window()
+        window.set_table(self.single_source_frame(), "Raw Data")
+        page = window.wafer_statistics_page
+        window.tabs.setCurrentWidget(page)
+        window.resize(1300, 900)
+        window.show()
+        page.selector.selectAll()
+        page.draw_plot()
+        page.resolution.setCurrentText("Standard")
+        APP.processEvents()
+
+        row, = page.plot_host.row_splitters
+        charts = [widget.width() for widget in page.plot_widgets]
+        self.assertGreater(row.width(), sum(charts) + row.handleWidth())
+        page.copy_png()
+        image = APP.clipboard().image()
+        self.assertEqual(image.width(), 2 * (sum(charts) + row.handleWidth()))
+        self.assertEqual(image.height(), 2 * row.height())
+        for start, end in ((0, 2 * charts[0]), (2 * (charts[0] + row.handleWidth()), image.width())):
+            self.assertTrue(any(image.pixelColor(x, y).name() == "#5b9bd5"
+                                for x in range(start, end, 8) for y in range(0, image.height(), 8)))
+        self.assertEqual([widget.width() for widget in page.plot_widgets], charts)
+        self.assertTrue(all(host.side_widget.isVisible() for host in page.panel_hosts))
+        page.plot_widgets[0].view_box.setYRange(1, 5, padding=0)
+        page.copy_png()
+        self.assertNotEqual(image, APP.clipboard().image())
+
+    def test_expand_wafer_width_updates_bias_layout_and_restores_with_workspace(self):
+        window, page = self.draw_sources()
+        self.assertTrue(page.add_compare("CD Ref", "Reference"))
+        window.tabs.setCurrentWidget(page)
+        window.resize(1100, 760)
+        window.show()
+        APP.processEvents()
+        index = next(i for i, spec in enumerate(page.panel_specs)
+                     if spec.get("plot_kind") == "bias" and spec["statistic"] == "mean")
+        plot = page.plot_widgets[index]
+        bar = plot.listDataItems()[0]
+        page.expand_wafer_ids.setChecked(True)
+        page.wafer_width.setValue(1)
+        APP.processEvents()
+        small = plot.width()
+        page.wafer_width.setValue(7)
+        APP.processEvents()
+        self.assertGreater(plot.width(), small)
+        page.wafer_width.setValue(360)
+        APP.processEvents()
+        self.assertIs(plot.listDataItems()[0], bar)
+        self.assertGreaterEqual(plot.minimumWidth(), 2 * 360)
+        np.testing.assert_allclose(bar.opts["height"], [1.0, 2.0])
+        self.assertGreater(page.interactive_scroll.horizontalScrollBar().maximum(), 0)
+
+        restored = self.window()
+        restored.restore_workspace(window.workspace_snapshot())
+        self.assertTrue(restored.wafer_statistics_page.expand_wafer_ids.isChecked())
+        self.assertEqual(restored.wafer_statistics_page.wafer_width.value(), 360)
+        page.expand_wafer_ids.setChecked(False)
+        APP.processEvents()
+        self.assertLess(plot.minimumWidth(), 2 * 360)
 
 
 if __name__ == "__main__":

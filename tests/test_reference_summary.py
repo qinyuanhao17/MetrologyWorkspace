@@ -47,6 +47,34 @@ def synthetic_cdsem(path):
 
 
 class ReferenceSummaryTests(unittest.TestCase):
+    def test_reference_trend_radius_order_uses_paired_raw_coordinates(self):
+        import pandas as pd
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        raw = pd.DataFrame({"Wafer ID": ["W1", "W1", "W2"],
+                            "Die Seq": [1, 2, 1], "X(mm)": [5, 1, 2], "Y(mm)": [0, 0, 0],
+                            "CD": [25.1, 26.1, 27.1]})
+        ref = raw.assign(**{"X(mm)": [0, 8, 5], "CD": [25., 26., 27.]})
+        window.alignment.ref.set_frame(ref)
+        analysis = window.analysis
+        analysis.set_alignment_inputs(
+            (ref, raw, ref[["CD"]], ("X(mm)", "Y(mm)"), {}), set(), False,
+        )
+        controls = analysis.group_controls
+        controls.order.setCurrentIndex(controls.order.findData("wafers"))
+        controls.radius_order.setChecked(True)
+        self.assertTrue(analysis.display_options.apply_groups())
+        selection = analysis._grouped_trend_selection(analysis.selection)
+        groups = selection["groups"]
+        self.assertEqual([list(groups[key]) for key in selection["wafers"] if key[0] == "Reference"],
+                         [[1, 0], [2]])
+        self.assertEqual([list(groups[key]) for key in selection["wafers"] if key[0] == "Raw Data"],
+                         [[4, 3], [5]])
+        saved = window.workspace_snapshot().states["ui"]["analysis_options"]
+        self.assertTrue(saved["grouping"]["applied"]["radius_order"])
+
     def test_reference_summarizer_exposes_match_workbook_group_controls(self):
         import pandas as pd
         from PyQt6.QtWidgets import QApplication

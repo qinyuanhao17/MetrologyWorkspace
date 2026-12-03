@@ -35,7 +35,10 @@ from .data import die_sequence_column, number
 from .map_selector import MapSelector
 from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
 from .plotting.parameter_filter import ParameterFilterBar
-from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis, WaferSpacing, fit_tick_labels, space_wafer_plot, span_label_ticks
+from .plotting.sequence_axis import (
+    DieSequenceAxis, SpanLabelAxis, WaferSpacing, WaferWidthSpinBox,
+    fit_tick_labels, space_wafer_plot, span_label_ticks,
+)
 from .plotting.curve import ResponsivePlotDataItem
 from .plotting.annotations import (attach_point_hover, plain_y_axes, plain_matplotlib_y,
                                   set_plot_statistics)
@@ -58,8 +61,10 @@ COMPARE_COLOURS = (
     "#666666",  # neutral grey
 )
 COMPARE_CONTROL_WIDTH = 180
-RAW_COMPARE_COLOURS = ("#5b9bd5", "#2f75b5", "#00b0f0", "#4472c4", "#9dc3e6")
-REF_COMPARE_COLOURS = ("#ed7d31", "#c55a11", "#f4b183", "#ffc000", "#a65a00")
+RAW_COMPARE_COLOURS = ("#5b9bd5", "#007c83", "#5342a6", "#0066c1", "#8b42a5",
+                       "#008f9e", "#193b61", "#45a8a1")
+REF_COMPARE_COLOURS = ("#ed7d31", "#ba1746", "#b48500", "#863a23", "#e45175",
+                       "#a42119", "#c55a11", "#77591d")
 
 
 class CompareComboBox(QComboBox):
@@ -189,7 +194,7 @@ class SequencePage(QWidget):
         toolbar.addWidget(self.summary)
         header.addLayout(toolbar)
 
-        options = QHBoxLayout()
+        options = self.plot_options = QHBoxLayout()
         options.setSpacing(8)
         options.addWidget(QLabel("Columns", objectName="muted"))
         self.columns = QComboBox()
@@ -225,6 +230,9 @@ class SequencePage(QWidget):
         )
         self.expand_wafer_ids.toggled.connect(self.expand_layout)
         options.addWidget(self.expand_wafer_ids)
+        self.wafer_width = WaferWidthSpinBox()
+        self.wafer_width.valueChanged.connect(self.expand_layout)
+        options.addWidget(self.wafer_width)
         self.axis_ratio_label = QLabel("Y axes", objectName="muted")
         options.addWidget(self.axis_ratio_label)
         self.axis_mode = QComboBox()
@@ -1305,7 +1313,13 @@ class SequencePage(QWidget):
             name = normalized_name((source or {}).get("name", ""))
             palette = (RAW_COMPARE_COLOURS if "raw" in name else
                        REF_COMPARE_COLOURS if "reference" in name else COMPARE_COLOURS)
-            color = next((value for value in (*palette, *COMPARE_COLOURS) if value not in used), None)
+            color = next((value for value in palette if value not in used), None)
+            if color is None and palette is not COMPARE_COLOURS:
+                hues = range(170, 286, 7) if palette is RAW_COMPARE_COLOURS else (*range(0, 53, 7), 350, 355)
+                shades = (QColor.fromHsv(hue, saturation, value).name()
+                          for value in (175, 218, 128, 245) for saturation in range(165, 241, 15)
+                          for hue in hues)
+                color = next((shade for shade in shades if shade not in used), None)
             if color is None:
                 index = len(used)
                 color = pg.intColor(index, hues=360, values=11).name().lower()
@@ -1618,8 +1632,10 @@ class SequencePage(QWidget):
         """Fit each wafer locally while retaining the existing plotted items."""
         if self.plot_host is None or not self.plot_widgets:
             return
-        self._copy_image = self._copy_dpi = None
         enabled = self.expand_wafer_ids.isChecked()
+        wafer_width = self.wafer_width.value()
+        wafer_spans = [(group["start"] - .5, group["stop"] + .5, "")
+                       for group in self.axis_groups] if wafer_width else ()
         widths = []
         for host, widget in zip(self.panel_hosts, self.plot_widgets):
             axis = getattr(widget, "_wafer_axis", None)
@@ -1628,8 +1644,10 @@ class SequencePage(QWidget):
             if enabled and axis is not None:
                 metrics = QFontMetricsF(axis.style.get("tickFont") or widget.font())
                 chrome = max(160, ceil(widget.width() - widget.getViewBox().sceneBoundingRect().width()))
-                spacing = WaferSpacing(axis.spans, self.x_range, metrics.horizontalAdvance)
-                width = max(width, spacing.width + chrome)
+                spacing = WaferSpacing(wafer_spans or axis.spans, self.x_range, metrics.horizontalAdvance,
+                                       wafer_width=wafer_width)
+                width = (self._fitted_wafer_plot_width(width) + spacing.width if wafer_width
+                         else max(width, spacing.width + chrome))
             space_wafer_plot(widget, spacing)
             widget.setMinimumWidth(width)
             host.setMinimumWidth(width + COMPARE_CONTROL_WIDTH + 4 if enabled else 0)
@@ -1637,6 +1655,16 @@ class SequencePage(QWidget):
             host.layout().activate()
             if host in self.plot_host.panels:
                 widths.append(host.minimumWidth())
+        self._expand_grid_width(widths)
+
+    def _fitted_wafer_plot_width(self, minimum):
+        columns = self.plot_host.columns
+        viewport_width = self.interactive_scroll.viewport().width()
+        return max(minimum, (viewport_width - (columns - 1) * 6) // columns - COMPARE_CONTROL_WIDTH - 4)
+
+    def _expand_grid_width(self, widths):
+        self._copy_image = self._copy_dpi = None
+        enabled = self.expand_wafer_ids.isChecked()
         columns = getattr(self.plot_host, "columns", 1)
         self.plot_host.setSizePolicy(QSizePolicy.Policy.Expanding, self.plot_host.sizePolicy().verticalPolicy())
         self.plot_host.setMinimumWidth(columns * max(widths, default=0) + (columns - 1) * 6 if enabled else 0)
@@ -2067,26 +2095,21 @@ class SequencePage(QWidget):
         if not self.ready:
             return
         _scale, requested = resolution_settings(self.resolution)
-        cache_key = (requested, self.plot_host.width(), self.plot_host.height())
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         self.status.setText("Copying…")
-        repaint = self._copy_image is None or self._copy_dpi != cache_key
-        controls = [host.side_widget for host in self.panel_hosts
-                    if host.side_widget is not None]
-        if repaint:
-            # The clipboard receives the figure, not the window chrome.
-            for control in controls:
-                control.setVisible(False)
         try:
             QApplication.processEvents()
-            if repaint:
+            regions = self.plot_host.copy_regions()
+            views = tuple((tuple(view.viewRange() for view in (widget.view_box, *widget.secondary_views)),
+                           widget.axis_range_editor.manual_y_ticks()) for widget in self.plot_widgets)
+            cache_key = (requested, regions, views)
+            if self._copy_image is None or self._copy_dpi != cache_key:
                 self._copy_image, scale = widget_to_qimage(
-                    self.plot_host, requested / 100, MAX_COPY_PIXELS)
-                self._copy_dpi = (requested, self.plot_host.width(), self.plot_host.height())
-            else:
-                scale = self._copy_image.width() / max(1, self.plot_host.width())
+                    self.plot_host, requested / 100, MAX_COPY_PIXELS, regions=regions)
+                self._copy_dpi = cache_key
+                self._copy_scale = scale
             image = self._copy_image
-            dpi = round(scale * 100)
+            dpi = round(self._copy_scale * 100)
             note = f" · capped from {requested} dpi" if dpi < requested else ""
             QApplication.clipboard().setImage(image)
             self.status.setText(f"Copied Die Seq plots ({dpi} dpi{note}) · "
@@ -2094,8 +2117,6 @@ class SequencePage(QWidget):
         except Exception as error:
             self.status.setText(f"Copy failed: {error}")
         finally:
-            for control in controls:
-                control.setVisible(True)
             QApplication.restoreOverrideCursor()
 
 

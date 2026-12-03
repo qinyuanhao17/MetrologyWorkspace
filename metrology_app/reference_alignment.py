@@ -30,8 +30,8 @@ def infer_alignment_columns(frame, vendor="Raw"):
     names = {compact(c).replace('µ', 'u').replace('μ', 'u'): c for c in frame}
     def find(*aliases):
         return next((names[a] for a in aliases if a in names), None)
-    x = find("xmm", "xum", "xnm", "mpointx", "epointx", "waferx", "x")
-    y = find("ymm", "yum", "ynm", "mpointy", "epointy", "wafery", "y")
+    x = find("xmm", "xum", "xnm", "absolutex", "mpointx", "epointx", "waferx", "x")
+    y = find("ymm", "yum", "ynm", "absolutey", "mpointy", "epointy", "wafery", "y")
     unit = next((unit for unit, suffix in (("mm", "mm"), ("µm", "um"), ("nm", "nm"))
                  if x and y and compact(x).replace('µ','u').replace('μ','u') == "x" + suffix
                  and compact(y).replace('µ','u').replace('μ','u') == "y" + suffix), "")

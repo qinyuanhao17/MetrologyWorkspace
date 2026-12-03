@@ -254,6 +254,9 @@ def _normalized_trend_axis_settings(settings, selections, active_stage):
     return {"ratio": ratio, "mode": mode}
 
 
+PARAMETER_UNITS = ("nm", "Å", "degree")
+
+
 @dataclass(frozen=True, slots=True)
 class ParameterMapping:
     """One named Reference column paired with one Raw Data column."""
@@ -263,6 +266,7 @@ class ParameterMapping:
     raw_column: str
     bias_limit: float | None = None
     show_bias_limit: bool = False
+    unit: str | None = None
 
     def __post_init__(self):
         if not all(str(value).strip() for value in (self.name, self.reference_column, self.raw_column)):
@@ -271,6 +275,12 @@ class ParameterMapping:
             object.__setattr__(self, "bias_limit", _validated_bias_limit(self.bias_limit))
         if not isinstance(self.show_bias_limit, bool):
             raise ValueError("Show Bias limit must be a checkbox value.")
+        if self.unit is not None and (not isinstance(self.unit, str) or self.unit not in PARAMETER_UNITS):
+            raise ValueError("Invalid parameter mapping unit.")
+
+    @property
+    def effective_unit(self):
+        return self.unit or parse_unit(self.reference_column)
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +358,7 @@ class MatchAnalysisResult:
             bias = self.series(mapping.name)["Bias"].to_numpy(float)
             counts.append(int(np.count_nonzero(np.isfinite(bias) & (np.abs(bias) > self.bias_limits[mapping.name]))))
         self.summary["Bias limit"] = [self.bias_limits[m.name] for m in self._mappings]
-        self.summary["Bias unit"] = [parse_unit(mapping.reference_column) for mapping in self._mappings]
+        self.summary["Bias unit"] = [mapping.effective_unit for mapping in self._mappings]
         self.summary["Bias out of range"] = counts
 
     @property
@@ -1062,10 +1072,12 @@ class MatchWorkbook:
             "match_type", "result_mode", "bias_mode", "bias_views",
             "setup_splitter_sizes", "parameter_order", "workspace_selections",
             "correlation_selections", "trend_axis_settings", "grouping_state", "bias_limit")}
-        state["mappings"] = [
-            asdict(m)
-            for m in self.mappings
-        ]
+        state["mappings"] = []
+        for mapping in self.mappings:
+            record = asdict(mapping)
+            if mapping.unit is None:
+                record.pop("unit")
+            state["mappings"].append(record)
         return WorkspaceSnapshot("match_workbook", frames, {"match": state, **self.workspace_states})
 
     def save(self, path):

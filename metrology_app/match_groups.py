@@ -2,7 +2,7 @@
 from collections import Counter
 from copy import copy
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from threading import current_thread, main_thread, local
 
 import json
@@ -153,6 +153,10 @@ def group_state(state=None):
         state["trend_order"] = "groups"
     if (state["enabled"] or state["mark_enabled"]) and state["trend_order"] == "wafers":
         state["trend_order"] = "groups"
+    state.setdefault("radius_order", False)
+    state.setdefault("radius_basis", "absolute")
+    if type(state["radius_order"]) is not bool or state["radius_basis"] not in ("absolute", "field"):
+        raise ValueError("Invalid Wafer radius ordering settings.")
     wafer_order = state.get("wafer_source_order", ())
     if (not isinstance(wafer_order, (list, tuple))
             or any(not isinstance(key, (list, tuple)) or len(key) != 3
@@ -589,6 +593,7 @@ class GroupPlan:
             return None
         result = copy(self)
         result.raw, result.reference = raw, reference
+        result.__dict__.pop("_wafer_radius", None)
         reuse_row_ids(self.raw, raw)
         return result
 
@@ -632,6 +637,30 @@ class GroupPlan:
             return tuple(i for i in self.included_rows if self.marks[i] == key)
         return tuple(i for i in self.included_rows if self.row_groups[i] == key)
 
+    @property
+    def sorts_wafer_radius(self):
+        order = self.state["trend_order"]
+        return self.state["radius_order"] and (order == "wafers" or (self.enabled and order == "groups"))
+
+    @cached_property
+    def _wafer_radius(self):
+        from .data import coordinate_name, coordinates
+        from .reference_alignment import MM_PER_COORDINATE_UNIT, infer_alignment_columns
+
+        columns = infer_alignment_columns(self.raw)
+        field = self.state["radius_basis"] == "field"
+        x, y = (columns.field_x, columns.field_y) if field else (columns.x, columns.y)
+        if x is None or y is None or not self.raw.columns.is_unique:
+            return None
+        xy = coordinates(self.raw, x, y)
+        if not field and x != y:
+            scales = [MM_PER_COORDINATE_UNIT.get(coordinate_name(column)[1:])
+                      for column in (x, y)]
+            if scales[0] is not None and scales[1] is not None and scales[0] != scales[1]:
+                xy = xy * scales
+        values = np.hypot(xy["x"].to_numpy(float), xy["y"].to_numpy(float))
+        return np.where(np.isfinite(values), values, np.inf)
+
     def trend_spans(self, key="all", *, collect_wafers=False):
         """One continuous ordinal axis, with source-aligned wafer and group spans.
 
@@ -652,11 +681,14 @@ class GroupPlan:
                     buckets.setdefault(identity, []).append(row)
             else:
                 buckets[()] = list(self.included_rows)
+            radius = self._wafer_radius if keys is not None and self.sorts_wafer_radius else None
             source_order = {tuple(key): index for index, key in enumerate(self.state.get("wafer_source_order", ()))}
             identities = sorted(buckets, key=lambda key: source_order.get(key, len(source_order))) if source_order else buckets
             spans, previous = [], None
             for identity in identities:
                 rows = buckets[identity]
+                if radius is not None:
+                    rows = sorted(rows, key=radius.__getitem__)
                 for row in rows:
                     if row not in allowed:
                         continue
@@ -688,6 +720,7 @@ class GroupPlan:
         from .data import die_sequence_column
         die = die_sequence_column(self.raw.columns)
         die_values = pd.to_numeric(self.raw[die], errors="coerce").to_numpy(float) if die else None
+        radius = self._wafer_radius if self.sorts_wafer_radius else None
         spans = []
         for group in self.group_keys:
             group_rows = set(self.rows(group)) & allowed
@@ -695,6 +728,8 @@ class GroupPlan:
                 rows = [i for i in measurement.rows if i in group_rows]
                 if die_values is not None and rows:
                     rows = [rows[i] for i in np.argsort(die_values[rows], kind="stable")]
+                if radius is not None:
+                    rows.sort(key=radius.__getitem__)
                 if rows:
                     spans.append({"group": group, "label": f"{self.label(group)}\n{measurement.label}", "rows": rows})
         return spans

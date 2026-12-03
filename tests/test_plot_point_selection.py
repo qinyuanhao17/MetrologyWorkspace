@@ -44,6 +44,26 @@ class PlotPointSelectionTests(unittest.TestCase):
         menu.aboutToShow.emit()
         return {action.text(): action for action in menu.actions()}
 
+    def test_plot_options_points_toggles_one_curve_without_hiding_other_markers(self):
+        plot_item = self.plot.getPlotItem()
+        self.curve.opts["name"] = "Raw"
+        secondary = self.plot.add_secondary_axis("Second", "#306090")
+        markers = self.plot.plot([1, 2], [3, 4], symbol="o", name="Ref")
+        self.plot.view_box.removeItem(markers)
+        secondary.addItem(markers)
+        menu = next(action.menu() for action in plot_item.getMenu().actions() if action.text() == "Points")
+        menu.aboutToShow.emit()
+        options = {action.text(): action for action in menu.actions()}
+        self.assertEqual(set(options), {"Raw", "Ref"})
+        options["Ref"].trigger()
+        self.assertEqual(self.curve.scatter.effectiveOpacity(), 1.0)
+        self.assertEqual(markers.scatter.effectiveOpacity(), 0.0)
+        self.assertTrue(markers.curve.isVisible())
+        markers.setData([1, 2], [2, 4])
+        self.assertEqual(markers.scatter.effectiveOpacity(), 0.0)
+        options["Ref"].trigger()
+        self.assertEqual(markers.scatter.effectiveOpacity(), 1.0)
+
     def test_box_selection_keeps_remove_direct_uncheck_and_applied_uncheck_independent(self):
         excluded = {0}
         records = ["A", "B", "C", "D"]

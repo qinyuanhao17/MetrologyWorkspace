@@ -4,11 +4,12 @@ from html import escape
 from threading import Condition
 from time import monotonic
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QTextCharFormat
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QTextCharFormat
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout
 
 from .appearance import fit_window_to_screen
+from .file_paths import filesystem_path
 from .settings import apply_theme
 from .spectra_export import export_spectra
 
@@ -18,10 +19,11 @@ class SpectraExportThread(QThread):
     issue = pyqtSignal(str, str)
     completed = pyqtSignal(object)
 
-    def __init__(self, paths, destination, parent=None):
+    def __init__(self, paths, destination, parent=None, *, folders=None):
         super().__init__(parent)
         self.paths = tuple(dict.fromkeys(Path(path).resolve() for path in paths))
         self.destination = Path(destination)
+        self.folders = folders
         self._condition = Condition()
         self._choice = None
 
@@ -59,8 +61,8 @@ class SpectraExportThread(QThread):
                 last_progress = now
         exported, error, cancelled = (), "", False
         try:
-            exported = export_spectra(self.paths, self.destination, cancelled=self.isInterruptionRequested,
-                                      progress=progress, on_error=decide)
+            exported = export_spectra(self.paths, self.destination, folders=self.folders,
+                                      cancelled=self.isInterruptionRequested, progress=progress, on_error=decide)
         except InterruptedError as caught:
             error, cancelled = str(caught), True
         except Exception as caught:
@@ -75,14 +77,15 @@ class SpectraExportThread(QThread):
 
 
 class SpectraExportDialog(QDialog):
-    def __init__(self, paths, destination, parent=None):
+    def __init__(self, paths, destination, parent=None, *, folders=None):
         super().__init__(parent)
         self.setWindowTitle("Export Checked Spectra")
         self.setWindowModality(Qt.WindowModality.NonModal)
         fit_window_to_screen(self, (820, 520), minimum=(600, 380))
         apply_theme(self)
         self.report = None
-        self.worker = SpectraExportThread(paths, destination, self)
+        self.destination = Path(destination).resolve()
+        self.worker = SpectraExportThread(paths, self.destination, self, folders=folders)
         layout = QVBoxLayout(self)
         self.status_label = QLabel("Copying original SME files…")
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -103,15 +106,18 @@ class SpectraExportDialog(QDialog):
         buttons.addStretch(1)
         self.retry_button = QPushButton("Retry")
         self.skip_button = QPushButton("Skip")
+        self.open_folder_button = QPushButton("Open folder", objectName="link")
         self.close_button = QPushButton("Cancel Export")
-        for button in (self.retry_button, self.skip_button, self.close_button):
+        for button in (self.retry_button, self.skip_button, self.open_folder_button, self.close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.retry_button.clicked.connect(lambda: self._respond("retry"))
         self.skip_button.clicked.connect(lambda: self._respond("skip"))
+        self.open_folder_button.clicked.connect(self._open_folder)
         self.close_button.clicked.connect(self._cancel_or_close)
         self.retry_button.hide()
         self.skip_button.hide()
+        self.open_folder_button.hide()
         self.worker.progress.connect(self._progress)
         self.worker.issue.connect(self._issue)
         self.worker.completed.connect(self._completed)
@@ -162,6 +168,10 @@ class SpectraExportDialog(QDialog):
         cursor.mergeCharFormat(emphasis)
         self.close_button.setText("Close")
         self.close_button.setEnabled(True)
+        self.open_folder_button.setVisible(filesystem_path(self.destination).is_dir())
+
+    def _open_folder(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.destination)))
 
     def _finished(self):
         self.worker = None

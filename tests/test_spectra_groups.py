@@ -133,12 +133,12 @@ class SpectraGroupTests(unittest.TestCase):
         maps = viewer.open_wafer_map()
         QTest.qWait(80)
         plot = maps.wafer_plots[('W1','L1','P1')]
-        self.assertIn('Group: POR+',plot.title_label.text())
+        self.assertEqual(plot.title_label.text(), 'POR+ · W1 · L1 · P1')
         viewer.undo_action.trigger()
         self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1')
-        self.assertNotIn('Group:',plot.title_label.text())
+        self.assertEqual(plot.title_label.text(), 'W1 · L1 · P1')
         viewer.redo_action.trigger()
-        self.assertIn('Group: POR+',plot.title_label.text())
+        self.assertEqual(plot.title_label.text(), 'POR+ · W1 · L1 · P1')
 
     def test_copy_groups_matches_business_identity_and_rejects_conflicting_duplicates(self):
         from metrology_app.spectra_groups import copied_groups, display_groups

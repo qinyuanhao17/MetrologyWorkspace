@@ -181,6 +181,7 @@ QTabBar { background: transparent; }
 QTabBar::tab { color: #8c8199; background: #120d19; border: 1px solid #292131; border-radius: 0; padding: 8px 18px; min-width: 120px; margin: 0; font-weight: 400; }
 QTabBar::tab:selected { color: #f0e9f5; background: #291b3a; border-color: #654582; }
 QTabBar::tab:hover:!selected { color: #e7e0eb; background: #160e21; }
+QTabBar#analysisToolTabBar::tab { min-height: 24px; padding-top: 10px; padding-bottom: 10px; }
 QFrame#sheetCard, QFrame#panel { background: #0d0814; border: 1px solid #2b2133; border-top-color: #3a2e43; border-radius: 10px; }
 QFrame#compareControls { background: #120d19; border: 1px solid #2b2133; border-radius: 8px; }
 QFrame#sheetCard[dropPosition="before"] { border-top: 4px solid #9c6eca; }
