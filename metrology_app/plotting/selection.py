@@ -59,7 +59,7 @@ class BoxDrag(QObject):
                         else:
                             self.select(target, rect, modifiers)
                     return True
-                if self.on_click is not None and not modifiers & Qt.KeyboardModifier.ControlModifier:
+                if self.on_click is not None:
                     self.on_click(target, point, modifiers)
                 elif self.select_click and not modifiers & Qt.KeyboardModifier.ControlModifier:
                     self.select(target, QRect(point.x() - 4, point.y() - 4, 9, 9), modifiers)
@@ -379,9 +379,11 @@ class CurveSelection:
         self.update_highlight()
         self._sync_shared_highlight()
 
-    def preview_click(self, _view, point, _modifiers):
+    def preview_click(self, _view, point, modifiers):
         visible = self.points_near(point, include_hidden=False)
         if not visible:
+            if modifiers & Qt.KeyboardModifier.ControlModifier:
+                return
             self.selected.clear()
             if self.data is not None:
                 self.data.clear_highlight()
@@ -398,9 +400,9 @@ class CurveSelection:
             return (self.plot.mapFromScene(scene) - point).manhattanLength()
 
         nearest = {min(visible, key=distance)}
-        if _modifiers & Qt.KeyboardModifier.ControlModifier:
+        if modifiers & Qt.KeyboardModifier.ControlModifier:
             self.selected ^= nearest
-        elif _modifiers & Qt.KeyboardModifier.ShiftModifier:
+        elif modifiers & Qt.KeyboardModifier.ShiftModifier:
             self.selected |= nearest
         else:
             self.selected = nearest

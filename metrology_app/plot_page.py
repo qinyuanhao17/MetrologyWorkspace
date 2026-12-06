@@ -1271,13 +1271,13 @@ class PlotPage(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def png_bytes(self):
+    def png_bytes(self, *, dpi=None):
         """Current Copy PNG grid, without touching the system clipboard."""
         if not self._export_ready():
             raise ValueError(self.status.text())
         self.apply_overlay_visibility()
-        requested = resolution_settings(self.resolution)[1]
-        dpi = export_dpi(self.figure, requested, MAX_COPY_PIXELS)
+        requested = resolution_settings(self.resolution)[1] if dpi is None else dpi
+        dpi = export_dpi(self.figure, requested, MAX_COPY_PIXELS if dpi is None else MAX_EXPORT_PIXELS)
         buffer = BytesIO()
         self.figure.savefig(buffer, format="png", dpi=dpi, facecolor="white")
         return buffer.getvalue()

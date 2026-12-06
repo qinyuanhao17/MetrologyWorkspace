@@ -3,15 +3,17 @@
 from base64 import b64encode
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 import json
 from math import isfinite
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import Lock
+from threading import Lock, Thread
 
 from . import settings
 
@@ -21,6 +23,48 @@ DIE_COUNT = 13
 INPUT_ROWS = (12, 13, 14, 18, 19, 20, 24, 25, 26)
 RESULT_RANGE = "M96:R98"
 _EXCEL_LOCK = Lock()
+_EXCEL_USERS_LOCK = Lock()
+_EXCEL_TIMEOUT = 60
+_excel_users = 0
+_warm_excel = None
+
+
+class ExcelPrewarm:
+    """Keep a private Excel session ready while a Dynamic window is open."""
+
+    def __init__(self):
+        global _excel_users
+        self._closed = False
+        with _EXCEL_USERS_LOCK:
+            _excel_users += 1
+            if _excel_users == 1:
+                Thread(target=_sync_warm_excel, daemon=True).start()
+
+    def close(self):
+        global _excel_users
+        with _EXCEL_USERS_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            _excel_users -= 1
+            if not _excel_users:
+                Thread(target=_sync_warm_excel, daemon=True).start()
+
+
+def _sync_warm_excel():
+    global _warm_excel
+    with _EXCEL_LOCK:
+        with _EXCEL_USERS_LOCK:
+            wanted = bool(_excel_users)
+        if wanted and _warm_excel is None:
+            try:
+                _warm_excel = _start_excel(prewarm=True)
+            except OSError:
+                # Opening Dynamic is valid without Excel. Report an error on actual use.
+                pass
+        elif not wanted and _warm_excel is not None:
+            _warm_excel.close()
+            _warm_excel = None
 
 
 def template_path():
@@ -84,8 +128,6 @@ def request(parameters, template=None):
 def _grr_sheet(path):
     from openpyxl import load_workbook
 
-    if Path(path).suffix.lower() != ".xlsx":
-        raise ValueError("Select an Excel .xlsx GRR template.")
     book = load_workbook(path, keep_links=False)
     try:
         matches = [sheet.title for sheet in book.worksheets
@@ -97,14 +139,27 @@ def _grr_sheet(path):
         book.close()
 
 
-def install_template(source, destination=None):
-    """Validate and atomically replace the cached master."""
+def load_template(source):
+    """Read and validate one snapshot of the selected master."""
     source = Path(source)
-    _grr_sheet(source)
+    if source.suffix.lower() != ".xlsx":
+        raise ValueError("Select an Excel .xlsx GRR template.")
+    content = source.read_bytes()
+    _grr_sheet(BytesIO(content))
+    return source, content
+
+
+def install_loaded_template(template, destination=None):
+    source, content = template
     destination = Path(destination) if destination is not None else template_path()
     if source.resolve() != destination.resolve():
         destination.parent.mkdir(parents=True, exist_ok=True)
-        write_report(destination, source.read_bytes())
+        write_report(destination, content)
+
+
+def install_template(source, destination=None):
+    """Validate and atomically replace the cached master."""
+    install_loaded_template(load_template(source), destination)
 
 
 def write_report(target, content, *, before_replace=None):
@@ -158,10 +213,10 @@ def _evaluate(job):
         batches = [
             {
                 "name": name,
-                "cells": [
-                    (row, column, value)
-                    for row, measurements in zip(INPUT_ROWS, matrix)
-                    for column, value in enumerate(measurements, start=4)
+                "blocks": [
+                    {"address": f"D{INPUT_ROWS[index]}:P{INPUT_ROWS[index + 2]}",
+                     "values": matrix[index:index + 3]}
+                    for index in range(0, CYCLE_COUNT, 3)
                 ],
             }
             for name, matrix in _parameter_sheets(job.parameters, all_sheets)
@@ -176,124 +231,232 @@ def _evaluate(job):
 _EXCEL_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$excel = $null
-$books = $null
-$book = $null
-$source = $null
-$sheets = $null
-$masterSheets = $null
-$sheet = $null
-$cell = $null
-$after = $null
-try {
-    $excel = New-Object -ComObject Excel.Application
-    $excel.DisplayAlerts = $false
-    $excel.EnableEvents = $false
-    $excel.AutomationSecurity = 3
-    $books = $excel.Workbooks
-    $book = $books.Open([string]$request.path, 0, $false)
-    $sheets = $book.Sheets
-    $sheet = $sheets.Item([string]$request.sheet)
-    $sheetIndex = $sheet.Index
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
+
+function Invoke-GrrCalculation($excel, $books, $request) {
+    $book = $null
+    $source = $null
+    $sheets = $null
+    $masterSheets = $null
     $sheet = $null
-    if ($request.source) {
-        $source = $books.Open([string]$request.source, 0, $true)
-        $masterSheets = $source.Sheets
-    }
-    $excel.Calculation = -4135
-    $parameterNames = @()
-    foreach ($batch in $request.batches) {
-        if ($parameterNames.Count -eq 0) {
-            $sheet = $sheets.Item([string]$request.sheet)
-        } else {
-            # Copy the whole group so cross-sheet formulas follow their own measurements.
-            $after = $sheets.Item($parameterNames[-1])
-            $insertAt = [int]$after.Index
-            $masterSheets.Copy([System.Type]::Missing, $after)
-            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($after)
-            $after = $null
-            $sheet = $sheets.Item($insertAt + $sheetIndex)
-            for ($offset = 1; $offset -le $masterSheets.Count; $offset++) {
-                if ($offset -ne $sheetIndex) {
-                    $helper = $sheets.Item($insertAt + $offset)
-                    $helper.Visible = 0
-                    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($helper)
+    $cell = $null
+    $after = $null
+    try {
+        $book = $books.Open([string]$request.path, 0, $false)
+        $excel.Calculation = -4135
+        $excel.CalculateBeforeSave = $false
+        $sheets = $book.Sheets
+        $sheet = $sheets.Item([string]$request.sheet)
+        $sheetIndex = $sheet.Index
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
+        $sheet = $null
+        if ($request.source) {
+            $source = $books.Open([string]$request.source, 0, $true)
+            $masterSheets = $source.Sheets
+        }
+        $parameterNames = @()
+        foreach ($batch in $request.batches) {
+            if ($parameterNames.Count -eq 0) {
+                $sheet = $sheets.Item([string]$request.sheet)
+            } else {
+                # Copy the whole group so cross-sheet formulas follow their own measurements.
+                $after = $sheets.Item($parameterNames[-1])
+                $insertAt = [int]$after.Index
+                [void]$masterSheets.Copy([System.Type]::Missing, $after)
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($after)
+                $after = $null
+                $sheet = $sheets.Item($insertAt + $sheetIndex)
+                for ($offset = 1; $offset -le $masterSheets.Count; $offset++) {
+                    if ($offset -ne $sheetIndex) {
+                        $helper = $sheets.Item($insertAt + $offset)
+                        $helper.Visible = 0
+                        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($helper)
+                    }
                 }
             }
+            $sheet.Name = [string]$batch.name
+            $sheet.Visible = -1
+            $parameterNames += [string]$batch.name
+            foreach ($block in $batch.blocks) {
+                $rowCount = $block.values.Count
+                $columnCount = $block.values[0].Count
+                $values = [object[,]]::new($rowCount, $columnCount)
+                for ($row = 0; $row -lt $rowCount; $row++) {
+                    for ($column = 0; $column -lt $columnCount; $column++) {
+                        $values[$row, $column] = [double]$block.values[$row][$column]
+                    }
+                }
+                $cell = $sheet.Range([string]$block.address)
+                $cell.Value2 = $values
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($cell)
+                $cell = $null
+            }
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
+            $sheet = $null
         }
-        $sheet.Name = [string]$batch.name
-        $sheet.Visible = -1
-        $parameterNames += [string]$batch.name
-        foreach ($entry in $batch.cells) {
-            $column = [char](64 + [int]$entry[1])
-            $address = '{0}{1}' -f $column, $entry[0]
-            $cell = $sheet.Range($address)
-            $cell.Value2 = [double]$entry[2]
+        [void]$excel.CalculateFull()
+        $excel.Calculation = -4105
+        $ratings = @()
+        foreach ($name in $parameterNames) {
+            $sheet = $sheets.Item($name)
+            $cell = $sheet.Range('M96')
+            $value = $cell.Value2
+            if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+                throw "The GRR formula at $name!M96 did not return an evaluation label."
+            }
+            $ratings += $value
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($cell)
             $cell = $null
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
+            $sheet = $null
         }
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
-        $sheet = $null
-    }
-    $excel.Calculation = -4105
-    $excel.CalculateFull()
-    $ratings = @()
-    foreach ($name in $parameterNames) {
-        $sheet = $sheets.Item($name)
-        $cell = $sheet.Range('M96')
-        $value = $cell.Value2
-        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
-            throw "The GRR formula at $name!M96 did not return an evaluation label."
+        [void]$book.Save()
+        return @{ratings = $ratings}
+    } finally {
+        if ($null -ne $source) { [void]$source.Close($false) }
+        if ($null -ne $book) { [void]$book.Close($false) }
+        foreach ($comObject in @($cell, $sheet, $after, $masterSheets, $sheets, $source, $book)) {
+            if ($null -ne $comObject) {
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($comObject)
+            }
         }
-        $ratings += $value
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($cell)
-        $cell = $null
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
-        $sheet = $null
     }
-    $book.Save()
-    [Console]::Out.Write((ConvertTo-Json -Compress -InputObject $ratings))
-} catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
-    exit 1
-} finally {
-    if ($null -ne $source) { $source.Close($false) }
-    if ($null -ne $book) { $book.Close($false) }
-    if ($null -ne $excel) { $excel.Quit() }
-    foreach ($comObject in @($cell, $sheet, $after, $masterSheets, $sheets, $source, $book, $books, $excel)) {
-        if ($null -ne $comObject) {
-            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($comObject)
+}
+
+function Start-GrrSession([bool]$prewarm) {
+    $excel = $null
+    $books = $null
+    try {
+        $excel = New-Object -ComObject Excel.Application
+        $excel.DisplayAlerts = $false
+        $excel.EnableEvents = $false
+        $excel.AutomationSecurity = 3
+        $books = $excel.Workbooks
+        if ($prewarm) {
+            $blank = $books.Add()
+            try {
+                [void]$excel.CalculateFull()
+            } finally {
+                [void]$blank.Close($false)
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($blank)
+            }
+        }
+        [Console]::Out.WriteLine('{"ready":true}')
+        while ($null -ne ($line = [Console]::In.ReadLine())) {
+            $reply = Invoke-GrrCalculation $excel $books ($line | ConvertFrom-Json)
+            [Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $reply))
+        }
+    } catch {
+        [Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{error = $_.Exception.Message}))
+    } finally {
+        if ($null -ne $books) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($books) }
+        if ($null -ne $excel) {
+            [void]$excel.Quit()
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
         }
     }
 }
 """
 
 
-def _excel_recalculate(path, source, sheet, batches):
+class _ExcelSession:
+    def __init__(self, command):
+        self._process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self._replies = Queue()
+        self._reader = Thread(target=self._read_replies, daemon=True)
+        self._reader.start()
+        try:
+            if self._reply("start") != {"ready": True}:
+                raise OSError("Excel did not initialize the GRR session.")
+        except OSError:
+            self.close()
+            raise
+
+    def _read_replies(self):
+        try:
+            with self._process.stdout as stream:
+                for line in stream:
+                    self._replies.put(line)
+        finally:
+            self._replies.put(None)
+
+    def _reply(self, operation):
+        try:
+            line = self._replies.get(timeout=_EXCEL_TIMEOUT)
+        except Empty as error:
+            raise OSError(f"Excel did not {operation} within {_EXCEL_TIMEOUT} seconds.") from error
+        if line is None:
+            raise OSError("The GRR Excel session ended unexpectedly.")
+        try:
+            reply = json.loads(line)
+        except ValueError as error:
+            raise OSError("Excel returned an invalid GRR response.") from error
+        if not isinstance(reply, dict):
+            raise OSError("Excel returned an invalid GRR response.")
+        if "error" in reply:
+            raise OSError(f"Excel could not calculate the GRR template. {reply['error']}")
+        return reply
+
+    def calculate(self, path, source, sheet, batches):
+        payload = json.dumps(
+            {"path": str(path), "source": str(source) if source else None, "sheet": sheet, "batches": batches},
+            allow_nan=False,
+        )
+        try:
+            self._process.stdin.write(payload + "\n")
+            self._process.stdin.flush()
+        except OSError as error:
+            raise OSError("The GRR Excel session ended unexpectedly.") from error
+        ratings = self._reply("finish calculating the GRR report").get("ratings")
+        if not isinstance(ratings, list) or len(ratings) != len(batches):
+            raise OSError("Excel did not return one GRR rating per parameter.")
+        return ratings
+
+    def close(self):
+        try:
+            self._process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        self._reader.join(timeout=1)
+
+
+def _start_excel(*, prewarm):
     if os.name != "nt":
         raise OSError("GRR formula calculation requires Microsoft Excel on Windows.")
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = b64encode(_EXCEL_SCRIPT.encode("utf-16-le")).decode("ascii")
-    payload = json.dumps(
-        {"path": str(path), "source": str(source) if source else None, "sheet": sheet, "batches": batches},
-        allow_nan=False,
-    )
+    setting = "$true" if prewarm else "$false"
+    script = b64encode(f"{_EXCEL_SCRIPT}\nStart-GrrSession {setting}".encode("utf-16-le")).decode("ascii")
+    return _ExcelSession([str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", script])
+
+
+def _excel_recalculate(path, source, sheet, batches):
+    global _warm_excel
+    session = _warm_excel
+    if session is None:
+        session = _start_excel(prewarm=False)
+        with _EXCEL_USERS_LOCK:
+            if _excel_users:
+                _warm_excel = session
+    keep_open = session is _warm_excel
     try:
-        process = subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", script],
-            input=payload, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise OSError("Excel did not finish calculating the GRR report within 60 seconds.") from error
-    if process.returncode != 0:
-        details = process.stderr.removeprefix('#< CLIXML').partition('<Objs')[0].strip()
-        raise OSError(f"Excel could not calculate the GRR template. {details}")
-    return json.loads(process.stdout)
+        return session.calculate(path, source, sheet, batches)
+    except OSError:
+        if keep_open:
+            _warm_excel = None
+            session.close()
+        raise
+    finally:
+        if not keep_open:
+            session.close()
 
 
 def match_inputs(snapshot):

@@ -4,12 +4,13 @@ from io import BytesIO
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 import pandas as pd
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox
@@ -41,8 +42,10 @@ def recalculate_fixture(path, _source, sheet_name, batches):
     results = []
     for sheet, batch in zip(sheets, batches, strict=True):
         sheet.title = batch["name"]
-        for row, column, value in batch["cells"]:
-            sheet.cell(row, column, value)
+        for block in batch["blocks"]:
+            for cells, values in zip(sheet[block["address"]], block["values"], strict=True):
+                for cell, value in zip(cells, values, strict=True):
+                    cell.value = value
         results.append("Excellent" if sheet["D12"].value == 101 else "Review")
     book.save(path)
     book.close()
@@ -50,6 +53,39 @@ def recalculate_fixture(path, _source, sheet_name, batches):
 
 
 class GrrInputTests(unittest.TestCase):
+    def test_open_dynamic_sessions_can_share_excel_until_the_last_one_closes(self):
+        from unittest.mock import Mock
+
+        started = Event()
+        closed = Event()
+        session = Mock()
+        session.close.side_effect = closed.set
+        session.calculate.side_effect = lambda *_: ["Excellent"]
+
+        def start_excel(*, prewarm):
+            started.set()
+            return session
+
+        with patch.object(grr, "_start_excel", side_effect=start_excel) as start:
+            first = grr.ExcelPrewarm()
+            second = grr.ExcelPrewarm()
+            try:
+                self.assertTrue(started.wait(5))
+                with TemporaryDirectory() as directory:
+                    template = template_at(Path(directory) / "template.xlsx")
+                    values = [[101.] * 13] * 9
+                    self.assertEqual(grr.evaluate(grr.request([("CD", values)], template)).results,
+                                     (("CD", "Excellent"),))
+                    first.close()
+                    self.assertEqual(grr.evaluate(grr.request([("Depth", values)], template)).results,
+                                     (("Depth", "Excellent"),))
+                start.assert_called_once_with(prewarm=True)
+                self.assertFalse(closed.is_set())
+            finally:
+                first.close()
+                second.close()
+            self.assertTrue(closed.wait(5))
+
     def test_first_nine_cycles_and_thirteen_dies_fill_three_input_blocks(self):
         values = [[cycle * 100 + die for die in range(1, 15)] for cycle in range(1, 11)]
         pivot = pd.DataFrame(values, index=range(1, 11), columns=range(1, 15))
@@ -273,10 +309,24 @@ class DynamicGrrWorkflowTests(unittest.TestCase):
                     dynamic.tabs.setCurrentWidget(dynamic.dynamic_page)
                     page = dynamic.dynamic_page
                     self.assertEqual(page.load_grr_button.text(), "Load GRR")
-                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(master), "")):
+                    validation_can_finish = Event()
+                    read_template = grr.load_template
+
+                    def delayed_template(source):
+                        if not validation_can_finish.wait(3):
+                            raise RuntimeError("GUI did not process events during template loading")
+                        return read_template(source)
+
+                    with (patch.object(QFileDialog, "getOpenFileName", return_value=(str(master), "")),
+                          patch.object(grr, "load_template", side_effect=delayed_template)):
                         page.load_grr_button.click()
+                        self.assertEqual(page.grr_status.text(), "Loading GRR template…")
+                        self.assertFalse(page.load_grr_button.isEnabled())
+                        self.assertFalse(stored.exists())
+                        QTimer.singleShot(0, validation_can_finish.set)
+                        labels = self.wait_for_results(page, {"CD": "GRR: Excellent", "EW": "GRR: Review"})
                     self.assertEqual(stored.read_bytes(), master.read_bytes())
-                    labels = self.wait_for_results(page, {"CD": "GRR: Excellent", "EW": "GRR: Review"})
+                    self.assertTrue(page.load_grr_button.isEnabled())
                     first_preview = Path(page.grr_report_path.text())
                     self.assertTrue(first_preview.is_file())
                     self.assertNotEqual(first_preview.parent, root)

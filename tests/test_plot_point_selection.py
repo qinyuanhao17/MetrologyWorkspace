@@ -44,6 +44,25 @@ class PlotPointSelectionTests(unittest.TestCase):
         menu.aboutToShow.emit()
         return {action.text(): action for action in menu.actions()}
 
+    def test_ctrl_click_adds_and_removes_curve_points(self):
+        edits = DataPointEdits(lambda *_: set(), records=lambda: tuple(range(4)))
+        self.plot.point_selection.set_data(edits)
+        view = self.plot.getViewBox()
+
+        def click(x, y, modifier=Qt.KeyboardModifier.NoModifier):
+            point = self.plot.mapFromScene(view.mapViewToScene(QPointF(x, y)))
+            QTest.mouseClick(self.plot.viewport(), Qt.MouseButton.LeftButton, modifier, pos=point)
+
+        click(1, 2)
+        click(3, 6, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(edits.preview_rows, {0, 2})
+        click(3, 2, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(edits.preview_rows, {0, 2})
+        click(1, 2, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(edits.preview_rows, {2})
+        click(4, 8)
+        self.assertEqual(edits.preview_rows, {3})
+
     def test_plot_options_points_toggles_one_curve_without_hiding_other_markers(self):
         plot_item = self.plot.getPlotItem()
         self.curve.opts["name"] = "Raw"

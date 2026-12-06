@@ -34,10 +34,12 @@ class TemplateLayoutTests(unittest.TestCase):
                 for native in (True, False):
                     book = load_workbook(window.export_excel(Path(folder) / f'groups-{native}.xlsx', native=native))
                     for sheet in (s for s in book if s.title.startswith('Match ')):
-                        self.assertEqual(sheet['A1'].value, 'DP', sheet.title)
-                        self.assertEqual(sheet['J1'].value, 'EW', sheet.title)
-                        self.assertEqual(sheet['A2'].value, 'Group', sheet.title)
-                        self.assertEqual(sheet['J2'].value, 'Group', sheet.title)
+                        self.assertEqual(sheet['A1'].value, 'Slope', sheet.title)
+                        self.assertEqual(sheet['J1'].value, 'Slope', sheet.title)
+                        self.assertEqual(sheet['A2'].value, 'DP', sheet.title)
+                        self.assertEqual(sheet['J2'].value, 'EW', sheet.title)
+                        self.assertEqual(sheet['A3'].value, 'Group', sheet.title)
+                        self.assertEqual(sheet['J3'].value, 'Group', sheet.title)
                         objects = sheet._charts if native else sheet._images
                         self.assertEqual(len(objects), 6)
                         cells = [fixtures.drawing_cell(obj, sheet) for obj in objects]
@@ -128,31 +130,33 @@ class TemplateLayoutTests(unittest.TestCase):
                 for native in (True, False):
                     book = load_workbook(window.export_excel(Path(folder) / f'{native}.xlsx', native=native))
                     sheet = book['Match Original (WO Card)']
-                    self.assertEqual(sheet['A1'].value, 'DP')
-                    self.assertEqual(sheet['I1'].value, 'EW')
-                    self.assertEqual(sheet['A2'].value, 'Wafer')
-                    self.assertEqual(sheet['I2'].value, 'Wafer')
+                    self.assertEqual(sheet['A1'].value, 'Slope')
+                    self.assertEqual(sheet['I1'].value, 'Slope')
+                    self.assertEqual(sheet['A2'].value, 'DP')
+                    self.assertEqual(sheet['I2'].value, 'EW')
+                    self.assertEqual(sheet['A3'].value, 'Wafer')
+                    self.assertEqual(sheet['I3'].value, 'Wafer')
                     source = next(c.column for c in sheet[1] if c.value == 'Wafer ID')
                     self.assertGreater(source, 16)
-                    self.assertEqual([sheet.cell(r, source + 2).value for r in range(2, 5)], raw['DP'].tolist())
-                    self.assertIn(f'${sheet.cell(1, source + 2).column_letter}$2', sheet['C3'].value)
+                    self.assertEqual([fixtures.source_literal(sheet.cell(r, source + 2)) for r in range(2, 5)], raw['DP'].tolist())
+                    self.assertIn(f'${sheet.cell(1, source + 2).column_letter}$2', sheet['C4'].value)
                     objects = sheet._charts if native else sheet._images
                     self.assertEqual(len(objects), 6)
                     cells = [fixtures.drawing_cell(obj, sheet) for obj in objects]
                     self.assertEqual(cells[0][1], 4)
                     self.assertEqual(cells[0][0], 0)
                     self.assertGreater(cells[3][1], cells[0][1])
-                    self.assertEqual(sheet.freeze_panes, 'A3')
+                    self.assertEqual(sheet.freeze_panes, 'A4')
                     for view in (s for s in book if s.title.startswith('Match ')):
-                        self.assertEqual(view['A1'].value, 'DP')
-                        self.assertEqual(view['I1'].value, 'EW')
-                        self.assertEqual(view['A2'].value, 'Wafer')
-                        self.assertEqual(view['I2'].value, 'Wafer')
+                        self.assertEqual(view['A2'].value, 'DP')
+                        self.assertEqual(view['I2'].value, 'EW')
+                        self.assertEqual(view['A3'].value, 'Wafer')
+                        self.assertEqual(view['I3'].value, 'Wafer')
                         panels = view._charts if native else view._images
                         self.assertEqual(fixtures.drawing_cell(panels[0], view)[1], 4)
                     if native:
-                        self.assertIn('$K$3:$K$5', objects[3].series[0].xVal.numRef.f)
-                        self.assertIn('$M$3:$M$5', objects[3].series[0].yVal.numRef.f)
+                        self.assertIn('$K$4:$K$6', objects[3].series[0].xVal.numRef.f)
+                        self.assertIn('$M$4:$M$6', objects[3].series[0].yVal.numRef.f)
                     book.close()
             after = window.workspace_snapshot()
             self.assertEqual(before.states, after.states)

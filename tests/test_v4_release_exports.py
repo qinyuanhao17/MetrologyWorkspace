@@ -43,7 +43,7 @@ class ReleaseExportTests(unittest.TestCase):
                     for name in ('Original', 'Match', 'All Trend', 'Group Fits', 'Order'):
                         self.assertNotIn(name + ' (WO Card)', book.sheetnames)
                     original = book['Match Original (WO Card)']
-                    self.assertEqual([fixtures.source_cell(original, 'CD', row).value for row in range(2, 8)], self.raw['CD'].tolist())
+                    self.assertEqual([fixtures.source_literal(fixtures.source_cell(original, 'CD', row)) for row in range(2, 8)], self.raw['CD'].tolist())
                     self.assertFalse(book['FullMap (WO Card)']._charts)
                     self.assertFalse(book['FullMap (WO Card)']._images)
 
@@ -59,48 +59,19 @@ class ReleaseExportTests(unittest.TestCase):
             original_cat = original._charts[1].series[0].cat
             self.assertIsNone(original_cat.multiLvlStrRef)
             self.assertIsNotNone(original_cat.strRef)
-            group_axis = group._charts[1]
-            for sheet in (group, wafer):
+            for sheet, cells in ((group, '$A$4:$B$9'), (wafer, '$B$4:$C$9')):
                 for chart in sheet._charts[1:]:
                     self.assertEqual(chart.y_axis.crossBetween, 'between')
+                    self.assertFalse(chart.x_axis.delete)
                     for series in chart.series:
-                        categories = series.cat.strRef
-                        self.assertEqual(categories.f, f"'{sheet.title}'!$C$3:$C$8")
-                        self.assertEqual([point.v for point in categories.strCache.pt],
+                        categories = series.cat.multiLvlStrRef
+                        self.assertEqual(categories.f, f"'{sheet.title}'!{cells}")
+                        self.assertEqual([point.v for point in categories.multiLvlStrCache.lvl[0].pt],
                                          ['10', '17', '23'] * 2)
                         self.assertTrue(series.val.numRef.f.startswith(f"'{sheet.title}'!"))
-            # openpyxl round-trips the valid OOXML "none" as None.
-            self.assertIsNone(group_axis.x_axis.tickLblPos)
-            self.assertEqual(
-                group_axis.x_axis.txPr.p[0].pPr.defRPr
-                .solidFill.srgbClr,
-                "FFFFFF")
-            from zipfile import ZipFile
-            from xml.etree import ElementTree as ET
-            with ZipFile(Path(folder) / 'axes.xlsx') as archive:
-                hidden_numeric_axes = 0
-                for name in archive.namelist():
-                    if not (name.startswith('xl/charts/chart')
-                            and name.endswith('.xml')):
-                        continue
-                    tree = ET.fromstring(archive.read(name))
-                    ns = {
-                        'c': 'http://schemas.openxmlformats.org/'
-                             'drawingml/2006/chart'}
-                    numeric_axis = (
-                        tree.find('.//c:valAx', ns)
-                        if tree.find('.//c:scatterChart', ns) is not None
-                        else tree.find('.//c:catAx', ns))
-                    if (numeric_axis is not None
-                            and numeric_axis.find('c:delete', ns) is not None
-                            and numeric_axis.find('c:delete', ns).get('val')
-                            == '1'):
-                        hidden_numeric_axes += 1
-                self.assertGreaterEqual(hidden_numeric_axes, 2)
-            self.assertIsNone(wafer._charts[1].x_axis.title)
             for sheet in book:
                 for chart in sheet._charts:
-                    if chart.x_axis.delete:
+                    if chart.x_axis.delete or any(s.cat and s.cat.multiLvlStrRef for s in chart.series):
                         self.assertIsNone(chart.x_axis.majorTickMark)
                     else:
                         self.assertEqual(chart.x_axis.majorTickMark, 'out')
@@ -241,34 +212,26 @@ class ReleaseExportTests(unittest.TestCase):
             self.assertGreater(len(cells), 1)
             self.assertTrue(all(cell.data_type == 's' for cell in cells))
 
-    def test_native_identity_captions_are_detached_editable_chart_shapes(self):
+    def test_native_category_labels_do_not_duplicate_as_chart_shapes(self):
         from zipfile import ZipFile
         from xml.etree import ElementTree as ET
+        from metrology_app.excel_export import write_workbook
+
         with tempfile.TemporaryDirectory() as folder:
-            path = self.window.export_excel(Path(folder) / 'captions.xlsx')
+            path = Path(folder) / 'captions.xlsx'
+            write_workbook(path, **self.window.excel_export_snapshot(),
+                           selected_sheets=['Match Group (WO Card)'])
             with ZipFile(path) as archive:
-                shapes = [name for name in archive.namelist() if name.startswith('xl/drawings/identity-')]
-                self.assertTrue(shapes, 'Native identity labels need independent chart shapes, not joined axis brackets')
-                root = ET.fromstring(archive.read(shapes[0]))
-                ns = {'cdr': 'http://schemas.openxmlformats.org/drawingml/2006/chartDrawing'}
-                captions = root.findall('.//cdr:sp[@textlink]', ns)
-                self.assertTrue(captions)
-                self.assertTrue(all('Match Group' in shape.attrib['textlink'] for shape in captions))
-                drawing_ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
-                self.assertTrue(all(shape.find('.//a:fld[@type="TxLink"]', drawing_ns) is not None
-                                    for shape in captions))
-                for anchor in root.findall('cdr:relSizeAnchor', ns):
-                    name = anchor.find('cdr:sp/cdr:nvSpPr/cdr:cNvPr', ns).get('name')
-                    top = float(anchor.find('cdr:from/cdr:y', ns).text)
-                    bottom = float(anchor.find('cdr:to/cdr:y', ns).text)
-                    if 'plot divider' in name:
-                        self.assertEqual(top, .15)
-                        self.assertLess(bottom, .80)
-                        self.assertIsNotNone(anchor.find('.//a:prstDash[@val="dash"]', drawing_ns))
-                    else:
-                        self.assertGreater(top, .70)
-                    self.assertGreaterEqual(float(anchor.find('cdr:from/cdr:x', ns).text), 0)
-                    self.assertLessEqual(float(anchor.find('cdr:to/cdr:x', ns).text), 1)
+                names = [name for name in archive.namelist() if name.startswith('xl/drawings/identity-')]
+                self.assertTrue(names)
+                ns = {'cdr': 'http://schemas.openxmlformats.org/drawingml/2006/chartDrawing',
+                      'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+                dividers = []
+                for name in names:
+                    root = ET.fromstring(archive.read(name))
+                    self.assertFalse(root.findall('.//cdr:sp[@textlink]', ns))
+                    dividers.extend(root.findall('.//a:prstDash[@val="dash"]', ns))
+                self.assertTrue(dividers)
 
     def test_native_caption_write_failure_or_cancellation_keeps_previous_report(self):
         from unittest.mock import patch
@@ -284,9 +247,7 @@ class ReleaseExportTests(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), previous)
                     self.assertEqual(list(Path(folder).glob('.export-*')), [])
 
-    def test_short_neighboring_groups_keep_all_names_without_overlapping_captions(self):
-        from zipfile import ZipFile
-        from xml.etree import ElementTree as ET
+    def test_short_neighboring_groups_keep_all_names_in_the_excel_category_level(self):
         flags = [0] * 20 + [1] * 3 + [2] * 2 + [3]
         names = ['Old MM1', 'Old MM2', 'New MM1', "New MM2's long name"]
         self.window.set_reference_frame(pd.DataFrame({'CD Reference': [2 * i + 1 for i in range(26)]}))
@@ -297,28 +258,10 @@ class ReleaseExportTests(unittest.TestCase):
         self.window.group_controls.apply_button.click()
         with tempfile.TemporaryDirectory() as folder:
             path = self.window.export_excel(Path(folder) / 'short-groups.xlsx')
-            with ZipFile(path) as archive:
-                part = next(name for name in archive.namelist() if name.startswith('xl/drawings/identity-'))
-                root = ET.fromstring(archive.read(part))
-                ns = {'d': 'http://schemas.openxmlformats.org/drawingml/2006/chartDrawing',
-                      'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
-                captions = [
-                    anchor for anchor in root
-                    if anchor.find('d:sp[@textlink]', ns) is not None
-                    and anchor.find(
-                        'd:sp/d:nvSpPr/d:cNvPr', ns)
-                    .get('name', '').startswith('Caption')]
-                self.assertEqual([''.join(t.text for t in anchor.findall('.//a:t', ns)) for anchor in captions], names)
-                self.assertFalse(any(
-                    anchor.find('d:sp/d:nvSpPr/d:cNvPr', ns)
-                    .get('name', '').startswith('Leader')
-                    for anchor in root))
-                for left, right in zip(captions, captions[1:]):
-                    self.assertLess(float(left.find('d:to/d:x', ns).text), float(right.find('d:from/d:x', ns).text))
-                for anchor in root:
-                    if 'boundary' in anchor.find('d:sp/d:nvSpPr/d:cNvPr', ns).get('name').lower():
-                        top = float(anchor.find('d:from/d:y', ns).text)
-                        bottom = float(anchor.find('d:to/d:y', ns).text)
-                        self.assertGreater(top, .70)
-                        self.assertGreaterEqual(bottom - top, .06)
-                        self.assertLessEqual(bottom, 1.)
+            book = load_workbook(path)
+            try:
+                level = book['Match Group (WO Card)']._charts[1].series[0].cat.multiLvlStrRef.multiLvlStrCache.lvl[-1]
+                self.assertEqual([point.v for point in level.pt], names)
+                self.assertEqual([point.idx for point in level.pt], [0, 20, 23, 25])
+            finally:
+                book.close()

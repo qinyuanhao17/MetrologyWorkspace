@@ -653,9 +653,13 @@ class RadiusPage(QWidget):
         QApplication.clipboard().setImage(image)
         self.status.setText(f"Copied radius plot ({dpi} dpi) · {image.width()} × {image.height()} px")
 
-    def png_bytes(self):
+    def png_bytes(self, *, dpi=None):
         """Use the exact current Copy PNG figure and resolution for reports."""
         buffer = BytesIO()
-        dpi = resolution_settings(self.resolution)[1]
+        if dpi is None:
+            dpi = resolution_settings(self.resolution)[1]
+        else:
+            from .appearance import export_dpi, MAX_EXPORT_PIXELS
+            dpi = export_dpi(self.figure, dpi, MAX_EXPORT_PIXELS)
         self.figure.savefig(buffer, format="png", dpi=dpi, facecolor="white")
         return buffer.getvalue()

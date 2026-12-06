@@ -27,7 +27,8 @@ def _render_picture(kind, args, kwargs, title):
         if _cancelled is not None and _cancelled.is_set():
             raise InterruptedError('Export cancelled')
         buffer = BytesIO()
-        figure.savefig(buffer, format='png', dpi=(150 if kind == 'window' else export_dpi(figure, 150, MAX_EXPORT_PIXELS)),
+        figure.savefig(buffer, format='png', dpi=(150 if kind == 'window' and 'width_cm' not in args[0]
+                       else export_dpi(figure, 150, MAX_EXPORT_PIXELS)),
                        facecolor='white', **({} if kind == 'window' else {'metadata': {'Title': title}}))
         width = figure.get_figwidth() * 96
         return buffer.getvalue(), (width, width * figure.get_figheight() / figure.get_figwidth())
@@ -135,15 +136,17 @@ def flush_pictures(book):
         pictures.flush()
 
 
-def embed_plot(sheet, plot, anchor, title, images=None, *, window=False):
+def embed_plot(sheet, plot, anchor, title, images=None, *, window=False, position_cm=None):
     from .excel_export import _embed_figure
     from .analysis_export import plot_figure
     pictures = getattr(sheet.parent, '_export_pictures', None)
     if pictures is None:
         _embed_figure(sheet, plot_figure(plot), anchor, title, images)
+        if position_cm is not None:
+            sheet._images[-1]._export_position_cm = position_cm
     else:
         pictures.add(sheet, anchor, title, images, 'window' if window else 'plot', (plot,), {},
-                     sum(len(series['data']) for series in plot['series']))
+                     sum(len(series['data']) for series in plot['series']), position_cm)
 
 
 def embed_parameter(sheet, anchor, title, images, parameter, data, card, stage, scope,

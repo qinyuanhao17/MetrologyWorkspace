@@ -35,6 +35,15 @@ def source_cell(sheet, name, row):
     return sheet.cell(row, source_column(sheet, name))
 
 
+def source_literal(cell):
+    if cell.comment is not None and cell.comment.author == 'Raw Data':
+        return cell.comment.text
+    if cell.data_type == 'n' and cell.number_format.startswith('0'):
+        decimals = len(cell.number_format.partition('.')[2])
+        return f'{cell.value:.{decimals}f}'
+    return cell.value
+
+
 def drawing_xy_px(drawing, sheet):
     anchor = drawing.anchor
     if getattr(anchor, 'pos', None) is not None:
@@ -87,17 +96,17 @@ class ExcelExportTests(unittest.TestCase):
             try:
                 original = book["Match Original (WO Card)"]
                 columns = {cell.value: cell.column for cell in original[1] if cell.value is not None}
-                self.assertEqual([original.cell(row, columns["CD"]).value for row in range(2, 6)],
+                self.assertEqual([source_literal(original.cell(row, columns["CD"])) for row in range(2, 6)],
                                  ["1.000", "2.000", "3.000", "4.000"])
                 self.assertNotIn('CD Reference (NOVA)', columns)
-                self.assertEqual([original.cell(row, 5).value for row in range(3, 7)],
-                                 [3., None, 7., None])
-                self.assertEqual(book["_Plot data"].cell(2, 1).value, "3.000")
+                self.assertEqual([original.cell(row, 5).value for row in range(4, 8)],
+                                 [3., '=""', 7., '=""'])
             finally:
                 book.close()
 
     def setUp(self):
-        chooser = patch('metrology_app.export_job.choose_export_sheets', side_effect=lambda owner, names: names)
+        chooser = patch('metrology_app.export_job.choose_export_sheets',
+                        side_effect=lambda owner, names, **options: (names, None, options.get('bias_percent'), None))
         chooser.start()
         self.addCleanup(chooser.stop)
         self.window = MatchingWindow()
@@ -128,11 +137,16 @@ class ExcelExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             book = self.export(folder)
             self.assertEqual(book.sheetnames,
-                             ["_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)"])
-            self.assertEqual(book["_Plot data"].sheet_state, "hidden")
+                             ["Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)",
+                              "Wafer Mean Sigma (WO Card)"])
+            self.assertNotIn("_Plot data", book.sheetnames)
             # Source strings stay text in the data sheets.
-            self.assertEqual(source_cell(book["Match Original (WO Card)"], "CD", 2).value, "1.000")
+            source = source_cell(book["Match Original (WO Card)"], "CD", 2)
+            self.assertEqual(source_literal(source), "1.000")
+            self.assertEqual(source.value, 1.)
+            self.assertEqual(source.data_type, 'n')
             match = book["Match Original (WO Card)"]
+            self.assertEqual(match['C4'].value, f"='{match.title}'!${source.column_letter}$2")
             charts = match._charts
             self.assertEqual([type(chart) for chart in charts],
                              [ScatterChart, LineChart, LineChart])
@@ -144,25 +158,27 @@ class ExcelExportTests(unittest.TestCase):
             self.assertLess(cells[1][1], cells[2][1])
             self.assertNotEqual(charts[0].x_axis.numFmt.formatCode, "General")
             points = charts[0].series[0]
-            self.assertEqual(points.xVal.numRef.f, "'Match Original (WO Card)'!$C$3:$C$5")
-            self.assertEqual(points.yVal.numRef.f, "'Match Original (WO Card)'!$E$3:$E$5")
+            source_range = points.xVal.numRef.f.split('!', 1)[1]
+            numeric_source = [cell for (cell,) in match[source_range]]
+            self.assertEqual([cell.row for cell in numeric_source], [4, 5, 6])
+            self.assertFalse(match.column_dimensions[numeric_source[0].column_letter].hidden)
+            self.assertEqual(points.yVal.numRef.f, "'Match Original (WO Card)'!$E$4:$E$6")
             self.assertEqual(len(charts[0].series), 1)
             self.assertEqual(points.trendline.trendlineType, 'linear')
             self.assertTrue(points.trendline.dispEq)
             self.assertTrue(points.trendline.dispRSqr)
             self.assertFalse(any(c.value == 'Fit line' for row in match for c in row))
-            self.assertEqual(charts[1].series[0].val.numRef.f, "'Match Original (WO Card)'!$D$3:$D$5")
-            self.assertEqual(charts[1].series[1].val.numRef.f, "'Match Original (WO Card)'!$E$3:$E$5")
-            self.assertEqual(charts[2].series[0].val.numRef.f, "'Match Original (WO Card)'!$F$3:$F$5")
-            # Card values retain the software coefficients, independently of
-            # the native Match trendline which Excel refits from its cells.
-            helper = book["_Plot data"]
-            self.assertEqual(helper["K10"].value, 2.0)
-            self.assertEqual(helper["K11"].value, 1.0)
-            self.assertEqual(helper["K12"].value, 1.0)
-            self.assertEqual(match["D3"].value, "=IF(ISNUMBER(C3),'_Plot data'!$K$10*C3+'_Plot data'!$K$11,NA())")
-            self.assertEqual(match["F3"].value, '=IF(AND(ISNUMBER(D3),ISNUMBER(E3)),D3-E3,NA())')
-            self.assertIn("y = 2x + 1", helper["K20"].value)
+            self.assertEqual(charts[1].series[0].val.numRef.f, "'Match Original (WO Card)'!$D$4:$D$6")
+            self.assertEqual(charts[1].series[1].val.numRef.f, "'Match Original (WO Card)'!$E$4:$E$6")
+            self.assertEqual([series.tx.strRef.f if series.tx.strRef else None for series in charts[1].series],
+                             ["'Match Original (WO Card)'!D3", "'Match Original (WO Card)'!E3"])
+            self.assertEqual(charts[2].series[0].val.numRef.f, "'Match Original (WO Card)'!$F$4:$F$6")
+            self.assertEqual(match['B1'].value, '=SLOPE(E4:E6,C4:C6)')
+            self.assertEqual(match['D1'].value, '=INTERCEPT(E4:E6,C4:C6)')
+            self.assertEqual(match['F1'].value, '=RSQ(E4:E6,C4:C6)')
+            self.assertEqual(match['D4'].value, '=$B$1*C4+$D$1')
+            self.assertEqual(match['F4'].value, '=D4-E4')
+            self.assertEqual(match['G4'].value, '=F4/E4*100')
             for chart in charts:
                 self.assertFalse(chart.title.overlay)
                 self.assertFalse(chart.varyColors)
@@ -175,7 +191,7 @@ class ExcelExportTests(unittest.TestCase):
                     if axis.title is not None:
                         self.assertIs(axis.title.overlay, False)
             category_range = charts[1].series[0].cat.strRef.f
-            self.assertEqual(category_range, "'Match Original (WO Card)'!$B$3:$B$5")
+            self.assertEqual(category_range, "'Match Original (WO Card)'!$B$4:$B$6")
             self.assertEqual(charts[2].series[0].cat.strRef.f, category_range)
             self.assertTrue(all(chart.visible_cells_only is False for chart in charts))
             from zipfile import ZipFile
@@ -201,24 +217,24 @@ class ExcelExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             book = self.export(folder)
             self.assertEqual(book.sheetnames,
-                             ["_Plot data", "Match Original (WO Card)", "Match Group (WO Card)",
-                              "Match Wafer (WO Card)", "Match Head A (WO Card)",
-                              "Match Head B (WO Card)", "RSQ (WO Card)"])
+                             ["Match Original (WO Card)", "Match Group (WO Card)",
+                              "Match Group show Wafer(WO Card)", "Match Wafer (WO Card)", "Match Head A (WO Card)",
+                              "Match Head B (WO Card)", "RSQ (WO Card)", "Wafer Mean Sigma (WO Card)"])
             for title, rows in (("Match Head A", 2), ("Match Head B", 1)):
                 sheet = book[title + " (WO Card)"]
                 self.assertTrue(sheet._charts, f"{title} needs its own charts")
-                self.assertEqual(sheet["A2"].value, "Group")
+                self.assertEqual(sheet["A3"].value, "Group")
                 filled = [sheet.cell(row=row, column=1).value
-                          for row in range(3, 3 + rows)]
+                          for row in range(4, 4 + rows)]
                 self.assertEqual(filled, [title.removeprefix("Match ")] + [None] * (rows - 1))
-                self.assertIsNone(sheet.cell(row=3 + rows, column=1).value)
+                self.assertIsNone(sheet.cell(row=4 + rows, column=1).value)
             trend = book["Match Group (WO Card)"]
-            self.assertEqual(trend['A3'].value, 'Head A')
-            self.assertEqual(trend['A5'].value, 'Head B')
+            self.assertEqual(trend['A4'].value, 'Head A')
+            self.assertEqual(trend['A6'].value, 'Head B')
             for series in trend._charts[1].series:
-                categories = series.cat.strRef
-                self.assertEqual(categories.f, "'Match Group (WO Card)'!$C$3:$C$5")
-                self.assertEqual([point.v for point in categories.strCache.pt], ['1', '2', '3'])
+                categories = series.cat.multiLvlStrRef
+                self.assertEqual(categories.f, "'Match Group (WO Card)'!$A$4:$B$6")
+                self.assertEqual([point.v for point in categories.multiLvlStrCache.lvl[0].pt], ['1', '2', '3'])
                 self.assertTrue(
                     series.val.numRef.f.startswith(
                         "'Match Group (WO Card)'!"))
@@ -226,7 +242,8 @@ class ExcelExportTests(unittest.TestCase):
             self.assertEqual(rsq["D1"].value, "CD R²")
             self.assertEqual(rsq["A2"].value, 1)
             self.assertEqual(rsq["B2"].value, "W1")
-            self.assertEqual(rsq["D2"].value, 1)
+            self.assertEqual(rsq["D2"].value,
+                             "=RSQ('Match Original (WO Card)'!$F$4:$F$6,'Match Original (WO Card)'!$D$4:$D$6)")
             r_squared_range = rsq._charts[0].series[0].val.numRef.f
             self.assertTrue(r_squared_range.startswith("'RSQ (WO Card)'!$D$"), r_squared_range)
 
@@ -244,13 +261,22 @@ class ExcelExportTests(unittest.TestCase):
             book = self.export(folder)
             self.assertIn("Match Original (WO Card)", book.sheetnames)
             self.assertIn("Match Original (W Card)", book.sheetnames)
-            self.assertEqual(source_cell(book["Match Original (W Card)"], "CD", 2).value, "3.000")
+            self.assertIn("'Match Original (WO Card)'!", book["Wafer Mean Sigma (WO Card)"]['D2'].value)
+            self.assertIn("'Match Original (W Card)'!", book["Wafer Mean Sigma (W Card)"]['D2'].value)
+            self.assertIn("'Match Original (W Card)'!", book["RSQ (W Card)"]['D2'].value)
+            final = book['Match Original (W Card)']
+            cell = source_cell(final, 'CD', 2)
+            self.assertEqual(source_literal(cell), '3.000')
+            self.assertEqual(final['C4'].value, f"='Match Original (W Card)'!${cell.column_letter}$2")
+            match_axis = final._charts[0].series[0].xVal.numRef.f
+            self.assertEqual(final._charts[1].series[0].val.numRef.f, match_axis)
+            self.assertEqual(final['E4'].value, '=C4-D4')
             for sheet in book:
                 for row in sheet:
                     for cell in row:
                         if cell.value is not None:
                             self.assertEqual(cell.font.name, "Times New Roman")
-            self.assertEqual(book["Match Original (WO Card)"]["A2"].value, "Wafer")
+            self.assertEqual(book["Match Original (WO Card)"]["A3"].value, "Wafer")
         after = self.window.workspace_snapshot()
         self.assertEqual(before.states, after.states)
         for name in before.frames:
@@ -307,13 +333,11 @@ class ExcelExportTests(unittest.TestCase):
             expected.append(buffer.getvalue())
         with tempfile.TemporaryDirectory() as folder:
             book = load_workbook(self.window.export_excel(Path(folder) / 'large.xlsx', native=False))
-            self.assertEqual(sum(len(sheet._images) for sheet in book), 7)
+            self.assertEqual(sum(len(sheet._images) for sheet in book), 11)
             original = book['Match Original (WO Card)']
             cell = source_cell(original, 'CD', 3001)
-            self.assertEqual(cell.value, '3000.000')
-            source = f"'Match Original (WO Card)'!${cell.column_letter}$3001"
-            self.assertEqual(book['Match Wafer (WO Card)']['C3002'].value,
-                             f'=IF({source}="",NA(),IFERROR({source}*1,NA()))')
+            self.assertEqual(source_literal(cell), '3000.000')
+            self.assertEqual(book['Match Wafer (WO Card)']['C3003'].value, "='Match Original (WO Card)'!$C$3003")
             for panel, image, contents in zip(('Match', 'Trend', 'Bias'),
                                              book['Match Original (WO Card)']._images, expected, strict=True):
                 with self.subTest(panel=panel), \
@@ -358,7 +382,7 @@ class ExcelExportTests(unittest.TestCase):
             match, trend, bias = book["Match Original (WO Card)"]._charts
             self.assertEqual(trend.series[0].graphicalProperties.line.solidFill.srgbClr, "5B9BD5")
             self.assertEqual(trend.series[1].graphicalProperties.line.solidFill.srgbClr, "ED7D31")
-            self.assertEqual(trend.series[1].tx.strRef.f, "'Match Original (WO Card)'!E2")
+            self.assertEqual(trend.series[1].tx.strRef.f, "'Match Original (WO Card)'!E3")
             self.assertLess(trend.y_axis.scaling.min, 2.)
             self.assertGreater(trend.y_axis.scaling.max, 8.)
             self.assertEqual(trend.y_axis.majorUnit, 1.)
@@ -442,6 +466,13 @@ class ExcelExportTests(unittest.TestCase):
             APP.processEvents()
 
     def test_radius_export_reuses_the_existing_png_in_both_modes(self):
+        from io import BytesIO
+        from time import monotonic
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QProgressBar, QProgressDialog
+        from metrology_app.analysis_export import capture_window
+        from metrology_app.export_job import ExportJob, start_export
+
         window = MainWindow()
         try:
             window.set_table(pd.DataFrame({"Wafer ID": ["OWN"] * 3, "Die Seq": [1, 2, 3],
@@ -458,6 +489,38 @@ class ExcelExportTests(unittest.TestCase):
                 pictures = load_workbook(window.export_matplotlib(Path(folder) / "pictures"))
                 self.assertFalse(native["Radius"]._charts)
                 self.assertEqual(native["Radius"]._images[0]._data(), pictures["Radius"]._images[0]._data())
+                low = capture_window(window, image_dpi=150)
+                low_png = next(contents for name, contents, _ in low['pictures'] if name == 'Radius')
+                writer_progress = []
+                start_worker = ExportJob.start
+
+                def start_with_observation(job):
+                    bar = window.findChild(QProgressDialog).findChild(QProgressBar)
+                    writer_progress.append((bar.isVisible(), bar.minimum(), bar.maximum(), bar.isTextVisible()))
+                    start_worker(job)
+
+                target = Path(folder) / 'radius-300.xlsx'
+                with patch.object(ExportJob, 'start', start_with_observation), \
+                        patch('metrology_app.export_job.choose_export_sheets', return_value=(['Radius'], None, None, 300)), \
+                        patch('metrology_app.export_job.show_export_complete') as complete:
+                    start_export(window, target, lambda **options: capture_window(window, **options))
+                    deadline = monotonic() + 10
+                    while window._excel_export_job is not None and monotonic() < deadline:
+                        QTest.qWait(10)
+                    self.assertIsNone(window._excel_export_job)
+                    complete.assert_called_once_with(window, str(target))
+                self.assertEqual(writer_progress, [(True, 0, 0, False)])
+                with target.open('rb') as stream:
+                    high = load_workbook(stream)
+                    try:
+                        exported = high['Radius']._images[0]
+                        self.assertEqual(exported.anchor.ext.cy, native['Radius']._images[0].anchor.ext.cy)
+                        high_png = exported._data()
+                    finally:
+                        high.close()
+                with PillowImage.open(BytesIO(low_png)) as low_image, PillowImage.open(BytesIO(high_png)) as high_image:
+                    self.assertAlmostEqual(high_image.info['dpi'][0], 300, delta=.1)
+                    self.assertAlmostEqual(high_image.width / low_image.width, 2., delta=.01)
         finally:
             window.document.force_close = True
             window.close()
@@ -483,6 +546,7 @@ class ExcelExportTests(unittest.TestCase):
     def test_missing_values_stay_blank_and_source_text_is_not_a_formula(self):
         reference, raw = self.frames()
         raw.loc[0, "CD"] = ""
+        raw.loc[1, "CD"] = "+002.000"
         raw["Note"] = ["=not a formula", "00123", "literal"]
         self.window.set_reference_frame(reference)
         self.window.set_raw_frame(raw)
@@ -494,10 +558,17 @@ class ExcelExportTests(unittest.TestCase):
             self.assertEqual(source_cell(book["Match Original (WO Card)"], 'Note', 2).value, "=not a formula")
             match = book["Match Original (WO Card)"]
             cell = source_cell(match, 'CD', 2)
-            self.assertIsNone(cell.value)
+            self.assertEqual(cell.value, '=""')
+            unusual = source_cell(match, 'CD', 3)
+            self.assertEqual(unusual.value, 2.)
+            self.assertEqual(source_literal(unusual), '+002.000')
             source = f"'Match Original (WO Card)'!${cell.column_letter}$2"
-            self.assertEqual(match["C3"].value, f'=IF({source}="",NA(),IFERROR({source}*1,NA()))')
-            self.assertEqual(match["D3"].value, "=IF(ISNUMBER(C3),'_Plot data'!$K$10*C3+'_Plot data'!$K$11,NA())")
+            source_range = match._charts[0].series[0].xVal.numRef.f.split('!', 1)[1]
+            numeric_cells = match[source_range]
+            numeric_cell = numeric_cells[0][0]
+            self.assertFalse(match.column_dimensions[numeric_cell.column_letter].hidden)
+            self.assertEqual(numeric_cell.value, f'={source}')
+            self.assertEqual(match['D4'].value, '=$B$1*C4+$D$1')
             self.assertEqual(match._charts[1].display_blanks, "gap")
 
     def test_native_trendline_uses_the_measurement_series_with_missing_reference_gaps(self):
@@ -512,10 +583,10 @@ class ExcelExportTests(unittest.TestCase):
             match = self.export(folder)["Match Original (WO Card)"]
             points = match._charts[0].series[0]
             self.assertIsNotNone(points.trendline)
-            self.assertEqual(points.xVal.numRef.f, "'Match Original (WO Card)'!$C$3:$C$5")
-            self.assertEqual(points.yVal.numRef.f, "'Match Original (WO Card)'!$E$3:$E$5")
-            self.assertIsNone(match['E5'].value)
-            self.assertIsNone(match.parent['_Plot data']['C7'].value)
+            source_range = points.xVal.numRef.f.split('!', 1)[1]
+            self.assertEqual([cell.row for (cell,) in match[source_range]], [4, 5, 6])
+            self.assertEqual(points.yVal.numRef.f, "'Match Original (WO Card)'!$E$4:$E$6")
+            self.assertEqual(match['E6'].value, '=""')
 
     def test_native_trend_keeps_different_secondary_units_in_separate_charts(self):
         window = CorrelationWindow()
@@ -578,7 +649,8 @@ class ExcelExportTests(unittest.TestCase):
             APP.processEvents()
 
     def test_excel_menu_exports_in_background_and_reports_completion(self):
-        from PyQt6.QtWidgets import QFileDialog
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtWidgets import QDialog, QFileDialog, QLabel, QLineEdit, QPushButton
         from PyQt6.QtTest import QTest
         import time
         reference, raw = self.frames()
@@ -587,15 +659,40 @@ class ExcelExportTests(unittest.TestCase):
         configure_match_fixture(self.window)
         self.window.run_analysis()
         with tempfile.TemporaryDirectory() as folder:
-            target = Path(folder) / "background.xlsx"
-            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+            self.window.document.path = Path(folder) / 'Wafer results.mwkb'
+            target = Path(folder) / 'Wafer results.xlsx'
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")) as save_dialog:
                 self.window.export_action.trigger()
+            self.assertEqual(save_dialog.call_args.args[2], str(target))
             self.assertFalse(self.window.export_action.isEnabled())
             deadline = time.monotonic() + 30
             while not self.window.export_action.isEnabled() and time.monotonic() < deadline:
                 QTest.qWait(10)
             self.assertTrue(self.window.export_action.isEnabled())
             self.assertIn("Match Original (WO Card)", load_workbook(target).sheetnames)
+            dialog = next(dialog for dialog in self.window.findChildren(QDialog)
+                          if dialog.windowTitle() == 'Export Complete' and dialog.isVisible())
+            try:
+                buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                self.assertIn('OK', buttons)
+                self.assertEqual(buttons['Open File'].objectName(), 'link')
+                self.assertEqual(buttons['Open Folder'].objectName(), 'link')
+                self.assertLess(buttons['Open File'].geometry().right(), buttons['Open Folder'].geometry().left())
+                self.assertLess(buttons['Open Folder'].geometry().right(),
+                                buttons['OK'].mapTo(dialog, buttons['OK'].rect().topLeft()).x())
+                self.assertTrue(buttons['OK'].isDefault())
+                path = dialog.findChild(QLineEdit)
+                self.assertTrue(path.isReadOnly())
+                self.assertEqual(path.text(), str(target))
+                self.assertTrue(any('Export Succeeded ✓' in label.text() and '#15803d' in label.text()
+                                    for label in dialog.findChildren(QLabel)))
+                with patch.object(QDesktopServices, 'openUrl', return_value=True) as open_url:
+                    buttons['Open File'].click()
+                    buttons['Open Folder'].click()
+                self.assertEqual([Path(call.args[0].toLocalFile()) for call in open_url.call_args_list],
+                                 [target, target.parent])
+            finally:
+                dialog.close()
 
     def test_large_menu_export_keeps_the_gui_ticking_and_all_sources_unchanged(self):
         from PyQt6.QtCore import QTimer
@@ -627,7 +724,7 @@ class ExcelExportTests(unittest.TestCase):
                 self.assertEqual(self.window.statusBar().currentMessage(), 'Exported responsive.xlsx')
                 self.assertGreater(len(ticks), 10)
                 self.assertLess(max(right-left for left, right in zip(ticks, ticks[1:])), .5)
-                self.assertEqual(sum(len(sheet._images) for sheet in load_workbook(target)), 28)
+                self.assertEqual(sum(len(sheet._images) for sheet in load_workbook(target)), 44)
             finally:
                 heartbeat.stop()
         after = self.window.workspace_snapshot()
@@ -636,7 +733,7 @@ class ExcelExportTests(unittest.TestCase):
             pd.testing.assert_frame_equal(before.frames[name], after.frames[name])
 
     def test_large_export_publish_failure_preserves_previous_file_and_cleans_private_output(self):
-        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+        from PyQt6.QtWidgets import QFileDialog
         from PyQt6.QtTest import QTest
         import time
         count = 5000
@@ -652,13 +749,13 @@ class ExcelExportTests(unittest.TestCase):
             previous = target.read_bytes()
             with patch('os.replace', side_effect=OSError('Cannot publish this report')), \
                     patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
-                    patch.object(QMessageBox, 'warning', return_value=QMessageBox.StandardButton.Ok) as warning:
+                    patch('metrology_app.export_job.show_export_complete') as complete:
                 self.window.export_action.trigger()
                 deadline = time.monotonic() + 45
                 while not self.window.export_action.isEnabled() and time.monotonic() < deadline:
                     QTest.qWait(10)
                 self.assertTrue(self.window.export_action.isEnabled())
-                self.assertIn('Cannot publish this report', warning.call_args.args[2])
+                self.assertIn('Cannot publish this report', complete.call_args.kwargs['error'])
             self.assertEqual(target.read_bytes(), previous)
             self.assertEqual(list(Path(folder).glob('.export-*')), [])
 
@@ -778,7 +875,7 @@ class ExcelExportTests(unittest.TestCase):
             for index, text in enumerate(notes, 2):
                 self.assertEqual(source_cell(sheet, 'Note', index).value, text)
                 self.assertEqual(source_cell(sheet, 'Note', index).data_type, 's')
-            self.assertEqual(source_cell(sheet, 'CD', 2501).value, '2499.000')
+            self.assertEqual(source_literal(source_cell(sheet, 'CD', 2501)), '2499.000')
             self.assertEqual(book['Typed']['A2'].value, datetime(2026, 10, 16, 3, 4, 5))
             self.assertEqual(book['Typed']['B2'].value, 1.234567890123456)
             self.assertIs(book['Typed']['C2'].value, True)

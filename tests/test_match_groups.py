@@ -1217,8 +1217,13 @@ class MatchGroupTests(unittest.TestCase):
                 output = load_workbook(path)
                 self.assertNotIn('Group Fits (WO Card)', output.sheetnames)
                 group = output['Match TestFlag 1 (WO Card)']
-                self.assertEqual(group['A3'].value, 'TestFlag 1')
-                self.assertTrue(group._charts[0].series[0].xVal.numRef.f.endswith('$D$3:$D$5'))
+                self.assertEqual(group['A3'].value, 'Group')
+                self.assertEqual(group['A4'].value, 'TestFlag 1')
+                source_range = group._charts[0].series[0].xVal.numRef.f.split('!', 1)[1]
+                numeric_source = [cell for (cell,) in group[source_range]]
+                self.assertEqual([cell.row for cell in numeric_source], [4, 5, 6])
+                self.assertEqual(group.cell(3, numeric_source[0].column).value, 'PMISH')
+                self.assertFalse(group.column_dimensions[numeric_source[0].column_letter].hidden)
         finally:
             window.close()
             restored.close()

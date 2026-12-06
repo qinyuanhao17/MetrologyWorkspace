@@ -37,18 +37,19 @@ class ExportSourceLayoutTests(unittest.TestCase):
                 try:
                     original = book['Match Original (WO Card)']
                     self.assertFalse(any('Reference (NOVA)' in str(c.value) for c in original[1]))
-                    self.assertEqual([original.cell(r, 5).value for r in range(3, 7)], [3., None, 7., None])
+                    self.assertEqual([original.cell(r, 5).value for r in range(4, 8)], [3., '=""', 7., '=""'])
                     wafer = book['Match Wafer (WO Card)']
-                    self.assertIn("'Match Original (WO Card)'!$E$3", wafer['E3'].value)
-                    self.assertIn("'Match Original (WO Card)'!$E$5", wafer['E5'].value)
-                    self.assertEqual(book['_Plot data']['A2'].value, '3.000')
+                    self.assertEqual(wafer['E4'].value, "='Match Original (WO Card)'!$E$4")
+                    self.assertEqual(wafer['E6'].value, "='Match Original (WO Card)'!$E$6")
+                    self.assertNotIn('_Plot data', book.sheetnames)
                     if native:
                         match, trend, _bias = original._charts
                         self.assertEqual(title_text(match.x_axis.title), 'PMISH')
                         self.assertEqual(title_text(match.y_axis.title), 'NOVA')
                         self.assertEqual(title_text(trend.x_axis.title), 'Die Seq')
                         self.assertEqual(trend.legend.position, 't')
-                        self.assertEqual(trend.series[0].tx.v, 'PMISH')
+                        self.assertEqual(trend.series[0].tx.strRef.f, "'Match Original (WO Card)'!D3")
+                        self.assertEqual(original['D3'].value, 'PMISH+Card')
                 finally:
                     book.close()
         after = self.window.workspace_snapshot()

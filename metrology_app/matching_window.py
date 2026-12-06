@@ -6664,7 +6664,7 @@ class MatchingWindow(QMainWindow):
         if not sip.isdeleted(self.setup_scroll):
             self.setup_scroll.verticalScrollBar().setValue(value)
 
-    def excel_export_snapshot(self):
+    def excel_export_snapshot(self, *, image_dpi=None):
         """Capture both stages and open child inputs on the GUI thread."""
         if self.result is None:
             self.run_analysis()
@@ -6700,7 +6700,7 @@ class MatchingWindow(QMainWindow):
             name = window_metadata(scope, self._workspace_states.get(scope, {}))["name"]
             map_child = child.workspace_type == "wafer_map"
             parameters = [mapping.name for mapping in self.workbook.mappings]
-            report = capture_window(child)
+            report = capture_window(child, image_dpi=image_dpi)
             if map_child:
                 report.update(scope=scope, fullmap_parameters=parameters,
                               include_fullmap_trends=self.workbook.match_type == 'TEM',
@@ -6731,7 +6731,7 @@ class MatchingWindow(QMainWindow):
             source_book.result_mode = stage
             report = capture_saved_window(kind, frame, scope=scope, saved=saved,
                                           selection=selections.get(stage), workbook=source_book,
-                                          parameters=parameters)
+                                          parameters=parameters, image_dpi=image_dpi)
             if kind == 'map':
                 report.update(scope=scope, fullmap_parameters=parameters,
                               include_fullmap_trends=self.workbook.match_type == 'TEM',
@@ -6740,6 +6740,9 @@ class MatchingWindow(QMainWindow):
             reports.append((f'{name} ', report))
         return {"reference": self.reference_model.document_frame().copy(deep=True), "stages": stages,
                 "reports": reports, "extra_frames": extra_frames, "plot_labels": dict(self._plot_label_options["trend"]),
+                "wafer_statistics_options": {"plot_type": self.match_statistics_page.plot_type,
+                                             "zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
+                                             "raw_legend": self._raw_legend},
                 "fullmap_parameters": [mapping.name for mapping in self.workbook.mappings]}
 
     def export_excel(self, path, *, native=True, images=None):
@@ -6751,10 +6754,11 @@ class MatchingWindow(QMainWindow):
 
     def export_excel_dialog(self):
         try:
-            default = str(Path.home() / f"matching-{self.workbook.result_mode if self.workbook else 'result'}.xlsx")
+            from .export_job import default_export_path, start_export
+            fallback = Path.home() / f"matching-{self.workbook.result_mode if self.workbook else 'result'}.xlsx"
+            default = default_export_path(self, str(fallback))
             path, _ = QFileDialog.getSaveFileName(self, "Export Excel", default, "Excel Workbook (*.xlsx)")
             if path:
-                from .export_job import start_export
                 start_export(self, path, self.excel_export_snapshot, matching=True)
         except Exception as error:
             QMessageBox.warning(self, "Cannot export Excel", str(error))
@@ -6765,9 +6769,10 @@ class MatchingWindow(QMainWindow):
 
     def save_images_dialog(self):
         try:
-            path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", "matching-matplotlib.xlsx", "Excel Workbook (*.xlsx)")
+            from .export_job import default_export_path, start_export
+            default = default_export_path(self, 'matching-matplotlib.xlsx')
+            path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)")
             if path:
-                from .export_job import start_export
                 start_export(self, path, self.excel_export_snapshot, matching=True, native=False)
         except Exception as error:
             QMessageBox.warning(self, "Cannot export Matplotlib", str(error))

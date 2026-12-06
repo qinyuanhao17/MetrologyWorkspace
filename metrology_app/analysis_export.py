@@ -25,7 +25,7 @@ def _series(name, x, y, *, line=True, markers=True, **metadata):
     return {"name": str(name), "line": line, "markers": markers, "data": pd.DataFrame({"X": x, "Y": y, **metadata})}
 
 
-def capture_window(window):
+def capture_window(window, *, image_dpi=None):
     """Detach source tables and successful plot choices without changing the UI."""
     owner = getattr(window, "_managed_owner", None)
     finish_sources = getattr(owner, "finish_linked_updates", None)
@@ -96,9 +96,9 @@ def capture_window(window):
             if not ready:
                 continue
             if label == 'Wafer Map':
-                report.setdefault('picture_shapes', {})[label] = (
-                    tuple(page.result['shape']) if label == 'Wafer Map' else tuple(page._shape))
-            report["pictures"].append((label, page.png_bytes(),
+                report.setdefault('picture_shapes', {})[label] = tuple(page.result['shape'])
+            contents = page.png_bytes() if image_dpi is None else page.png_bytes(dpi=image_dpi)
+            report["pictures"].append((label, contents,
                 f"Page {page.page_index + 1}; current Copy PNG grid"))
     return report
 
@@ -113,7 +113,7 @@ def _check_draw(page):
         page.refresh_previous_selection()
 
 
-def capture_saved_window(kind, frame, *, scope, saved, selection, workbook, parameters):
+def capture_saved_window(kind, frame, *, scope, saved, selection, workbook, parameters, image_dpi=None):
     """Reconstruct an export-only view, without attaching or accepting a draft.
 
     A closed child has no figure cache. Use its ordinary restore/draw pipeline
@@ -169,7 +169,7 @@ def capture_saved_window(kind, frame, *, scope, saved, selection, workbook, para
             requested = snapshot.states['ui'].get('selection', {}).get(field, {}).get('enabled')
             if kind == 'map' and requested and not ready:
                 raise ValueError(f'Cannot restore saved {scope} {field}: {page.empty.text()} {page.status.text()}')
-        return capture_window(window)
+        return capture_window(window, image_dpi=image_dpi)
     finally:
         window.document.force_close = True
         window.close()
@@ -183,18 +183,28 @@ def _series_color(series, index):
     return PLOT_COLORS[source_index % len(PLOT_COLORS)]
 
 
+def report_plot_layout(plot):
+    """Share report coordinates and physical sizing with the export preview."""
+    sequence = plot.get('sequence')
+    if sequence is None and plot.get('labels'):
+        if 'captions' in plot:
+            from .excel_export import report_sequence_layout
+            sequence = report_sequence_layout(plot.get('dies', plot['labels']), plot['captions'])
+        else:
+            sequence = sequence_layout(plot['labels'])
+    default_width = MATCH_WIDTH_CM if plot.get('sheet') == 'Correlation' else TREND_WIDTH_CM
+    width = sequence.get('width', default_width) if sequence else default_width
+    return sequence, plot.get('width_cm', width)
+
+
 def plot_figure(plot):
     """Render a report panel with Matplotlib, preserving all selected values."""
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
-    sequence = sequence_layout(plot["labels"]) if plot.get("labels") else None
-    if sequence is not None and 'captions' in plot:
-        from .excel_export import report_sequence_layout
-        sequence = report_sequence_layout(plot.get('dies', plot['labels']), plot['captions'])
-    width = (sequence["width"] if sequence else MATCH_WIDTH_CM
-             if plot.get("sheet") == "Correlation" else TREND_WIDTH_CM)
-    width = plot.get('width_cm', width)
-    figure = Figure(figsize=(width / 2.54, PANEL_HEIGHT_CM / 2.54), facecolor="white")
+    sequence, width = report_plot_layout(plot)
+    custom_width = 'width_cm' in plot
+    height = plot.get('height_cm', PANEL_HEIGHT_CM)
+    figure = Figure(figsize=(width / 2.54, height / 2.54), facecolor="white")
     FigureCanvasAgg(figure)
     axis = figure.subplots()
     second_axes = {}
@@ -207,18 +217,20 @@ def plot_figure(plot):
             key = series.get("axis_label", series.get("unit", series["name"]))
             if key not in second_axes:
                 secondary = axis.twinx()
-                secondary.spines["right"].set_position(("axes", 1 + .15 * len(second_axes)))
+                position = (('outward', 0.9 * 72 / 2.54 * len(second_axes)) if custom_width
+                            else ('axes', 1 + .15 * len(second_axes)))
+                secondary.spines["right"].set_position(position)
                 secondary.set_ylabel(key)
                 second_axes[key] = secondary
             target = second_axes[key]
         data = series["data"]
-        x = (np.interp(data["X"].to_numpy(float), np.arange(1, len(plot["labels"]) + 1), sequence["x"])
+        x = (np.interp(data["X"].to_numpy(float), np.arange(1, len(sequence["x"]) + 1), sequence["x"])
              if sequence else data["X"])
         values_by_axis.setdefault(target, []).extend(data["Y"].to_numpy(float))
         if plot.get("kind") == "bar":
             count = len(plot['series'])
             target.bar(np.arange(len(data)) + (index - (count - 1) / 2) * .8 / count,
-                       data["Y"], label=series["name"], color=color, width=.8 / count)
+                       data["Y"], label=series["name"], color=color, width=plot.get('bar_width', .8 / count))
             target.set_xticks(np.arange(len(data)), data["X"].astype(str))
             if y_limits is None:
                 target.set_ylim(bottom=0)
@@ -236,18 +248,23 @@ def plot_figure(plot):
             target.scatter(x, data["Y"], s=25, color=color, edgecolors="none", label=series["name"])
     style_plot_axis(axis, title=plot["title"], xlabel=plot["x"], ylabel=plot["y"])
     for target, values in values_by_axis.items():
-        plot_axis_limits(target, values, bars=plot.get("kind") == "bar" and y_limits is None)
         if target is axis and y_limits is not None:
+            plot_axis_limits(target, y_limits)
             target.set_ylim(*y_limits)
+        else:
+            plot_axis_limits(target, values, bars=plot.get("kind") == "bar" and y_limits is None)
         if target is not axis:
             target.ticklabel_format(axis="y", style="plain", useOffset=False)
             target.tick_params(labelsize=10, colors="#334155")
     if plot.get("kind") != "bar" and plot["series"]:
-        plot_axis_limits(axis, values_by_axis.get(axis, []), _plotted_positions(plot))
+        plot_axis_limits(axis, (), _plotted_positions(plot))
     if sequence:
         axis.set_xticks([position for position, _ in sequence["ticks"]],
                         [label for _, label in sequence["ticks"]], fontsize=10)
         axis.set_xlim(sequence["limits"])
+    elif 'x_ticks' in plot:
+        ticks = plot['x_ticks']
+        axis.set_xticks(ticks, plot.get('x_tick_labels', [str(tick) for tick in ticks]), fontsize=10)
     lines, labels = [], []
     for target in (axis, *second_axes.values()):
         handles, names = target.get_legend_handles_labels()
@@ -268,12 +285,18 @@ def plot_figure(plot):
     if sequence is not None and 'captions' in sequence:
         from .excel_export import footer_margin
         bottom = footer_margin(sequence['captions'])
-    figure.subplots_adjust(left=2.0 / width, right=1 - (.7 + .9 * len(second_axes)) / width,
-                           bottom=bottom / PANEL_HEIGHT_CM,
-                           top=min(.79, 1 - (1.1 + .5 * legend_rows) / PANEL_HEIGHT_CM) if not plot.get("notes") else .70)
-    if sequence is not None and plot.get('dies'):
+    right_margin = .7 + .9 * len(second_axes)
+    if custom_width:
+        right_margin = min(right_margin, width / 2)
+    figure.subplots_adjust(left=2.0 / width, right=1 - right_margin / width,
+                           bottom=bottom / height,
+                           top=min(.79, 1 - (1.1 + .5 * legend_rows) / height) if not plot.get("notes") else .70)
+    if sequence is not None and (plot.get('dies') or plot.get('show_all_x_ticks')):
         from .excel_export import draw_sequence_axis
-        draw_sequence_axis(axis, sequence, plot['dies'])
+        if plot.get('show_all_x_ticks'):
+            draw_sequence_axis(axis, sequence, plot['x_tick_labels'], show_all_ticks=True, axis_title=plot['x'])
+        else:
+            draw_sequence_axis(axis, sequence, plot['dies'])
     set_export_font(figure)
     return figure
 
@@ -285,7 +308,13 @@ def _plotted_positions(plot):
                            for data in (series['data'] for series in plot['series'])])
 
 
-def append_report(book, used, report, *, native=True, images=None, prefix=""):
+def resize_report_trend(plot, width_cm):
+    if width_cm is not None and plot['sheet'] == 'Trend':
+        return dict(plot, width_cm=width_cm)
+    return plot
+
+
+def append_report(book, used, report, *, native=True, images=None, prefix="", trend_width_cm=None):
     """Add one window's detached tables, native charts or Matplotlib pictures."""
     suffix = report["suffix"]
     def create(title):
@@ -300,12 +329,13 @@ def append_report(book, used, report, *, native=True, images=None, prefix=""):
         write_fullmap(create("FullMap"), report["frames"]["Data"], report["fullmap_parameters"],
                       native=native, images=images, plot_labels=report.get("plot_labels"), pictures=report["pictures"],
                       include_trends=report.get('include_fullmap_trends', True),
-                      picture_shapes=report.get('picture_shapes', {}))
+                      picture_shapes=report.get('picture_shapes', {}), trend_width_cm=trend_width_cm)
         return
     for title, frame in report["frames"].items():
         _write_frame(create(title), frame)
     sheets, cursors = {}, {}
     for plot in report["plots"]:
+        plot = resize_report_trend(plot, trend_width_cm)
         title = plot["sheet"]
         if title not in sheets:
             sheets[title], cursors[title] = create(title), 1
@@ -315,7 +345,8 @@ def append_report(book, used, report, *, native=True, images=None, prefix=""):
         chart = BarChart() if plot.get("kind") == "bar" else ScatterChart()
         chart.title, chart.x_axis.title, chart.y_axis.title = plot["title"], plot["x"], plot["y"]
         y_limits = plot.get("y_limits")
-        chart.width, chart.height = (MATCH_WIDTH_CM if title == "Correlation" else TREND_WIDTH_CM), PANEL_HEIGHT_CM
+        default_width = MATCH_WIDTH_CM if title == 'Correlation' else TREND_WIDTH_CM
+        chart.width, chart.height = plot.get('width_cm', default_width), PANEL_HEIGHT_CM
         row = start + 3
         secondary_axes = {}
         values_by_chart = {}
@@ -377,13 +408,18 @@ def append_report(book, used, report, *, native=True, images=None, prefix=""):
         if native:
             if secondary_axes:
                 from openpyxl.utils import get_column_letter
+                column = 8
                 for index, (unit, second) in enumerate(secondary_axes.items()):
                     panel = deepcopy(chart)
                     second.x_axis = deepcopy(panel.x_axis)
                     if len(secondary_axes) > 1:
                         panel.title = f"{plot['title']} / {unit}"
                     panel += second
-                    sheet.add_chart(panel, f"{get_column_letter(8 + index * 18)}{start}")
+                    sheet.add_chart(panel, f"{get_column_letter(column)}{start}")
+                    if index + 1 < len(secondary_axes):
+                        from .excel_export import _next_plot_column
+                        column = (_next_plot_column(sheet, column, panel.width * 96 / 2.54)
+                                  if 'width_cm' in plot else column + 18)
             else:
                 sheet.add_chart(chart, f"H{start}")
         else:

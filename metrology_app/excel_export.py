@@ -1,16 +1,10 @@
-"""Excel export: source tables, numeric plot areas and native Excel charts.
-
-Charts are written straight into the workbook (no desktop Excel, no COM): every
-series points at the numeric plot area next to its parameter block, so the file
-opens with ordinary, movable Excel charts that follow cell edits. Fitted Cards
-stay the software result. Native Match trendlines independently refit the
-visible measurements when their cells are edited in Excel.
-"""
+"""Excel reports with editable measurement blocks and sheet-local chart ranges."""
 from pathlib import Path
 from io import BytesIO
 from copy import copy
 from math import ceil
 import os
+import re
 import tempfile
 
 import numpy as np
@@ -22,6 +16,7 @@ from openpyxl.chart.data_source import (AxDataSource, StrRef, StrData, MultiLeve
                                         MultiLevelStrData, Level, StrVal, NumData, NumVal,
                                         NumDataSource, NumRef)
 from openpyxl.chart.axis import ChartLines
+from openpyxl.comments import Comment
 from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.drawing.line import LineProperties
 from openpyxl.styles import Alignment, Font, NamedStyle, PatternFill
@@ -30,7 +25,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import quote_sheetname
 from openpyxl.drawing.image import Image
 from openpyxl.chart.text import RichText
-from openpyxl.chart.series import XYSeries, Series as SeriesObject, SeriesLabel
+from openpyxl.chart.series import Series as SeriesObject, SeriesLabel, XYSeries
 from openpyxl.chart.trendline import Trendline, TrendlineLabel
 from openpyxl.drawing.text import CharacterProperties, Font as DrawingFont, Paragraph, ParagraphProperties
 
@@ -39,17 +34,16 @@ from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE
 MAX_TITLE = 31
 _INVALID_TITLE = set('[]:*?/\\')
 BLOCK_MIN_ROWS = 30
-INFO_LABELS = (
-    "Parameter", "Reference column", "Raw column", "Slope", "Intercept", "R²",
-    "Valid pairs", "Bias limit", "Unit", "Card source", "Stage", "Scope", "Rows",
-    "Fit",
-)
-SLOPE_OFFSET = INFO_LABELS.index("Slope")
-INTERCEPT_OFFSET = INFO_LABELS.index("Intercept")
 EXPORT_FONT = "Times New Roman"
+EXCEL_SCREEN_DPI = 96
 PLOT_COLORS = ("5B9BD5", "ED7D31", "70AD47", "A879C2", "DD5965", "4FADB5")
 PANEL_HEIGHT_CM = 11
+PARAMETER_PLOT_TOP = .81
 MATCH_WIDTH_CM = 15
+RSQ_WIDTH_CM = MATCH_WIDTH_CM + 3
+RSQ_HEIGHT_CM = 12.
+RSQ_MATPLOTLIB_HEIGHT_CM = PANEL_HEIGHT_CM * 1.5
+RSQ_MAX_ROW_LABELS = 8
 TREND_WIDTH_CM = 25
 DYNAMIC_WIDTH_CM = 18
 CHART_HORIZONTAL_GAP_CM = 1.0
@@ -69,6 +63,44 @@ def _match_chart_margins(width_cm):
         min(MATCH_CHART_LEFT_MARGIN_CM, width_cm * .35),
         min(MATCH_CHART_RIGHT_MARGIN_CM, width_cm * .15),
     )
+
+
+def _trend_x_limits(positions, limits, plot_pixels, *, edge_pixels=10.):
+    """Fit the end markers inside the frame while keeping existing axis spacing."""
+    if not len(positions):
+        return limits
+    low, high = limits
+    edge_pixels = min(edge_pixels, plot_pixels / 8.)
+    margin = (high - low) * edge_pixels / max(1., plot_pixels - 2 * edge_pixels)
+    return min(low, float(positions[0]) - margin), max(high, float(positions[-1]) + margin)
+
+
+def native_match_x_limits(count, width_cm):
+    pixels = (width_cm - sum(_match_chart_margins(width_cm))) * EXCEL_SCREEN_DPI / 2.54
+    category_limits = (.5, count + .5)
+    # Six pixels accommodate the native marker on a category axis. Use a
+    # numeric axis with the usual ten-pixel margin if the half slot is tighter.
+    if pixels >= 12 * count:
+        return category_limits
+    return _trend_x_limits(range(1, count + 1), category_limits, pixels)
+
+
+def native_match_tick_indices(count, width_cm, limits, *, multi_level=False):
+    if limits != (.5, count + .5):
+        tick_count = min(count, max(2, int(width_cm * EXCEL_SCREEN_DPI / 2.54 / 48)))
+        return np.linspace(0, count - 1, tick_count).round().astype(int)
+    if multi_level and count > 18:
+        return np.linspace(0, count - 1, 18).round().astype(int)
+    return range(0, count, 1 if multi_level else max(1, int(np.ceil(count / 18))))
+
+
+def captions_with_x_limits(captions, count, limits):
+    """Keep chart captions and dividers aligned when the ordinal scale is padded."""
+    lower, upper = limits
+    return [dict(item, plot_divider=item['start'] > 0,
+                 **{key: (.5 + count * item[key] - lower) / (upper - lower)
+                         for key in ('start', 'end', 'center')})
+            for item in captions]
 
 
 def _checkpoint(book, message=None):
@@ -197,7 +229,6 @@ def _equation_width(equation, chart_width):
     from matplotlib.font_manager import FontProperties
     # Excel General displays roughly four significant digits in its native
     # trendline equation. Measure that label, not the software Card's precision.
-    import re
     text = re.sub(r'\d+(?:\.\d+)?(?:e[+-]?\d+)?',
                   lambda match: format(float(match.group()), '.4g'), equation, flags=re.I)
     renderer = RendererAgg(1, 1, 96)
@@ -396,13 +427,23 @@ def sequence_layout(labels, *, name="Wafer", cache=None):
 
 def native_categories(sheet, first, last, identities):
     """Ordinary local multi-level categories, editable with Excel range handles."""
+    source = str(Reference(sheet, min_col=identities[0][0], max_col=identities[-1][0],
+                           min_row=first, max_row=last))
+    if len(identities) == 1:
+        values = identities[0][1]
+        return AxDataSource(strRef=StrRef(f=source, strCache=StrData(
+            ptCount=len(values), pt=[StrVal(idx=index, v=str(value)) for index, value in enumerate(values)])))
     levels = []
     for column, values in reversed(identities):
-        points = [StrVal(idx=index, v=str(value)) for index, value in enumerate(values)
-                  if index == 0 or (len(identities) > 1 and column == identities[-1][0]) or value != values[index - 1]]
+        if column == identities[-1][0]:
+            points = [StrVal(idx=index, v=str(value)) for index, value in enumerate(values)]
+        else:
+            points = [StrVal(idx=index, v=str(cell.value)) for index in range(last - first + 1)
+                      if (cell := sheet._cells.get((first + index, column))) is not None
+                      and cell.value not in (None, '')]
         levels.append(Level(pt=points))
     return AxDataSource(multiLvlStrRef=MultiLevelStrRef(
-        f=str(Reference(sheet, min_col=identities[0][0], max_col=identities[-1][0], min_row=first, max_row=last)),
+        f=source,
         # ptCount is optional in OOXML; openpyxl 3.1 cannot serialize its
         # plain-integer descriptor here. The complete inner level sets depth.
         multiLvlStrCache=MultiLevelStrData(lvl=levels)))
@@ -415,7 +456,8 @@ def identity_captions(sheet, first, labels, keys, column, *, limit=6, role='wafe
     shown = (set(np.linspace(0, len(spans) - 1, limit).round().astype(int))
              if limit is not None and len(spans) > limit else set(range(len(spans))))
     return [{'text': str(labels[start]),
-             'source': f'{quote_sheetname(sheet.title)}!${get_column_letter(column)}${first + start}',
+             'source': (f'{quote_sheetname(sheet.title)}!${get_column_letter(column)}${first + start}'
+                        if sheet is not None else ''),
              'start': start / count, 'end': (end + 1) / count,
              'center': (start + end + 1) / (2 * count),
              'role': role, 'level': level, 'show': index in shown}
@@ -459,7 +501,7 @@ def _tight_span_widths(counts, labels, measure):
     return np.maximum(minimums, base * counts)
 
 
-def sequence_export_layout(data, *, mode, captions=()):
+def sequence_export_layout(data, *, mode, captions=(), width_cm=None):
     """Tight Group/Wafer export geometry, with no artificial maximum width.
 
     Group mode handles mixed Show wafer choices independently: hidden-wafer
@@ -580,7 +622,8 @@ def sequence_export_layout(data, *, mode, captions=()):
             display = float(np.interp(source, source_edges, display_edges)) / total_width
             mapped[field] = display
         remapped.append(mapped)
-    width_cm = (total_width + 110) * 2.54 / 96
+    if width_cm is None:
+        width_cm = (total_width + 110) * 2.54 / 96
     plot_pixels = max(1., width_cm * 96 / 2.54 - 110)
     # Sample inside each Group/Wafer span instead of stepping through the
     # concatenated rows. A global step skips whole wafers and produces labels
@@ -614,74 +657,20 @@ def sequence_export_layout(data, *, mode, captions=()):
     return dict(layout)
 
 
-def _native_die_axis_eligible(data, layout, mode):
-    """Use native categories only when their centres preserve all geometry."""
-    count = len(data)
-    if not count or 'Die Seq' not in data:
-        return False
-    if mode == 'group':
-        shown = data.get('Show wafer', pd.Series([False] * count)).fillna(False).astype(bool).tolist()
-        groups = data.get('Group', pd.Series([''] * count)).astype(str).tolist()
-        expanded = [any(shown[first:last + 1])
-                    for first, last, _key in _label_spans(groups, limit=None)]
-        if any(expanded) and not all(expanded):
-            return False
-    x = np.asarray(layout['x'], dtype=float)
-    limits = np.asarray(layout['limits'], dtype=float)
-    if (x.shape != (count,) or limits.shape != (2,)
-            or not np.isfinite(x).all() or not np.isfinite(limits).all()
-            or limits[1] <= limits[0]):
-        return False
-    span = limits[1] - limits[0]
-    if not np.allclose((x - limits[0]) / span,
-                       (np.arange(count) + .5) / count, rtol=0, atol=1e-12):
-        return False
-    # Boundary/caption equivalence is independent of point equivalence when
-    # spans contain a single observation or labels impose a minimum width.
-    if not np.allclose((np.asarray(layout['display']) - limits[0]) / span,
-                       np.asarray(layout['source']) / count, rtol=0, atol=1e-12):
-        return False
-    captions, originals = layout.get('captions', ()), layout.get('native_captions', ())
-    if len(captions) != len(originals):
-        return False
-    return all(np.allclose([caption[field] for field in ('start', 'end', 'center')],
-                           [original[field] for field in ('start', 'end', 'center')],
-                           rtol=0, atol=1e-12)
-               for caption, original in zip(captions, originals))
-
-
-def _native_identity_categories(helper, helper_row, layout, *, start=0):
-    """Cell-bound numeric x values shared by data, captions and dividers."""
-    values = np.asarray(layout["x"], dtype=float)
-    for offset, value in enumerate(values):
-        helper.cell(
-            row=helper_row + start + offset, column=3,
-            value=float(value))
-    last = helper_row + start + len(values) - 1
-    return AxDataSource(numRef=NumRef(
-        f=str(Reference(
-            helper, min_col=3, min_row=helper_row + start,
-            max_row=last)),
-        numCache=NumData(
-            formatCode="General", ptCount=len(values),
-            pt=[NumVal(idx=index, v=float(value))
-                for index, value in enumerate(values)])))
-
-
 def parameter_footer(sheet, first, data, columns, mode):
     """One wafer strip and, when grouped, a separate outer Group strip."""
-    grouped = mode == 'group' and 'Group' in columns
+    grouped = mode == 'group' and 'Group' in (data if sheet is None else columns)
     groups = data['Group'].tolist() if grouped else [''] * len(data)
     keys = list(zip(groups, data['Wafer key']))
     wafers = identity_captions(
-        sheet, first, data['Wafer'].tolist(), keys, columns['Wafer'], limit=None)
+        sheet, first, data['Wafer'].tolist(), keys, columns.get('Wafer'), limit=None)
     if grouped:
         show = data.get('Show wafer', pd.Series([False] * len(data))).tolist()
         wafers = [item for item in wafers if show[round(item['start'] * len(data))]]
         labels = data.get('Group label', data.get('Group caption',
                         data['Group'])).tolist()
         return wafers + identity_captions(
-            sheet, first, labels, groups, columns['Group'],
+            sheet, first, labels, groups, columns.get('Group'),
             limit=None, role='group', level=int(bool(wafers)))
     return wafers
 
@@ -699,13 +688,22 @@ def footer_margin(captions):
     return 1.6 + .5 * (lines + max(0, len(levels) - 1))
 
 
-def draw_sequence_axis(axis, sequence, dies=(), *, boundary_gap=0.0):
+def parameter_plot_bottom_cm(sequence):
+    if 'captions' in sequence:
+        return footer_margin(sequence['captions'])
+    tick_lines = max((len(label.splitlines()) for _, label in sequence['ticks']), default=1)
+    group_lines = max((len(label.splitlines()) for _, label in sequence.get('group_ticks', ())), default=0)
+    return .8 + .45 * tick_lines + .9 + .45 * group_lines
+
+
+def draw_sequence_axis(axis, sequence, dies=(), *, boundary_gap=0.0, show_all_ticks=False, axis_title='Die Seq'):
     """The WKB hierarchy: real Die Seq ticks, then one caption per span."""
     from matplotlib.font_manager import FontProperties
     from matplotlib.backends.backend_agg import RendererAgg
     from .plotting.sequence_axis import fit_tick_labels
     selected = sequence['ticks']
-    axis.set_xlim(sequence['limits'])
+    limits = _trend_x_limits(sequence['x'], sequence['limits'], axis.bbox.width * 96 / axis.figure.dpi)
+    axis.set_xlim(limits)
     if not len(dies):
         axis.set_xticks([x for x, _ in selected], [label for _, label in selected], fontsize=10)
         axis.set_xlabel(sequence['name'], fontsize=12, labelpad=8)
@@ -713,10 +711,11 @@ def draw_sequence_axis(axis, sequence, dies=(), *, boundary_gap=0.0):
     font = FontProperties(family=EXPORT_FONT, size=10)
     renderer = RendererAgg(1, 1, axis.figure.dpi)
     measure = lambda text: renderer.get_text_width_height_descent(str(text), font, False)[0]
-    ticks = fit_tick_labels(list(zip(sequence['x'], map(str, dies))), sequence['limits'],
-                            axis.bbox.width, measure)
+    ticks = list(zip(sequence['x'], map(str, dies)))
+    if not show_all_ticks:
+        ticks = fit_tick_labels(ticks, limits, axis.bbox.width, measure)
     axis.set_xticks([x for x, _ in ticks], [label for _, label in ticks], fontsize=10)
-    axis.set_xlabel('Die Seq', fontsize=12, labelpad=6)
+    axis.set_xlabel(axis_title, fontsize=12, labelpad=6)
     if sequence.get('mode') == 'die':
         return
     if 'captions' in sequence:
@@ -794,16 +793,38 @@ def _next_plot_column(sheet, column, pixels):
     return column
 
 
-def _original_value(original, column, source_row):
-    source = f"'{original.title}'!${column}${int(source_row) + 2}"
+def _original_reference(original, column, source_row):
+    return f"{quote_sheetname(original.title)}!${column}${int(source_row) + 2}"
+
+
+def _prepare_numeric_source(cell, number):
+    """Make a mapped source directly usable by Excel's numeric functions."""
+    literal = cell.value
+    if literal in (None, ''):
+        # Excel treats direct references to empty cells as zero.
+        cell.value = '=""'
+    elif isinstance(literal, bool) and np.isfinite(number):
+        cell.value = int(literal)
+    elif isinstance(literal, str) and np.isfinite(number):
+        cell.value = float(number)
+        ordinary = re.fullmatch(r'-?(?:0|[1-9][0-9]*)(?:\.([0-9]{1,15}))?', literal)
+        decimals = len(ordinary.group(1) or '') if ordinary else 0
+        digits = literal.replace('.', '').strip('-0')
+        if ordinary and len(digits) <= 15 and f'{number:.{decimals}f}' == literal:
+            cell.number_format = '0' + ('.' + '0' * decimals if decimals else '')
+        else:
+            cell.comment = Comment(literal, 'Raw Data')
+
+
+def _numeric_reference(source):
     return f'=IF({source}="",NA(),IFERROR({source}*1,NA()))'
 
 
 def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
-                           card_source, scope, stage, *, native=True, images=None, show_percent=False, reference_label="REF", original=None, wafer_only=False, axis_mode=None, panel_widths=None,
+                           scope, stage, *, native=True, images=None, show_percent=False, reference_label="REF", original=None, wafer_only=False, axis_mode=None, panel_widths=None, trend_width_cm=None,
                            start_column=1, chart_row=None, chart_column=None,
                            chart_index=0, chart_top_cm=None):
-    """Compact visible measurements; chart labels/fit provenance stay internal."""
+    """Write a visible, self-contained measurement and regression block."""
     _checkpoint(worksheet.parent, f'{stage}: {scope} — {parameter}')
     reference = data["Reference"].to_numpy(float)
     raw = data["Raw"].to_numpy(float)
@@ -817,36 +838,28 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
         equation = f"y = {slope:.6g}x {sign} {abs(intercept):.6g}"
         if card is not None and np.isfinite(card.r_squared):
             equation += f" · R² = {card.r_squared:.6g}"
-    facts = (
-        parameter,
-        "" if mapping is None else mapping.reference_column,
-        parameter if mapping is None else mapping.raw_column,
-        slope,
-        intercept,
-        None if card is None or not np.isfinite(card.r_squared) else float(card.r_squared),
-        None if card is None else int(card.valid_pairs),
-        "" if mapping is None or mapping.bias_limit is None else float(mapping.bias_limit),
-        "" if mapping is None else mapping.effective_unit,
-        card_source,
-        stage,
-        scope,
-        count,
-        equation,
-    )
-    helper = worksheet.parent["_Plot data"]
-    helper_row = helper.max_row + 3
-    for column, text in enumerate(("Source row", "Axis label", "Plot X", "Fit Y"), 1):
-        helper.cell(row=helper_row - 1, column=column, value=text)
-    for offset, (label, value) in enumerate(zip(INFO_LABELS, facts)):
-        helper.cell(row=helper_row + offset, column=10, value=label)
-        helper.cell(row=helper_row + offset, column=11, value=_value(value))
-    slope_cell = f"'{helper.title}'!$K${helper_row + SLOPE_OFFSET}"
-    intercept_cell = f"'{helper.title}'!$K${helper_row + INTERCEPT_OFFSET}"
     final = stage.lower() == "final"
     fit = slope is not None and intercept is not None
-    identities = (["Group"] if "Group label" in data else []) + ["Wafer", "Die Seq"]
-    headers = identities + ["PMISH"] + ([] if final else ["PMISH+Card"]) + [reference_label, "Bias", "Bias %"]
+    expanded_group = axis_mode == 'group' and bool(data['Show wafer'].any())
+    group_only = axis_mode == 'group' and not expanded_group
+    identities = (["Group", "Die Seq", "Wafer"] if group_only else
+                  (["Group"] if "Group label" in data else []) + ["Wafer", "Die Seq"])
+    first_row = row + 3
+    if axis_mode == 'die':
+        layout = original_trend_layout(data, panel_widths=panel_widths, width_cm=trend_width_cm)
+    else:
+        captions = parameter_footer(None, first_row, data, {}, axis_mode)
+        layout = sequence_export_layout(data, mode=axis_mode, captions=captions, width_cm=trend_width_cm)
+        layout['mode'] = axis_mode
+    limits = native_match_x_limits(count, layout['native_width']) if native and count else None
+    dense = limits is not None and limits != (.5, count + .5)
+    measures = ['PMISH'] + ([] if final else ['PMISH+Card']) + [reference_label, 'Bias', 'Bias %']
+    headers = identities + measures
+    if dense:
+        headers.insert(headers.index('Die Seq') + 1, 'Row No')
+        measures.append('Row No')
     columns = {name: index for index, name in enumerate(headers, start_column)}
+    measure_columns = [columns[name] for name in measures]
     if (chart_row is None and count and worksheet.title.startswith('Match Original (')
             and worksheet.sheet_view.pane.topLeftCell.startswith('A')):
         first_plot = f'A{row}'
@@ -854,14 +867,16 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
         worksheet.sheet_view.pane.topLeftCell = first_plot
         worksheet.sheet_view.selection[-1].activeCell = first_plot
         worksheet.sheet_view.selection[-1].sqref = first_plot
-    worksheet.merge_cells(start_row=row, start_column=start_column,
-                          end_row=row, end_column=start_column + len(headers) - 1)
-    title = worksheet.cell(row=row, column=start_column, value=parameter)
+    title_row = row + 1
+    worksheet.merge_cells(start_row=title_row, start_column=start_column,
+                          end_row=title_row, end_column=start_column + len(headers) - 1)
+    title = worksheet.cell(row=title_row, column=start_column, value=parameter)
     title.font = Font(name=EXPORT_FONT, size=14, bold=True)
     title.alignment = Alignment(horizontal="center", vertical="center")
-    worksheet.row_dimensions[row].height = 22
-    worksheet.row_dimensions[row + 1].height = 20
-    header_row = row + 1
+    header_row = title_row + 1
+    worksheet.row_dimensions[row].height = 18
+    worksheet.row_dimensions[title_row].height = 22
+    worksheet.row_dimensions[header_row].height = 20
     for column, text in enumerate(headers, start=start_column):
         cell = worksheet.cell(row=header_row, column=column, value=text)
         cell.font = Font(bold=True)
@@ -870,12 +885,21 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
         letter = get_column_letter(column)
         worksheet.column_dimensions[letter].width = max(worksheet.column_dimensions[letter].width,
                                                         30 if text == "Wafer" else 16 if text == "Group" else 14)
-    first_row = header_row + 1
-    primary_labels = data["Wafer"] if wafer_only else data.get("Group label", data.get("Wafer", data.get("Label", pd.Series([""] * count))))
-    axis_labels = {(start + end) // 2: label for start, end, label in _label_spans(primary_labels, limit=None)}
+    last_row = first_row + count - 1
+    pmish_column = get_column_letter(columns['PMISH'])
+    ref_column = get_column_letter(columns[reference_label])
+    for offset, function in enumerate(('SLOPE', 'INTERCEPT', 'RSQ')):
+        column = start_column + offset * 2
+        worksheet.cell(row, column, function.title() if function != 'RSQ' else 'RSQ').font = Font(bold=True)
+        if count:
+            worksheet.cell(row, column + 1,
+                           f'={function}({ref_column}{first_row}:{ref_column}{last_row},'
+                           f'{pmish_column}{first_row}:{pmish_column}{last_row})')
+    slope_cell = f'${get_column_letter(start_column + 1)}${row}'
+    intercept_cell = f'${get_column_letter(start_column + 3)}${row}'
     source_column = (next(cell.column_letter for cell in original[1]
                          if cell.column >= getattr(original, '_source_start_column', 1) and cell.value == mapping.raw_column)
-                     if original is not None and mapping is not None else None)
+                     if original is worksheet and mapping is not None else None)
     # Register common styles once. Rebuilding and hashing an Alignment for
     # every measurement cell dominated large reports; NamedStyle copies keep
     # later merged-caption edits isolated from the numeric cells.
@@ -913,19 +937,31 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                 cell.data_type = "s"
                 cell._style = copy(label_style)
         worksheet.row_dimensions[target].height = 15
-        raw_cell = f"{get_column_letter(columns['PMISH'])}{target}"
-        raw_value = _value(raw[index])
+        numeric_cell = f"{pmish_column}{target}"
+        raw_value = _value(raw[index]) if np.isfinite(raw[index]) else '=""'
+        row_key = parameter, int(source_rows[index])
+        if original is worksheet:
+            if not hasattr(original, '_pmish_cells'):
+                original._pmish_cells = {}
+            original._pmish_cells[row_key] = f'${pmish_column}${target}'
         if source_column is not None:
-            raw_value = _original_value(original, source_column, source_rows[index])
+            source_cell = original[f'{source_column}{int(source_rows[index]) + 2}']
+            _prepare_numeric_source(source_cell, raw[index])
+            source = _original_reference(original, source_column, source_rows[index])
+            raw_value = f'={source}'
+        elif original is not None and row_key in getattr(original, '_pmish_cells', {}):
+            raw_value = f'={quote_sheetname(original.title)}!{original._pmish_cells[row_key]}'
         worksheet.cell(row=target, column=columns["PMISH"], value=raw_value)
+        if dense:
+            worksheet.cell(row=target, column=columns['Row No'], value=index + 1)
         # Final Raw Data is already the accepted post-Card source. Applying
         # the fitted Card here a second time would disagree with the software.
         if not final:
             worksheet.cell(row=target, column=columns["PMISH+Card"],
-                           value=f'=IF(ISNUMBER({raw_cell}),{slope_cell}*{raw_cell}+{intercept_cell},NA())' if fit else None)
-        evaluated_cell = f"{get_column_letter(columns['PMISH' if final else 'PMISH+Card'])}{target}"
+                           value=f'={slope_cell}*{numeric_cell}+{intercept_cell}')
+        evaluated_cell = numeric_cell if final else f"{get_column_letter(columns['PMISH+Card'])}{target}"
         ref_cell = f"{get_column_letter(columns[reference_label])}{target}"
-        reference_value = _value(reference[index])
+        reference_value = _value(reference[index]) if np.isfinite(reference[index]) else '=""'
         if original is worksheet:
             if not hasattr(original, '_reference_cells'):
                 original._reference_cells = {}
@@ -934,19 +970,15 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
             source = getattr(original, '_reference_cells', {}).get((parameter, int(source_rows[index])))
             if source is not None:
                 source = f'{quote_sheetname(original.title)}!{source}'
-                reference_value = f'=IF(ISNUMBER({source}),{source},NA())'
+                reference_value = f'={source}'
         worksheet.cell(row=target, column=columns[reference_label], value=reference_value)
         worksheet.cell(row=target, column=columns["Bias"],
-                       value=f'=IF(AND(ISNUMBER({evaluated_cell}),ISNUMBER({ref_cell})),{evaluated_cell}-{ref_cell},NA())')
+                       value=f'={evaluated_cell}-{ref_cell}')
+        bias_cell = f"{get_column_letter(columns['Bias'])}{target}"
         worksheet.cell(row=target, column=columns["Bias %"],
-                       value=(f'=IF(AND(ISNUMBER({evaluated_cell}),ISNUMBER({ref_cell})),'
-                              f'IF({ref_cell}=0,NA(),({evaluated_cell}-{ref_cell})/{ref_cell}*100),NA())'))
-        for column in range(start_column + len(identities), start_column + len(headers)):
+                       value=f'={bias_cell}/{ref_cell}*100')
+        for column in measure_columns:
             worksheet.cell(row=target, column=column)._style = copy(value_style)
-        source_row = source_rows[index]
-        helper.cell(row=helper_row + index, column=1, value=int(source_row) + 1)
-        cell = helper.cell(row=helper_row + index, column=2, value=axis_labels.get(index, ""))
-        cell.data_type = "s"
     # Merge only the derived presentation column. A hidden Lot/PAD caption must
     # never merge different measurement identities, or cross a Group boundary.
     for start, end, _key in wafer_spans:
@@ -971,73 +1003,20 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
     percentages = np.full(count, np.nan)
     np.divide((evaluated_values - reference) * 100, reference, out=percentages,
               where=np.isfinite(reference) & (reference != 0))
-    if not hasattr(worksheet.parent, '_export_layouts'):
-        worksheet.parent._export_layouts = {}
-    layout_cache = worksheet.parent._export_layouts
-    layouts = [sequence_layout(primary_labels, name="Group" if "Group label" in data and not wafer_only else "Wafer", cache=layout_cache)]
-    if "Group label" in data and not wafer_only:
-        labels = [f"{group}\n{wafer}" for group, wafer in zip(data["Group label"], data["Wafer"])]
-        detail = sequence_layout(labels, cache=layout_cache)
-        detail['ticks'] = [(position, label.split('\n', 1)[1]) for position, label in detail['ticks']]
-        detail['group_ticks'] = [(float(np.interp((start + end + 2) / 2, detail['source'], detail['display'])), label)
-                                 for start, end, label in _label_spans(data['Group label'], limit=None)]
-        layouts.append(detail)
-    for layout in layouts:
-        layout['boundaries'] = [float(np.interp(start + .5, layout['source'], layout['display']))
-                                 for start, _end, _label in _label_spans(primary_labels if layout['name'] == 'Group'
-                                     else list(zip(data.get('Group label', [''] * count), data['Wafer key'])), limit=None)[1:]]
-    if axis_mode == 'die':
-        layouts = [report_sequence_layout(data['Die Seq'].tolist(), name='Die')]
-        layouts[0]['ticks'] = []
-        layouts[0]['mode'] = 'die'
-    elif axis_mode == 'group':
-        layouts = [layouts[0]]
-        layouts[0]['mode'] = 'group'
-    elif axis_mode == 'wafer':
-        layouts = [layouts[0]]
-        layouts[0]['mode'] = 'wafer'
-    if panel_widths is not None:
-        for layout in layouts:
-            layout['native_width'] = max(layout['native_width'], panel_widths[0])
-            layout['width'] = max(layout['width'], panel_widths[1])
-    if axis_mode in ('group', 'wafer'):
-        captions = parameter_footer(worksheet, first_row, data, columns, axis_mode)
-        layout = sequence_export_layout(data, mode=axis_mode, captions=captions)
-        layout['mode'] = axis_mode
-        layouts = [layout]
-    panel_rows = max(
-        1, len(layouts) * (2 + int(bool(show_percent))))
-    category_columns = [(columns["Group"], data["Group label"].tolist())] if "Group" in columns and not wafer_only else None
-    detailed_columns = ([(columns["Group"], data["Group label"].tolist())] if "Group" in columns and not wafer_only else []) + [
-        (columns["Wafer"], data["Wafer"].tolist()), (columns["Die Seq"], data["Die Seq"].tolist())]
-    for layout in layouts:
-        if axis_mode in ('group', 'wafer') and count:
-            layout['native_die_axis'] = native and _native_die_axis_eligible(data, layout, axis_mode)
-            # Keep source/helper cells identical across native and Matplotlib
-            # reports, even if the native chart no longer needs numeric X.
-            categories = _native_identity_categories(helper, helper_row, layout)
-            if native and not layout['native_die_axis']:
-                layout['categories'] = categories
-    if native:
-        for index, layout in enumerate(layouts):
-            categories = (
-                category_columns if index == 0 and category_columns
-                else detailed_columns)
-            if axis_mode == 'group' and category_columns:
-                categories = category_columns + [
-                    (columns['Die Seq'], data['Die Seq'].tolist())]
-            if axis_mode == 'die' or layout.get('native_die_axis'):
-                layout['categories'] = AxDataSource(strRef=StrRef(
-                    f=str(Reference(
-                        worksheet, min_col=columns['Die Seq'],
-                        min_row=first_row, max_row=last_row)),
-                    strCache=StrData(
-                        ptCount=count,
-                        pt=[StrVal(idx=i, v=str(value))
-                            for i, value in enumerate(data['Die Seq'])])))
-            elif axis_mode not in ('group', 'wafer'):
-                layout["categories"] = native_categories(
-                    worksheet, first_row, last_row, categories)
+    layouts = [layout]
+    panel_rows = 2 + int(bool(show_percent))
+    if native and count:
+        if axis_mode != 'die':
+            layout['native_captions'] = parameter_footer(worksheet, first_row, data, columns, axis_mode)
+        captions = []
+        if axis_mode == 'group':
+            captions.append((columns['Group'], identity_values['Group']))
+        if axis_mode == 'wafer' or expanded_group:
+            captions.append((columns['Wafer'], identity_values['Wafer']))
+        captions.append((columns['Die Seq'], identity_values['Die Seq']))
+        layout['native_limits'] = limits
+        if not dense:
+            layout['categories'] = native_categories(worksheet, first_row, last_row, captions)
     if count and native:
         chart_left = _column_left_cm(
             worksheet, chart_column if chart_column is not None else len(headers) + 2)
@@ -1049,7 +1028,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
         _add_charts(worksheet, row if chart_row is None else chart_row, first_row, last_row, parameter, fit, show_percent=show_percent,
                     raw=raw, reference=reference, evaluated=evaluated_values, equation=equation,
                     reference_label=reference_label, unit="" if mapping is None else mapping.effective_unit,
-                    columns=columns, helper=helper, helper_row=helper_row, final=final,
+                    columns=columns, final=final, die_labels=identity_values['Die Seq'],
                     layouts=layouts, anchor_column=chart_column,
                     chart_left_cm=chart_left, chart_top_cm=chart_top,
                     page_label="",
@@ -1087,12 +1066,12 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                 else float(mapping.bias_limit),
                 show_bias_limit=bool(mapping is not None and mapping.show_bias_limit),
                 position_cm=position)
-    return 1
+    return start_column + len(headers) + 1
 
 
 def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_percent=False,
-                raw, reference, evaluated, equation, reference_label, unit, columns, helper, helper_row,
-                final, layouts, anchor_column=None, chart_left_cm=None, chart_top_cm=None,
+                raw, reference, evaluated, equation, reference_label, unit, columns,
+                final, layouts, die_labels, anchor_column=None, chart_left_cm=None, chart_top_cm=None,
                 bias_limit=None, show_bias_limit=False, page_label=""):
     anchor = len(columns) + 2 if anchor_column is None else anchor_column
     left_cm = (_column_left_cm(worksheet, anchor)
@@ -1140,7 +1119,21 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
     percentages = np.full(len(reference), np.nan)
     np.divide((evaluated - reference) * 100, reference, out=percentages,
               where=np.isfinite(reference) & (reference != 0))
+    count = len(raw)
     for layout in layouts:
+        categories = layout.get('categories')
+        captions = layout.get('native_captions', layout.get('captions', ()))
+        x_values = None
+        if categories is None:
+            x_values = AxDataSource(numRef=NumRef(f=str(Reference(
+                worksheet, min_col=columns['Row No'], min_row=first_row, max_row=last_row))))
+            limits = layout['native_limits']
+            captions = captions_with_x_limits(captions, count, limits)
+            tick_indices = native_match_tick_indices(count, layout['native_width'], limits)
+            die_column = get_column_letter(columns['Die Seq'])
+            sheet_name = quote_sheetname(worksheet.title)
+            ticks = [(index + 1, str(die_labels[index]), f'{sheet_name}!${die_column}${first_row + index}')
+                     for index in tick_indices]
         panels = [("Trend", ("PMISH" if final else "PMISH+Card", reference_label), np.concatenate((evaluated, reference)), 3),
                   ("Bias", ("Bias",), evaluated - reference, 4)]
         if show_percent:
@@ -1148,17 +1141,19 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
         for panel, names, values, _baseline_column in panels:
             panel_top = top_cm + right_row * (
                 PANEL_HEIGHT_CM + CHART_VERTICAL_GAP_CM)
-            # Categories expose the local Die Seq range when positions and
-            # boundaries are affine. Other layouts retain the numeric X scale.
-            numeric_identity = getattr(
-                layout.get("categories"), "numRef", None) is not None
-            identity_overlay = layout.get('mode') in ('group', 'wafer')
-            chart = ScatterChart() if numeric_identity else LineChart()
-            if numeric_identity:
-                chart.scatterStyle = "lineMarker"
-            elif layout.get('native_die_axis'):
+            if x_values is None:
+                chart = LineChart()
                 chart.y_axis.crossBetween = 'between'
-            chart._identity_count = last_row - first_row + 1
+                chart.x_axis.title = 'Die Seq'
+                chart.x_axis.tickLblSkip = max(1, int(np.ceil(count / 18)))
+            else:
+                chart = ScatterChart()
+                chart.scatterStyle = 'lineMarker'
+                chart.x_axis.scaling.min, chart.x_axis.scaling.max = limits
+                chart._numeric_identity_axis = True
+                chart._identity_axis_ticks = ticks
+                chart._identity_axis_range = limits
+            chart._identity_count = count
             chart.title = (
                 f"{parameter} ({page_label})"
                 if panel == "Trend" and page_label
@@ -1166,58 +1161,20 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
                 parameter if panel == "Trend" else panel)
             chart.y_axis.title = parameter if panel == "Trend" else f"Bias ({unit})" if panel == "Bias" and unit and unit != "1" else panel
             chart.height, chart.width = PANEL_HEIGHT_CM, layout["native_width"]
-            chart._identity_captions = layout.get(
-                'captions', layout.get('native_captions'))
-            if numeric_identity:
-                chart._numeric_identity_axis = True
-                chart.x_axis.scaling.min, chart.x_axis.scaling.max = (
-                    layout["limits"])
-            if identity_overlay:
-                # Preserve existing sparse ticks/title and footer pixel layout
-                # even when the editable native X source becomes categorical.
-                chart._identity_axis_overlay = True
-                tick_indices = layout.get(
-                    "tick_indices", range(len(layout.get("ticks", ()))))
-                die_column = get_column_letter(columns['Die Seq'])
-                chart._identity_axis_ticks = [
-                    (
-                        float(position),
-                        str(label),
-                        f"{quote_sheetname(worksheet.title)}!"
-                        f"${die_column}${first_row + source_index}",
-                    )
-                    for (position, label), source_index
-                    in zip(layout.get("ticks", ()), tick_indices)
-                ]
-                chart._identity_axis_range = layout["limits"]
-            chart.x_axis.title = None
-            if isinstance(chart, LineChart):
-                chart.x_axis.tickLblSkip = max(
-                    1, int(np.ceil(len(raw) / 18)))
-            if (not identity_overlay and not numeric_identity
-                    and (layout.get('mode') == 'die'
-                         or layout.get('captions'))):
-                chart.x_axis.title = 'Die Seq'
-                if isinstance(chart, LineChart):
-                    chart.x_axis.tickLblSkip = max(
-                        1, int(np.ceil(len(raw) / 18)))
+            chart._identity_captions = captions
+            chart._identity_dividers_only = x_values is None
             if panel != "Trend":
                 chart.legend = None
             for name in names:
                 yvalues = Reference(
                     worksheet, min_col=columns[name],
                     min_row=first_row - 1, max_row=last_row)
-                if numeric_identity:
-                    xvalues = Reference(
-                        range_string=layout["categories"].numRef.f)
-                    chart.series.append(Series(
-                        yvalues, xvalues, title_from_data=True))
-                    chart.series[-1].xVal = layout["categories"]
+                series = Series(yvalues, title_from_data=True)
+                if x_values is None:
+                    series.cat = categories
                 else:
-                    chart.add_data(yvalues, titles_from_data=True)
-                    chart.series[-1].cat = layout["categories"]
-                if name == 'PMISH+Card':
-                    chart.series[-1].tx = SeriesLabel(v='PMISH')
+                    series = XYSeries(tx=series.tx, xVal=x_values, yVal=series.val)
+                chart.series.append(series)
                 if name == reference_label:
                     style_native_series(
                         chart.series[-1], 1, color="ED7D31",
@@ -1229,21 +1186,16 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
                         marker_size=TREND_MARKER_SIZE,
                         line_width=int(TREND_LINE_WIDTH * 12700))
             if panel == "Bias" and show_bias_limit and bias_limit is not None:
-                count = last_row - first_row + 1
+                values = np.r_[values, -bias_limit, bias_limit]
                 for label, value in (("Bias limit +", bias_limit), ("Bias limit -", -bias_limit)):
-                    limit_series = SeriesObject()
-                    limit_series.tx = SeriesLabel(v=label)
-                    limit_series.val = NumDataSource(numLit=NumData(
+                    limit_values = NumDataSource(numLit=NumData(
                         formatCode="General", ptCount=count,
                         pt=[NumVal(idx=index, v=value) for index in range(count)]))
-                    if numeric_identity:
-                        numeric_limit = XYSeries()
-                        numeric_limit.tx = limit_series.tx
-                        numeric_limit.yVal = limit_series.val
-                        numeric_limit.xVal = layout["categories"]
-                        limit_series = numeric_limit
+                    title = SeriesLabel(v=label)
+                    if x_values is None:
+                        limit_series = SeriesObject(tx=title, val=limit_values, cat=categories)
                     else:
-                        limit_series.cat = layout["categories"]
+                        limit_series = XYSeries(tx=title, xVal=x_values, yVal=limit_values)
                     limit_series.marker = Marker(symbol=None)
                     limit_series.graphicalProperties.line = LineProperties(
                         solidFill="DC2626", w=19050, prstDash="dash")
@@ -1309,117 +1261,118 @@ def _parameter_data(result, parameter, key="all", labels=None, *, order="group")
     return data
 
 
-def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, images=None, plot_labels=None, raw=None):
+def original_trend_layout(data, *, panel_widths=None, width_cm=None):
+    layout = report_sequence_layout(data['Die Seq'].tolist(), name='Die')
+    layout['ticks'] = []
+    layout['mode'] = 'die'
+    if width_cm is not None:
+        layout['native_width'] = layout['width'] = width_cm
+    elif panel_widths is not None:
+        layout['native_width'] = max(layout['native_width'], panel_widths[0])
+        layout['width'] = max(layout['width'], panel_widths[1])
+    return layout
+
+
+def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, images=None, plot_labels=None, raw=None, trend_width_cm=None, bias_percent=None):
     """Original measurements and plots together, plus Wafer and Group views."""
     stage = result.result_mode.title()
     suffix = stage_suffix(stage)
+    show_percent = 'percent' in workbook.bias_views if bias_percent is None else bias_percent
     original = book.create_sheet(sheet_title("Match Original", used_titles, suffix))
     _fill_title(original)
     original_raw = (raw if raw is not None else result.group_plan.raw).reset_index(drop=True)
-    # Keep literal Raw Data intact. Reference inputs live in the visible
-    # parameter tables themselves, not a second duplicate source area.
+    # Keep source rows and columns beside the parameter blocks. Mapped
+    # measurements use numeric Excel cells for direct references.
     grouped_data = {parameter: _parameter_data(result, parameter, labels=plot_labels)
                     for parameter in result.parameter_names} if result.group_plan.enabled else {}
     shared_widths = {}
     for parameter, data in grouped_data.items():
         layout = sequence_layout(data['Group label'], name='Group')
         shared_widths[parameter] = (layout['width'], layout['width'])
-    block_width = (7 if result.result_mode == 'preview' else 6) + int(result.group_plan.enabled)
+    block_width = (7 if result.result_mode == 'preview' else 6) + int(result.group_plan.enabled) + int(native)
+    first_aux_column = len(result.parameter_names) * (block_width + 1) + 1
+
     # Horizontal parameter tables, then source measurements to their right.
     # Keep one literal source table to the right of the prepared parameter tables.
-    trend_width = max((widths[0] for widths in shared_widths.values()), default=TREND_WIDTH_CM)
+    trend_width = (trend_width_cm if trend_width_cm is not None else
+                   max((widths[0] for widths in shared_widths.values()), default=TREND_WIDTH_CM))
     chart_pixels = (
         MATCH_WIDTH_CM + CHART_HORIZONTAL_GAP_CM + trend_width
     ) * 96 / 2.54
-    source_column = max(len(result.parameter_names) * (block_width + 1) + 1,
-                        _next_plot_column(original, 1, chart_pixels + 120))
+    source_column = max(first_aux_column, _next_plot_column(original, 1, chart_pixels + 120))
     original._source_start_column = source_column
     _write_frame(original, original_raw, start_column=source_column)
     sheet = original
     row = 1
+    column = 1
     # Charts intentionally overlay the editable tables, opening at row five.
     chart_start = 5
-    original.freeze_panes = 'A3'
+    original.freeze_panes = 'A4'
     for index, parameter in enumerate(result.parameter_names):
         mapping = next((item for item in workbook.mappings if item.name == parameter), None)
-        _write_parameter_block(
+        column = _write_parameter_block(
             sheet, row, parameter, mapping, _parameter_data(result, parameter, labels=plot_labels, order='original'),
-            result.card(parameter), "Overall", "All", stage, native=native, images=images,
-            show_percent="percent" in workbook.bias_views, reference_label=workbook.match_type, original=original,
-            axis_mode='die', panel_widths=shared_widths.get(parameter),
-            start_column=1 + index * (block_width + 1),
+            result.card(parameter), "All", stage, native=native, images=images,
+            show_percent=show_percent, reference_label=workbook.match_type, original=original,
+            axis_mode='die', panel_widths=shared_widths.get(parameter), trend_width_cm=trend_width_cm,
+            start_column=column,
             chart_row=chart_start, chart_index=index,
             chart_column=1)
     if result.group_plan.enabled:
-        group_views = [(
-            'Match Group',
-            'Group',
-            {
-                parameter: data.assign(**{'Show wafer': False})
-                for parameter, data in grouped_data.items()
-            },
-        )]
-        if any(data['Show wafer'].any() for data in grouped_data.values()):
-            group_views.append(
-                ('Match Group show Wafer', 'Group show Wafer', grouped_data))
-        for title, view_scope, view_data in group_views:
+        group_views = [('Group', False)]
+        if result.group_plan.group_keys:
+            group_views.append(('Group show Wafer', True))
+        for view_scope, show_wafer in group_views:
             grouped = book.create_sheet(
                 group_show_wafer_sheet_title(used_titles, suffix)
-                if title == 'Match Group show Wafer'
-                else sheet_title(title, used_titles, suffix))
+                if show_wafer else sheet_title('Match Group', used_titles, suffix))
             _fill_title(grouped)
             group_row = 1
+            column = 1
             chart_start = 5
-            grouped.freeze_panes = 'A3'
+            grouped.freeze_panes = 'A4'
             for index, parameter in enumerate(result.parameter_names):
                 mapping = next(
                     (item for item in workbook.mappings
                      if item.name == parameter), None)
-                _write_parameter_block(
+                column = _write_parameter_block(
                     grouped, group_row, parameter, mapping,
-                    view_data[parameter], result.card(parameter),
-                    'Overall', view_scope, stage, native=native, images=images,
-                    show_percent='percent' in workbook.bias_views,
+                    grouped_data[parameter].assign(**{'Show wafer': show_wafer}), result.card(parameter),
+                    view_scope, stage, native=native, images=images,
+                    show_percent=show_percent,
                     reference_label=workbook.match_type,
-                    original=original, axis_mode='group',
-                    start_column=1 + index * (block_width + 1),
+                    original=original, axis_mode='group', trend_width_cm=trend_width_cm,
+                    start_column=column,
                     chart_row=chart_start, chart_index=index,
                     chart_column=1)
     wafer = book.create_sheet(sheet_title("Match Wafer", used_titles, suffix))
     _fill_title(wafer)
     row = 1
+    column = 1
     wafer_data = {p: _parameter_data(result, p, labels=plot_labels, order='wafer') for p in result.parameter_names}
     chart_start = 5
-    chart_top_cm = None
-    wafer_panel_rows = 2 + int('percent' in workbook.bias_views)
-    wafer.freeze_panes = 'A3'
+    wafer.freeze_panes = 'A4'
     for index, parameter in enumerate(result.parameter_names):
         mapping = next((item for item in workbook.mappings if item.name == parameter), None)
-        page_count = _write_parameter_block(
+        column = _write_parameter_block(
             wafer, row, parameter, mapping, wafer_data[parameter],
-            result.card(parameter), "Overall", "Wafer", stage, native=native, images=images,
-            show_percent="percent" in workbook.bias_views, reference_label=workbook.match_type,
-            original=original, wafer_only=True, axis_mode='wafer',
-            start_column=1 + index * (block_width + 1),
+            result.card(parameter), "Wafer", stage, native=native, images=images,
+            show_percent=show_percent, reference_label=workbook.match_type,
+            original=original, wafer_only=True, axis_mode='wafer', trend_width_cm=trend_width_cm,
+            start_column=column,
             chart_row=chart_start, chart_index=index,
-            chart_top_cm=chart_top_cm,
             chart_column=1)
-        if chart_top_cm is None:
-            chart_top_cm = _row_top_cm(wafer, chart_start)
-        chart_top_cm += page_count * wafer_panel_rows * (
-            PANEL_HEIGHT_CM + CHART_VERTICAL_GAP_CM)
     plan = result.group_plan
     if not plan.enabled:
-        return sheet
+        return original
     for key in plan.group_keys:
         label = plan.label(key)
         sheet = book.create_sheet(sheet_title(f"Match {label}", used_titles, suffix))
         _fill_title(sheet)
         row = 1
+        column = 1
         # A single-Group report is the canonical Wafer view for that Group.
-        # Its detail always includes every Wafer; the Show wafer setting only
-        # chooses which of these detail segments appear in the combined
-        # Match Group show Wafer report.
+        # Its detail always includes every Wafer.
         group_data = {
             parameter: _parameter_data(
                 result, parameter, key, plot_labels
@@ -1427,65 +1380,96 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
             for parameter in result.parameter_names
         }
         chart_start = 5
-        sheet.freeze_panes = 'A3'
+        sheet.freeze_panes = 'A4'
         for index, parameter in enumerate(result.parameter_names):
             mapping = next((item for item in workbook.mappings if item.name == parameter), None)
             card = result.group_card(parameter, key)
-            _write_parameter_block(
+            column = _write_parameter_block(
                 sheet, row, parameter, mapping,
                 group_data[parameter],
                 card if card is not None else result.card(parameter),
-                "Group" if card is not None else "Overall", label, stage,
-                native=native, images=images, show_percent="percent" in workbook.bias_views,
-                reference_label=workbook.match_type, original=original, axis_mode='group',
-                start_column=1 + index * (block_width + 1),
+                label, stage,
+                native=native, images=images, show_percent=show_percent,
+                reference_label=workbook.match_type, original=original, axis_mode='group', trend_width_cm=trend_width_cm,
+                start_column=column,
                 chart_row=chart_start, chart_index=index,
                 chart_column=1)
-    return sheet
+    return original
 
 
 def _wafer_label(text):
     return " / ".join(str(text).splitlines())
 
 
-def write_rsq_sheet(book, used_titles, result, *, native=True, images=None):
+def rsq_plot(parameter, summary):
+    from .analysis_export import _series
+    rows = np.arange(1, len(summary) + 1)
+    ticks = np.linspace(1, len(rows), min(RSQ_MAX_ROW_LABELS, len(rows))).round().astype(int)
+    return {"title": f"{parameter} R² by Wafer", "x": "Row", "y": "R²",
+            "series": [_series(parameter, rows, summary["R²"].to_numpy(float))],
+            "width_cm": RSQ_WIDTH_CM, "height_cm": RSQ_MATPLOTLIB_HEIGHT_CM, "x_ticks": ticks}
+
+
+def wafer_source_ranges(original, parameter, rows):
+    """Same Wafer rows in the original Reference and unadjusted PMISH columns."""
+    from openpyxl.utils.cell import coordinate_from_string
+
+    cache = getattr(original, '_wafer_source_ranges', None)
+    if cache is None:
+        cache = original._wafer_source_ranges = {}
+    key = parameter, rows
+    if key in cache:
+        return cache[key]
+    sources = [(original._reference_cells[parameter, row], original._pmish_cells[parameter, row])
+               for row in rows]
+    row_numbers = [coordinate_from_string(ref.replace('$', ''))[1] for ref, _raw in sources]
+    if max(row_numbers) - min(row_numbers) + 1 == len(row_numbers):
+        first = sources[row_numbers.index(min(row_numbers))]
+        last = sources[row_numbers.index(max(row_numbers))]
+    else:
+        # Keep scattered observations paired using ordinary contiguous Excel ranges.
+        positions = getattr(original, '_wafer_source_positions', None)
+        if positions is None:
+            positions = original._wafer_source_positions = {}
+        if parameter not in positions:
+            column = original.max_column + 2
+            original.cell(1, column, f'{parameter} Wafer Reference source')
+            original.cell(1, column + 1, f'{parameter} Wafer PMISH source')
+            positions[parameter] = column, 2
+        column, start = positions[parameter]
+        for row, (ref, raw) in enumerate(sources, start):
+            original.cell(row, column, f'={ref}')
+            original.cell(row, column + 1, f'={raw}')
+        end = start + len(sources) - 1
+        letters = [get_column_letter(column + offset) for offset in (0, 1)]
+        first = tuple(f'${letter}${start}' for letter in letters)
+        last = tuple(f'${letter}${end}' for letter in letters)
+        positions[parameter] = column, end + 1
+    ranges = tuple(f'{quote_sheetname(original.title)}!{low}:{high}' for low, high in zip(first, last))
+    cache[key] = ranges
+    return ranges
+
+
+def write_rsq_sheet(book, used_titles, result, original, index, *, native=True, images=None):
     """One row per Wafer, one R² column per parameter, plus a chart per parameter."""
-    summaries = {}
-    for parameter in result.parameter_names:
-        try:
-            summary = result.wafer_summary(parameter)
-        except ValueError:
-            summary = pd.DataFrame()
-        if len(summary):
-            summaries[parameter] = summary
-    if not summaries:
-        return None
-    order, groups = [], {}
-    for parameter, summary in summaries.items():
-        for wafer, group in zip(summary["Wafer"], summary["Group"]):
-            label = _wafer_label(wafer)
-            if label not in groups:
-                order.append(label)
-                groups[label] = group
+    summaries = {parameter: result.wafer_summary(parameter) for parameter in result.parameter_names}
     sheet = book.create_sheet(sheet_title("RSQ", used_titles, stage_suffix(result.result_mode)))
     _fill_title(sheet)
     sheet.cell(row=1, column=1, value="Row")
     sheet.cell(row=1, column=2, value="Wafer")
     sheet.cell(row=1, column=3, value="Group")
-    for index, parameter in enumerate(summaries, start=4):
-        cell = sheet.cell(row=1, column=index, value=f"{parameter} R²")
+    for column, parameter in enumerate(summaries, start=4):
+        cell = sheet.cell(row=1, column=column, value=f"{parameter} R²")
         cell.font = Font(bold=True)
-    row_of = {}
-    for offset, label in enumerate(order, start=2):
-        row_of[label] = offset
+    for offset, (wafer, group, _rows) in enumerate(index, start=2):
         sheet.cell(row=offset, column=1, value=offset - 1)
-        sheet.cell(row=offset, column=2, value=label)
-        sheet.cell(row=offset, column=3, value=groups[label])
-    for index, (parameter, summary) in enumerate(summaries.items(), start=4):
-        for wafer, r_squared in zip(summary["Wafer"], summary["R²"]):
-            row = row_of[_wafer_label(wafer)]
-            sheet.cell(row=row, column=index, value=_value(r_squared))
-    last = max(row_of.values()) if row_of else 1
+        sheet.cell(row=offset, column=2, value=_wafer_label(wafer))
+        sheet.cell(row=offset, column=3, value=group)
+    for column, parameter in enumerate(summaries, start=4):
+        for row, (_wafer, _group, rows) in enumerate(index, start=2):
+            ref, raw = wafer_source_ranges(original, parameter, rows)
+            sheet.cell(row=row, column=column, value=f'=RSQ({ref},{raw})')
+    last = len(index) + 1
     anchor_row = 5
     anchor_column = 'A'
     for index, parameter in enumerate(summaries, start=4) if native else ():
@@ -1493,20 +1477,20 @@ def write_rsq_sheet(book, used_titles, result, *, native=True, images=None):
         chart.title = f"{parameter} R² by Wafer"
         chart.y_axis.title = "R²"
         chart.x_axis.title = 'Row'
-        chart.height, chart.width = 8.0, 16.0
+        chart.height, chart.width = RSQ_HEIGHT_CM, RSQ_WIDTH_CM
+        label_step = max(1, (last - 2) // RSQ_MAX_ROW_LABELS + 1)
+        chart.x_axis.tickLblSkip = chart.x_axis.tickMarkSkip = label_step
         chart.add_data(Reference(sheet, min_col=index, min_row=1, max_row=last),
                        titles_from_data=True)
         chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=last))
-        chart_limits(chart, [sheet.cell(row=row, column=index).value for row in range(2, last + 1)])
+        chart_limits(chart, summaries[parameter]['R²'].to_numpy(float))
         sheet.add_chart(chart, f"{anchor_column}{anchor_row + (index - 4) * 25}")
     if not native:
-        from .analysis_export import _series, plot_figure
+        from .export_rendering import embed_plot
+        row_step = ceil((RSQ_MATPLOTLIB_HEIGHT_CM + CHART_VERTICAL_GAP_CM) * 72 / 2.54 / 15)
         for index, (parameter, summary) in enumerate(summaries.items()):
-            plot = {"title": f"{parameter} R² by Wafer", "x": "Row", "y": "R²",
-                    "series": [_series(parameter, np.arange(1, len(summary) + 1), summary["R²"].to_numpy(float))],
-                    "labels": [str(index + 1) for index in range(len(summary))]}
-            from .export_rendering import embed_plot
-            embed_plot(sheet, plot, f"{anchor_column}{anchor_row + index * 25}",
+            plot = rsq_plot(parameter, summary)
+            embed_plot(sheet, plot, f"{anchor_column}{anchor_row + index * row_step}",
                           plot["title"] + stage_suffix(result.result_mode), images)
     return sheet
 
@@ -1567,7 +1551,8 @@ def write_all_trend_sheet(book, used_titles, result, workbook, *, native=True, i
                 slope_cell = f"${get_column_letter(info_base + slot * 2 + 1)}${row}"
                 intercept_cell = f"${get_column_letter(info_base + slot * 2 + 1)}${row + 1}"
                 source_row = data["Source row"].iloc[index]
-                sheet.cell(row=target, column=base, value=_original_value(original, source_column, source_row))
+                source = _original_reference(original, source_column, source_row)
+                sheet.cell(row=target, column=base, value=_numeric_reference(source))
                 raw_cell = f"{get_column_letter(base)}{target}"
                 evaluated = (raw_cell if result.result_mode == "final" else
                              f"{slope_cell}*{raw_cell}+{intercept_cell}")
@@ -1624,17 +1609,21 @@ def write_all_trend_sheet(book, used_titles, result, workbook, *, native=True, i
     return sheet
 
 
-def write_workbook(path, *, reference, stages, native=True, images=None, reports=(), extra_frames=(), plot_labels=None, fullmap_parameters=(), cancelled=lambda: False, progress=None, selected_sheets=None):
+def write_workbook(path, *, reference, stages, native=True, images=None, reports=(), extra_frames=(), plot_labels=None, fullmap_parameters=(), cancelled=lambda: False, progress=None, selected_sheets=None, trend_width_cm=None, bias_percent=None, wafer_statistics_options=None):
     """Write the workbook export: data sheets plus native-chart Match sheets."""
     book = Workbook()
     from .export_rendering import rendering_session
     with rendering_session(book, native=native):
         return _write_workbook(book, path, reference=reference, stages=stages, native=native,
             images=images, reports=reports, extra_frames=extra_frames, plot_labels=plot_labels,
-            fullmap_parameters=fullmap_parameters, cancelled=cancelled, progress=progress, selected_sheets=selected_sheets)
+            fullmap_parameters=fullmap_parameters, cancelled=cancelled, progress=progress,
+            selected_sheets=selected_sheets, trend_width_cm=trend_width_cm, bias_percent=bias_percent,
+            wafer_statistics_options=wafer_statistics_options or {})
 
 
-def _write_workbook(book, path, *, reference, stages, native, images, reports, extra_frames, plot_labels, fullmap_parameters, cancelled, progress, selected_sheets):
+def _write_workbook(book, path, *, reference, stages, native, images, reports, extra_frames, plot_labels, fullmap_parameters, cancelled, progress, selected_sheets, trend_width_cm, bias_percent, wafer_statistics_options):
+    from .wafer_statistics_export import SHEET_TITLE, statistics_index, write_statistics_sheet
+
     book._export_cancelled = cancelled
     book._export_progress = progress
     book.remove(book.active)
@@ -1646,16 +1635,21 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
         _write_frame(sheet, frame)
         return sheet
 
-    helper = book.create_sheet(sheet_title("_Plot data", used))
-    helper.sheet_state = "hidden"
-    _write_frame(helper, reference)  # Preserve original Reference names and measurement strings.
     for workbook, result, raw, stage_frames in stages:
         if cancelled():
             raise InterruptedError("Export cancelled")
         suffix = stage_suffix(workbook.result_mode)
-        write_parameter_sheets(book, used, result, workbook, native=native, images=images, plot_labels=plot_labels, raw=raw)
-        if str(workbook.match_type).upper() in {"NOVA", "KLA"}:
-            write_rsq_sheet(book, used, result, native=native, images=images)
+        original = write_parameter_sheets(book, used, result, workbook, native=native, images=images,
+                                          plot_labels=plot_labels, raw=raw, trend_width_cm=trend_width_cm, bias_percent=bias_percent)
+        index = statistics_index(result)
+        if index and str(workbook.match_type).upper() in {"NOVA", "KLA"}:
+            write_rsq_sheet(book, used, result, original, index, native=native, images=images)
+        if index:
+            title = sheet_title(SHEET_TITLE, used, suffix)
+            if selected_sheets is None or title in selected_sheets:
+                statistics_rows = statistics_index(result, trend_order=True)
+                write_statistics_sheet(book.create_sheet(title), result, original, statistics_rows, wafer_statistics_options,
+                                       native=native, images=images, width_cm=trend_width_cm)
         fullmap_report = next((report for _prefix, report in reports
             if report.get("scope") == f"map.{workbook.result_mode}"), None)
         frames = list(stage_frames)
@@ -1669,13 +1663,14 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
                               [mapping.name for mapping in workbook.mappings], native=native, images=images,
                               plot_labels=plot_labels, pictures=fullmap_report["pictures"] if fullmap_report else (),
                               include_trends=str(workbook.match_type).upper() == 'TEM',
-                              picture_shapes=fullmap_report.get('picture_shapes', {}) if fullmap_report else {})
+                              picture_shapes=fullmap_report.get('picture_shapes', {}) if fullmap_report else {},
+                              trend_width_cm=trend_width_cm)
             else:
                 data_sheet(sheet_title(name, set(), suffix), frame)
     for name, frame in extra_frames:
         if name.startswith("FullMap"):
             write_fullmap(book.create_sheet(sheet_title(name, used)), frame, fullmap_parameters,
-                          native=native, images=images, plot_labels=plot_labels)
+                          native=native, images=images, plot_labels=plot_labels, trend_width_cm=trend_width_cm)
         else:
             data_sheet(name, frame)
     if reports:
@@ -1683,7 +1678,7 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
         for prefix, report in reports:
             if report.get("scope") in {f"map.{workbook.result_mode}" for workbook, _result, _raw, _frames in stages}:
                 continue
-            append_report(book, used, report, prefix=prefix, native=native, images=images)
+            append_report(book, used, report, prefix=prefix, native=native, images=images, trend_width_cm=trend_width_cm)
     from .export_sheets import select_export_sheets
     from .export_rendering import flush_pictures
     flush_pictures(book)
@@ -1734,7 +1729,8 @@ def style_workbook(book):
                 if (series.graphicalProperties.line.solidFill is None
                         and (series.marker is None or series.marker.graphicalProperties.solidFill is None)):
                     style_native_series(series, index)
-                if getattr(chart, "type", None) in ("col", "bar"):
+                if (getattr(chart, "type", None) in ("col", "bar")
+                        and series.graphicalProperties.solidFill is None):
                     series.graphicalProperties.solidFill = PLOT_COLORS[index % len(PLOT_COLORS)]
             chart.x_axis.axPos = "b"
             chart.y_axis.axPos = "r" if chart.y_axis.axId == 200 else "l"
@@ -1750,11 +1746,13 @@ def style_workbook(book):
             chart.x_axis.tickLblPos = (
                 "none" if identity_overlay else "low")
             chart.y_axis.tickLblPos = "nextTo"
+            multi_level_axis = any(series.cat is not None and series.cat.multiLvlStrRef is not None
+                                   for series in chart.series)
             if hasattr(chart.x_axis, "noMultiLvlLbl"):
-                separate_captions = bool(getattr(
-                    chart, '_identity_captions', None))
+                separate_captions = (bool(getattr(chart, '_identity_captions', None))
+                                     and not getattr(chart, '_identity_dividers_only', False))
                 chart.x_axis.noMultiLvlLbl = separate_captions
-                if any(series.cat is not None and series.cat.multiLvlStrRef is not None for series in chart.series):
+                if multi_level_axis:
                     # Row-based skipping also skips whole outer Wafer/Group
                     # captions in Excel, even when there is room for them.
                     chart.x_axis.tickLblSkip = 1
@@ -1770,18 +1768,18 @@ def style_workbook(book):
                                             point.v = ''
                 chart.x_axis.tickLblSkip = chart.x_axis.tickLblSkip or max(1, int(np.ceil(count / 18)))
                 chart.x_axis.tickMarkSkip = chart.x_axis.tickLblSkip
-            if getattr(chart, '_identity_captions', None):
+            if getattr(chart, '_identity_captions', None) or getattr(chart, '_identity_axis_ticks', None):
                 from openpyxl.chart.layout import Layout, ManualLayout
-                from .native_chart_labels import footer_geometry
-                bottom, _rows = footer_geometry(chart._identity_captions)
+                from .native_chart_labels import NATIVE_PLOT_TOP, footer_geometry
+                bottom, _rows = footer_geometry(chart._identity_captions or ())
                 left_cm, right_cm = _match_chart_margins(chart.width)
                 left = left_cm / chart.width
                 right = right_cm / chart.width
                 chart._identity_geometry = (left, 1 - left - right)
                 chart.layout = Layout(manualLayout=ManualLayout(
                     layoutTarget='inner', xMode='edge', yMode='edge',
-                    x=left, y=.15, w=1 - left - right,
-                    h=bottom - .15))
+                    x=left, y=NATIVE_PLOT_TOP, w=1 - left - right,
+                    h=bottom - NATIVE_PLOT_TOP))
             # Use Excel's own chart theme rather than copying Matplotlib's frame.
             chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(
                 ln=LineProperties(solidFill="D9D9D9", w=9525)))
@@ -1803,7 +1801,7 @@ def style_workbook(book):
                     label.numFmt = NumFmt(formatCode='General', sourceLinked=False)
             for axis in (chart.x_axis, chart.y_axis):
                 axis.majorTickMark = (
-                    "none" if identity_overlay and axis is chart.x_axis
+                    "none" if (identity_overlay or multi_level_axis) and axis is chart.x_axis
                     else "out")
                 axis.minorTickMark = "none"
                 if axis.crosses != "max":
@@ -1886,15 +1884,31 @@ def picture_ratio(title, picture, shapes):
                FM_PICTURE_WIDTH_CM * 96 / 2.54 / picture.width)
 
 
-def write_fullmap(sheet, frame, parameters, *, native=True, images=None, plot_labels=None, pictures=(), include_trends=True, picture_shapes=None):
-    """FullMap's own measurements and mapped Trends; software Map/Radius PNGs."""
-    from .analysis_export import _series, plot_figure
+def fullmap_axis_data(frame, plot_labels):
+    from .data import die_sequence_column
+    from .match_groups import wafer_identity_keys
     from .measurements import wafer_identity_labels
-    from .export_rendering import embed_plot, flush_pictures
-    flush_pictures(sheet.parent)
     labels = plot_labels or {"pad": True, "lot": True}
     captions = wafer_identity_labels(frame, [[row] for row in range(len(frame))],
                                     show_pad=labels.get("pad", True), show_lot=labels.get("lot", True)) if len(frame) else []
+    die = die_sequence_column(frame.columns)
+    dies = frame[die].astype(str).tolist() if die is not None else [""] * len(frame)
+    keys = wafer_identity_keys(frame)
+    return captions, dies, keys if keys is not None else captions
+
+
+def fullmap_trend_plot(parameter, values, captions, dies, captions_for_plot):
+    from .analysis_export import _series
+    return {"sheet": "Trend", "title": parameter, "x": "", "y": parameter,
+            "labels": captions, "dies": dies, "captions": captions_for_plot,
+            "series": [_series(parameter, np.arange(1, len(dies) + 1), values)]}
+
+
+def write_fullmap(sheet, frame, parameters, *, native=True, images=None, plot_labels=None, pictures=(), include_trends=True, picture_shapes=None, trend_width_cm=None):
+    """FullMap's own measurements and mapped Trends; software Map/Radius PNGs."""
+    from .export_rendering import embed_plot, flush_pictures
+    flush_pictures(sheet.parent)
+    captions, dies, keys = fullmap_axis_data(frame, plot_labels)
     picture_shapes = picture_shapes or {}
     mapped = list(dict.fromkeys(parameter for parameter in parameters if parameter in frame))
     def picture_width(kind):
@@ -1911,19 +1925,14 @@ def write_fullmap(sheet, frame, parameters, *, native=True, images=None, plot_la
     source_column = plot_column + len(mapped) + 3
     sheet._source_start_column = source_column
     _write_frame(sheet, frame, start_column=source_column)
-    from .data import die_sequence_column
-    from .match_groups import wafer_identity_keys
     from openpyxl.styles import Alignment
-    die = die_sequence_column(frame.columns)
-    dies = frame[die].astype(str).tolist() if die is not None else [""] * len(frame)
     for offset, header in enumerate(["Wafer", "Die Seq", *mapped]):
         sheet.cell(1, plot_column + offset, header).font = Font(name=EXPORT_FONT, bold=True)
         sheet.column_dimensions[get_column_letter(plot_column + offset)].width = 30 if offset == 0 else 16
     for index, (caption, die_label) in enumerate(zip(captions, dies), 2):
         sheet.cell(index, plot_column, caption).data_type = "s"
         sheet.cell(index, plot_column + 1, die_label).data_type = "s"
-    keys = wafer_identity_keys(frame)
-    for start, end, _key in _label_spans(keys if keys is not None else captions, limit=None):
+    for start, end, _key in _label_spans(keys, limit=None):
         if start != end:
             sheet.merge_cells(start_row=start + 2, end_row=end + 2, start_column=plot_column, end_column=plot_column)
         sheet.cell(start + 2, plot_column).alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -1943,9 +1952,10 @@ def write_fullmap(sheet, frame, parameters, *, native=True, images=None, plot_la
         return cursor
     # Place the visual strip after setting table column widths so its three
     # panels do not overlap each other; covering data beneath them is intended.
-    captions_for_plot = identity_captions(sheet, 2, captions,
-        keys if keys is not None else captions, plot_column, limit=4)
+    captions_for_plot = identity_captions(sheet, 2, captions, keys, plot_column, limit=4)
     layout = report_sequence_layout(dies, captions_for_plot)
+    if trend_width_cm is not None:
+        layout['width'] = trend_width_cm
     map_column = _next_plot_column(sheet, 1, layout['width'] * 96 / 2.54) if mapped and include_trends else 1
     radius_column = _next_plot_column(sheet, map_column, map_width) if map_width else map_column
     software_pictures("Wafer Map", map_column)
@@ -1983,9 +1993,9 @@ def write_fullmap(sheet, frame, parameters, *, native=True, images=None, plot_la
             chart_limits(chart, values)
             sheet.add_chart(chart, f"{anchor}{cursor}")
         else:
-            plot = {"title": parameter, "x": "", "y": parameter,
-                    "labels": captions, "dies": dies, "captions": captions_for_plot,
-                    "series": [_series(parameter, np.arange(1, len(frame) + 1), values)]}
+            plot = fullmap_trend_plot(parameter, values, captions, dies, captions_for_plot)
+            if trend_width_cm is not None:
+                plot['width_cm'] = trend_width_cm
             embed_plot(sheet, plot, f"{anchor}{cursor}", sheet.title + " " + parameter, images)
         cursor += 30
 
@@ -2004,6 +2014,7 @@ def save_atomic(book, path, *, cancelled=lambda: False):
             raise InterruptedError("Export cancelled")
         from .xlsx_serialization import save_workbook
         save_workbook(book, temporary, lambda message=None: _checkpoint(book, message))
+        _checkpoint(book, 'Finalizing XLSX file…')
         from .native_chart_labels import write_identity_drawings
         write_identity_drawings(book, temporary, lambda: _checkpoint(book))
         if cancelled():
@@ -2020,6 +2031,18 @@ def set_export_font(figure):
         text.set_fontfamily(EXPORT_FONT)
 
 
+def evaluate_pmish(raw, card, stage):
+    if stage.lower() == 'final':
+        return raw
+    return card.slope * raw + card.intercept if card is not None else np.full(len(raw), np.nan)
+
+
+def percent_bias(bias, reference):
+    percent = np.full(len(reference), np.nan)
+    np.divide(bias * 100, reference, out=percent, where=np.isfinite(reference) & (reference != 0))
+    return percent
+
+
 def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", reference_label="REF", unit="",
                      sequence=None, bias_limit=None, show_bias_limit=False,
                      page_label=""):
@@ -2032,8 +2055,7 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
     FigureCanvasAgg(figure)
     axis = figure.subplots()
     raw, reference = data["Raw"].to_numpy(float), data["Reference"].to_numpy(float)
-    values = (raw if stage.lower() == "final" else
-              card.slope * raw + card.intercept if card is not None else np.full(len(raw), np.nan))
+    values = evaluate_pmish(raw, card, stage)
     valid = np.isfinite(raw) & np.isfinite(reference)
     if panel == "Match":
         title = f"{parameter} ({page_label})" if page_label else parameter
@@ -2067,9 +2089,7 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
         else:
             bias = values - reference
             if panel == "Bias %":
-                percent = np.full(len(reference), np.nan)
-                np.divide(bias * 100, reference, out=percent, where=np.isfinite(reference) & (reference != 0))
-                bias = percent
+                bias = percent_bias(bias, reference)
             axis.plot(rows, bias, marker="o", markersize=marker_size, color="#4F8BD6", linewidth=line_width)
             axis.axhline(0, color="#8A8F98", linewidth=.7, linestyle="--")
             limit = (None if panel != "Bias" or bias_limit is None or not show_bias_limit
@@ -2084,16 +2104,14 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
                     if sequence is None and "Label" in data else [] if sequence is None else sequence["ticks"])
         bottom = .8 + .45 * max((len(label.splitlines()) for _position, label in selected), default=1)
         if sequence is not None and 'Die Seq' in data:
-            bottom += .9 + .45 * max((len(label.splitlines()) for _, label in sequence.get('group_ticks', ())), default=0)
-            if 'captions' in sequence:
-                bottom = footer_margin(sequence['captions'])
+            bottom = parameter_plot_bottom_cm(sequence)
         else:
             axis.set_xticks([position for position, _label in selected], [label for _position, label in selected], fontsize=10)
             axis.set_xlim(.5, max(1, len(data)) + .5)
     figure.subplots_adjust(
         left=left_cm / width,
         right=1 - right_cm / width,
-        bottom=bottom / PANEL_HEIGHT_CM, top=.81)
+        bottom=bottom / PANEL_HEIGHT_CM, top=PARAMETER_PLOT_TOP)
     if panel != 'Match' and sequence is not None and 'Die Seq' in data:
         draw_sequence_axis(axis, sequence, data['Die Seq'].tolist(), boundary_gap=0.035)
     if axis.get_xlabel() == "Wafer":

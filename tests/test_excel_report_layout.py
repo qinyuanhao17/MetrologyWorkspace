@@ -214,12 +214,12 @@ class ExcelReportLayoutTests(unittest.TestCase):
                         if title_text(chart) == "CD"
                         and len(chart.series) == 2]
                     def category_count(chart):
-                        categories = chart.series[0].cat.strRef
-                        self.assertEqual(categories.f,
-                                         "'Match Wafer (WO Card)'!$B$3:$B$14")
-                        self.assertEqual([point.v for point in categories.strCache.pt],
-                                         ['1'] * wafer_count)
-                        return len(categories.strCache.pt)
+                        categories = chart.series[0].cat.multiLvlStrRef
+                        self.assertEqual(categories.f, "'Match Wafer (WO Card)'!$A$4:$B$15")
+                        points = categories.multiLvlStrCache.lvl[0].pt
+                        self.assertEqual([point.idx for point in points], list(range(wafer_count)))
+                        self.assertEqual([point.v for point in points], ['1'] * wafer_count)
+                        return len(points)
                     self.assertEqual(
                         sum(category_count(chart) for chart in trend),
                         wafer_count)
@@ -301,7 +301,7 @@ class ExcelReportLayoutTests(unittest.TestCase):
             self.assertGreaterEqual(match.series[0].marker.size, 5)
             self.assertEqual(match.x_axis.numFmt.formatCode, '0.00',
                              'A tight .95 boundary must not be labelled as integer 1')
-            self.assertEqual(trend.series[-1].tx.strRef.f, "'Match Original (WO Card)'!E2")
+            self.assertEqual(trend.series[-1].tx.strRef.f, "'Match Original (WO Card)'!E3")
             self.assertTrue(all(series.graphicalProperties.line.prstDash == 'solid'
                                 for series in trend.series))
             self.assertTrue(all(series.graphicalProperties.line.w == 31750
@@ -339,10 +339,11 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 book = load_workbook(self.window.export_excel(Path(folder) / f"{native}.xlsx", native=native))
                 books.append(book)
                 self.assertEqual([s.title for s in book if s.sheet_state == "visible"],
-                                 ["Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)"])
+                                 ["Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)",
+                                  "Wafer Mean Sigma (WO Card)"])
                 sheet = book["Match Original (WO Card)"]
-                self.assertEqual(sheet["A1"].value, "CD")
-                self.assertEqual(fixtures.source_cell(sheet, 'CD', 2).value, "1.000")
+                self.assertEqual(sheet["A2"].value, "CD")
+                self.assertEqual(fixtures.source_literal(fixtures.source_cell(sheet, 'CD', 2)), "1.000")
                 headers = next(row for row in sheet.values if "PMISH+Card" in row)
                 self.assertEqual(headers[:7], ("Wafer", "Die Seq", "PMISH", "PMISH+Card", "NOVA", "Bias", "Bias %"))
                 header_row = next(cell.row for row in sheet for cell in row if cell.value == "PMISH+Card")
@@ -380,7 +381,7 @@ class ExcelReportLayoutTests(unittest.TestCase):
             self.assertNotIn("PMISH+Card", [c.value for row in sheet for c in row])
             row = next(c.row for cells in sheet for c in cells if c.value == "PMISH") + 1
             source = fixtures.source_cell(sheet, 'CD', 2)
-            self.assertEqual(source.value, "3.000")
+            self.assertEqual(fixtures.source_literal(source), "3.000")
             self.assertIn(f"'Match Original (W Card)'!${source.column_letter}$2", sheet.cell(row, 3).value)
 
     def test_export_opens_at_match_original_plots(self):
@@ -393,11 +394,11 @@ class ExcelReportLayoutTests(unittest.TestCase):
             for native in (True, False):
                 book = load_workbook(self.window.export_excel(Path(folder) / f'opening-{native}.xlsx', native=native))
                 self.assertEqual(book.active.title, 'Match Original (WO Card)')
-                self.assertEqual(book.active.sheet_view.pane.topLeftCell, 'A3')
+                self.assertEqual(book.active.sheet_view.pane.topLeftCell, 'A4')
                 self.assertIn(book.active.sheet_view.topLeftCell, (None, 'A1'))
                 self.assertEqual(book.active.sheet_view.selection[-1].activeCell, 'A1')
                 sheet = book['Match Original (WO Card)']
-                self.assertEqual(fixtures.source_cell(sheet, 'CD', 2).value, '1.000')
+                self.assertEqual(fixtures.source_literal(fixtures.source_cell(sheet, 'CD', 2)), '1.000')
                 if native:
                     self.assertEqual(len(sheet._charts), 3)
                     self.assertEqual(sheet._images, [])
@@ -421,8 +422,8 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 for actual, expected in zip(dimensions, ((15, 11), (25, 11), (25, 11))):
                     self.assertAlmostEqual(actual[0], expected[0], places=3)
                     self.assertAlmostEqual(actual[1], expected[1], places=3)
-                self.assertIn("A1:G1", {str(area) for area in sheet.merged_cells.ranges})
-                self.assertEqual(sheet["A1"].value, "CD")
+                self.assertIn("A2:G2", {str(area) for area in sheet.merged_cells.ranges})
+                self.assertEqual(sheet["A2"].value, "CD")
                 rows = [
                     fixtures.drawing_cell(obj, sheet)[1]
                     for obj in objects]
@@ -507,12 +508,11 @@ class ExcelReportLayoutTests(unittest.TestCase):
                     self.assertGreaterEqual(len(trend_pages), 1)
                     category_count = 0
                     for detail in trend_pages:
-                        categories = detail.series[0].cat.strRef
-                        self.assertEqual(categories.f,
-                                         "'Match Wafer (WO Card)'!$C$3:$C$62")
-                        page_values = [
-                            point.v for point in categories.strCache.pt]
-                        self.assertEqual(page_values, ['1', '2', '3'] * 20)
+                        categories = detail.series[0].cat.multiLvlStrRef
+                        self.assertEqual(categories.f, "'Match Wafer (WO Card)'!$B$4:$C$63")
+                        points = categories.multiLvlStrCache.lvl[0].pt
+                        page_values = [point.v for point in points]
+                        self.assertEqual([point.idx for point in points], list(range(60)))
                         category_count += len(page_values)
                         self.assertEqual(detail.y_axis.crossBetween, 'between')
                     self.assertEqual(category_count, 60)
@@ -759,9 +759,9 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 _left_center + left_width / 2,
                 right_center - right_width / 2 + 1e-12)
 
-    def test_match_group_splits_group_only_and_selective_show_wafer_sheets(self):
+    def test_match_group_splits_group_only_and_all_wafer_sheets(self):
         from metrology_app.export_sheets import export_sheet_names
-        from openpyxl.chart import LineChart, ScatterChart
+        from openpyxl.chart import LineChart
 
         wafer_ids = ["OLD-WAFER"] * 12 + [
             "NEW-WAFER-LONG-IDENTITY-01"] * 2 + [
@@ -815,80 +815,28 @@ class ExcelReportLayoutTests(unittest.TestCase):
                     self.assertEqual(len(group_panels), 3)
                     self.assertEqual(len(shown_panels), 3)
                     if native:
-                        self.assertIsInstance(group_panels[1], LineChart)
-                        self.assertEqual(group_panels[1].y_axis.crossBetween, 'between')
-                        for series in group_panels[1].series:
-                            categories = series.cat.strRef
-                            self.assertEqual(categories.f,
-                                             f"'Match Group ({suffix})'!$C$3:$C$18")
-                            self.assertEqual([point.v for point in categories.strCache.pt],
-                                             [str(die) for die in raw['Die Seq']])
-                            self.assertTrue(series.val.numRef.f.startswith(
-                                f"'Match Group ({suffix})'!"))
-                        self.assertIsInstance(shown_panels[1], ScatterChart)
-                        for series in shown_panels[1].series:
-                            self.assertTrue(
-                                series.xVal.numRef.f.startswith(
-                                    "'_Plot data'!"))
-                            self.assertIsNotNone(series.yVal.numRef)
-                        for chart in (group_panels[1], shown_panels[1]):
-                            self.assertFalse(chart.visible_cells_only)
-                            self.assertIsNone(chart.x_axis.title)
-                            self.assertIsNone(
-                                chart.x_axis.tickLblPos)
-                    if native:
-                        from xml.etree import ElementTree as ET
-                        from zipfile import ZipFile
-                        ns = {
-                            "d": "http://schemas.openxmlformats.org/"
-                                 "drawingml/2006/chartDrawing",
-                            "a": "http://schemas.openxmlformats.org/"
-                                 "drawingml/2006/main",
-                        }
-                        caption_text = {}
-                        with ZipFile(path) as archive:
-                            for name in archive.namelist():
-                                if not name.startswith(
-                                        "xl/drawings/identity-"):
-                                    continue
-                                root = ET.fromstring(archive.read(name))
-                                for shape in root.findall(
-                                        ".//d:sp[@textlink]", ns):
-                                    source = shape.get("textlink", "")
-                                    for title, sheet_name in (
-                                            ("Match Group",
-                                             f"Match Group ({suffix})"),
-                                            ("Match Group show Wafer",
-                                             shown_name),
-                                            ("Match Old A",
-                                             f"Match Old A ({suffix})"),
-                                            ("Match New B",
-                                             f"Match New B ({suffix})")):
-                                        if source.startswith(
-                                                f"'{sheet_name}'!"):
-                                            caption_text.setdefault(
-                                                title, []).append(
-                                                "".join(
-                                                    node.text or ""
-                                                    for node in shape.findall(
-                                                        ".//a:t", ns)))
-                        self.assertTrue(any(
-                            "OLD-WAFER" in text
-                            for text in caption_text["Match Old A"]))
-                        self.assertTrue(any(
-                            "NEW-WAFER-LONG-IDENTITY-01" in text
-                            for text in caption_text["Match New B"]))
-                        self.assertFalse(any(
-                            "OLD-WAFER" in text
-                            for text in caption_text["Match Group"]))
-                        self.assertFalse(any(
-                            "OLD-WAFER" in text
-                            for text in caption_text[
-                                "Match Group show Wafer"]))
-                        self.assertTrue(any(
-                            "NEW-WAFER-LONG-IDENTITY-01" in text
-                            for text in caption_text[
-                                "Match Group show Wafer"]))
+                        for sheet, panel, columns, wafer_label in (
+                                (group, group_panels[1], '$A$4:$B$19', False),
+                                (shown, shown_panels[1], '$A$4:$C$19', True)):
+                            self.assertIsInstance(panel, LineChart)
+                            self.assertEqual(panel.y_axis.crossBetween, 'between')
+                            self.assertFalse(panel.visible_cells_only)
+                            self.assertFalse(panel.x_axis.delete)
+                            for series in panel.series:
+                                categories = series.cat.multiLvlStrRef
+                                self.assertEqual(categories.f, f"'{sheet.title}'!{columns}")
+                                levels = categories.multiLvlStrCache.lvl
+                                self.assertEqual([point.v for point in levels[0].pt],
+                                                 [str(die) for die in raw['Die Seq']])
+                                self.assertEqual([point.v for point in levels[-1].pt], ['Old A', 'New B'])
+                                self.assertTrue(series.val.numRef.f.startswith(f"'{sheet.title}'!"))
+                                if wafer_label:
+                                    self.assertEqual(len(levels), 3)
+                                    labels = [point.v for point in levels[1].pt]
+                                    self.assertTrue(any('OLD-WAFER' in label for label in labels))
+                                    self.assertTrue(any('NEW-WAFER-LONG-IDENTITY-01' in label for label in labels))
+                                else:
+                                    self.assertEqual(len(levels), 2)
                     self.assertLess(
                         group_panels[1].anchor.ext.cx,
                         shown_panels[1].anchor.ext.cx,
@@ -954,12 +902,12 @@ class ExcelReportLayoutTests(unittest.TestCase):
             trend = sheet._charts[1]
             category = trend.series[0].cat.strRef
             self.assertIsNotNone(category, "Native categories must reference the visible identity columns")
-            self.assertEqual(category.f, "'Match Original (WO Card)'!$B$3:$B$5")
-            self.assertEqual(trend.series[0].val.numRef.f, "'Match Original (WO Card)'!$D$3:$D$5")
-            self.assertEqual(trend.series[1].val.numRef.f, "'Match Original (WO Card)'!$E$3:$E$5")
+            self.assertEqual(category.f, "'Match Original (WO Card)'!$B$4:$B$6")
+            self.assertEqual(trend.series[0].val.numRef.f, "'Match Original (WO Card)'!$D$4:$D$6")
+            self.assertEqual(trend.series[1].val.numRef.f, "'Match Original (WO Card)'!$E$4:$E$6")
             self.assertEqual(trend.series[1].graphicalProperties.line.solidFill.srgbClr, "ED7D31")
-            self.assertIn("A3:A5", {str(area) for area in sheet.merged_cells.ranges})
-            self.assertEqual([sheet.cell(row, 1).value for row in range(3, 6)], ["W1", None, None])
+            self.assertIn("A4:A6", {str(area) for area in sheet.merged_cells.ranges})
+            self.assertEqual([sheet.cell(row, 1).value for row in range(4, 7)], ["W1", None, None])
             self.assertEqual([fixtures.source_cell(sheet, 'Wafer ID', row).value for row in range(2, 5)], ["W1"] * 3)
             with ZipFile(path) as archive:
                 chart = ET.fromstring(archive.read("xl/charts/chart2.xml"))
@@ -976,7 +924,7 @@ class ExcelReportLayoutTests(unittest.TestCase):
         self.window.group_controls.apply_button.click()
         with tempfile.TemporaryDirectory() as folder:
             sheet = self.export(folder)['Match Original (WO Card)']
-            self.assertIn('A3:A4', {str(area) for area in sheet.merged_cells.ranges})
+            self.assertIn('A4:A5', {str(area) for area in sheet.merged_cells.ranges})
             self.assertEqual(sheet._charts[1].x_axis.tickLblSkip, 1)
             for series in sheet._charts[0].series:
                 self.assertTrue(series.xVal.numRef.f.startswith("'Match Original (WO Card)'!"))
@@ -996,16 +944,15 @@ class ExcelReportLayoutTests(unittest.TestCase):
             for native in (True, False):
                 book = load_workbook(self.window.export_excel(Path(folder) / f"original-{native}.xlsx", native=native))
                 original = book["Match Original (WO Card)"]
-                self.assertEqual([fixtures.source_cell(original, 'CD', row).value for row in range(2, 6)], ["1.000", "8.000", "2.000", "9.000"])
-                source_letter = fixtures.source_cell(original, 'CD', 2).column_letter
+                self.assertEqual([fixtures.source_literal(fixtures.source_cell(original, 'CD', row)) for row in range(2, 6)], ["1.000", "8.000", "2.000", "9.000"])
                 sheet = book["Match Group (WO Card)"]
                 header = next(cell.row for row in sheet for cell in row if cell.value == "PMISH+Card")
                 self.assertEqual([sheet.cell(row, 1).value for row in range(header + 1, header + 5)], ["Head A", None, "Head B", None])
                 values = [sheet.cell(row, 4).value for row in range(header + 1, header + 5)]
-                for formula, source_row in zip(values, (2, 4, 3, 5)):
-                    self.assertIn(f"'Match Original (WO Card)'!${source_letter}${source_row}", formula)
+                for formula, source_row in zip(values, (4, 6, 5, 7)):
+                    self.assertEqual(formula, f"='Match Original (WO Card)'!$D${source_row}")
                 group = book["Match Head A (WO Card)"]
-                self.assertIn(f"'Match Original (WO Card)'!${source_letter}$4", group["D4"].value)
+                self.assertEqual(group["D5"].value, "='Match Original (WO Card)'!$D$6")
         after = self.window.workspace_snapshot()
         self.assertEqual(before.states, after.states)
         for name in before.frames:
@@ -1029,32 +976,33 @@ class ExcelReportLayoutTests(unittest.TestCase):
                     book = load_workbook(path)
                     sheet = book['Match Original (WO Card)']
                     self.assertEqual({str(area) for area in sheet.merged_cells.ranges},
-                                     {'A1:H1', 'A3:A6', 'A7:A8', 'B3:B4', 'B5:B6', 'B7:B8'})
-                    self.assertEqual([sheet.cell(row, 2).value for row in range(3, 9)],
+                                     {'A2:H2', 'A4:A7', 'A8:A9', 'B4:B5', 'B6:B7', 'B8:B9'})
+                    self.assertEqual([sheet.cell(row, 2).value for row in range(4, 10)],
                                      ['W1', None, 'W1', None, 'W1', None])
-                    for row in (3, 5, 7):
+                    for row in (4, 6, 8):
                         caption = sheet.cell(row, 2)
                         self.assertEqual(caption.alignment.horizontal, 'center')
                         self.assertTrue(caption.alignment.wrap_text)
                         self.assertTrue(caption.protection.locked)
                         self.assertEqual(caption.font.name, 'Times New Roman')
                     source_letter = fixtures.source_cell(sheet, 'CD', 2).column_letter
-                    for row in range(3, 9):
+                    for row in range(4, 10):
                         numeric = sheet.cell(row, 4)
                         self.assertIsNone(numeric.alignment.horizontal)
                         self.assertIsNone(numeric.alignment.wrap_text)
                         self.assertTrue(numeric.protection.locked)
-                        self.assertIn(f"'Match Original (WO Card)'!${source_letter}${row - 1}", numeric.value)
-                    self.assertEqual([sheet.cell(row, 1).value for row in range(3, 9)],
+                        self.assertIn(f"'Match Original (WO Card)'!${source_letter}${row - 2}", numeric.value)
+                    self.assertEqual([sheet.cell(row, 1).value for row in range(4, 10)],
                                      ['Head A', None, None, None, 'Head B', None])
-                    self.assertEqual([fixtures.source_cell(sheet, 'CD', row).value for row in range(2, 8)],
+                    self.assertEqual([fixtures.source_literal(fixtures.source_cell(sheet, 'CD', row))
+                                      for row in range(2, 8)],
                                      raw['CD'].tolist())
                     # The exported merge remains an ordinary editable Excel merge.
-                    sheet.unmerge_cells('B3:B4')
-                    sheet['B4'] = 'Edited caption'
+                    sheet.unmerge_cells('B4:B5')
+                    sheet['B5'] = 'Edited caption'
                     edited = Path(folder) / f'edited-{native}.xlsx'
                     book.save(edited)
-                    self.assertEqual(load_workbook(edited)['Match Original (WO Card)']['B4'].value, 'Edited caption')
+                    self.assertEqual(load_workbook(edited)['Match Original (WO Card)']['B5'].value, 'Edited caption')
 
     def test_wafer_sheet_references_original_in_first_appearance_order_in_both_modes(self):
         raw = pd.DataFrame({"Wafer ID": ["W2", "W1", "W2", "W1"], "Die Seq": ["01", "01", "02", "02"],
@@ -1073,17 +1021,17 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 original = book["Match Original (WO Card)"]
                 original_panels = original._charts if native else original._images
                 self.assertGreaterEqual(len(original_panels), 1)
-                self.assertEqual([fixtures.source_cell(original, 'CD', row).value for row in range(2, 6)], ["1.000", "8.000", "2.000", "9.000"])
+                self.assertEqual([fixtures.source_literal(fixtures.source_cell(original, 'CD', row)) for row in range(2, 6)], ["1.000", "8.000", "2.000", "9.000"])
                 self.assertFalse(any(c.value == 'CD Reference (NOVA)' for c in original[1]))
-                self.assertEqual([original.cell(row, 6).value for row in range(3, 7)], [3, 17, 5, 19])
-                raw_letter = fixtures.source_cell(original, 'CD', 2).column_letter
-                ref_letter = original.cell(2, 6).column_letter
+                self.assertEqual([original.cell(row, 6).value for row in range(4, 8)], [3, 17, 5, 19])
+                raw_letter = 'D'
+                ref_letter = 'F'
                 wafer = book["Match Wafer (WO Card)"]
-                self.assertEqual([wafer.cell(row, 3).value for row in range(3, 7)], ["01", "02", "01", "02"])
-                self.assertEqual([wafer.cell(row, 2).value for row in range(3, 7)], ["W2", None, "W1", None])
-                for row, source_row in zip(range(3, 7), (2, 4, 3, 5)):
+                self.assertEqual([wafer.cell(row, 3).value for row in range(4, 8)], ["01", "02", "01", "02"])
+                self.assertEqual([wafer.cell(row, 2).value for row in range(4, 8)], ["W2", None, "W1", None])
+                for row, source_row in zip(range(4, 8), (4, 6, 5, 7)):
                     self.assertIn(f"'Match Original (WO Card)'!${raw_letter}${source_row}", wafer.cell(row, 4).value)
-                    self.assertIn(f"'Match Original (WO Card)'!${ref_letter}${source_row + 1}", wafer.cell(row, 6).value)
+                    self.assertIn(f"'Match Original (WO Card)'!${ref_letter}${source_row}", wafer.cell(row, 6).value)
                 panels = wafer._charts if native else wafer._images
                 self.assertEqual(len(panels), 3, "Match, Wafer Trend and Wafer Bias, without a Group overview")
                 panel_cells = [
@@ -1096,10 +1044,10 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 self.assertGreater(widths[-1], 0)
                 self.assertLess(widths[-1], 25, "Small wafer sheets must stay tight")
                 if native:
-                    categories = panels[1].series[0].cat.strRef
+                    categories = panels[1].series[0].cat.multiLvlStrRef
                     self.assertEqual(categories.f,
-                                     "'Match Wafer (WO Card)'!$C$3:$C$6")
-                    self.assertEqual([point.v for point in categories.strCache.pt],
+                                     "'Match Wafer (WO Card)'!$B$4:$C$7")
+                    self.assertEqual([point.v for point in categories.multiLvlStrCache.lvl[0].pt],
                                      ['01', '02', '01', '02'])
         self.assertAlmostEqual(widths[0], widths[1], places=4)
         after = self.window.workspace_snapshot()

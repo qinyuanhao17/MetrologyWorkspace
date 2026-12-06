@@ -1271,13 +1271,14 @@ class WorkbookPerformanceTests(unittest.TestCase):
                 path = window.export_excel(Path(folder) / "immediate.xlsx")
                 from openpyxl import load_workbook
                 exported = load_workbook(path)
-                helper = exported["_Plot data"]
                 original = exported['Match Original (WO Card)']
                 source_column = next(cell.column for cell in reversed(original[1]) if cell.value == 'CD')
                 saved_raw = [original.cell(row, source_column).value for row in range(2, 5)]
-                self.assertAlmostEqual(helper["K10"].value, 2)
-                self.assertAlmostEqual(helper["K11"].value, 0)
-                self.assertEqual(saved_raw, ["2.000", "3.000", "4.000"])
+                self.assertEqual(original["B1"].value, "=SLOPE(E4:E6,C4:C6)")
+                self.assertEqual(original["D1"].value, "=INTERCEPT(E4:E6,C4:C6)")
+                self.assertEqual(saved_raw, [2., 3., 4.])
+                self.assertTrue(all(original.cell(row, source_column).number_format == '0.000'
+                                    for row in range(2, 5)))
                 exported.close()
             app.processEvents()
             self.assertAlmostEqual(window.result.card("CD").intercept, 0)

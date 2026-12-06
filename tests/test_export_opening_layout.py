@@ -11,7 +11,7 @@ from openpyxl import Workbook, load_workbook
 from PIL import Image
 from PyQt6.QtCore import QThread
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import QFileDialog, QProgressBar, QProgressDialog
 
 from metrology_app import export_job
 from metrology_app.excel_export import style_workbook, write_fullmap
@@ -50,19 +50,22 @@ class ExportOpeningLayoutTests(unittest.TestCase):
                         super().paintEvent(event)
                 def prepare():
                     dialogs = self.window.findChildren(QProgressDialog)
+                    bars = [bar for dialog in dialogs for bar in dialog.findChildren(QProgressBar)]
                     observed.append((any(d.isVisible() for d in dialogs), bool(painted),
-                                     QThread.currentThread() == APP.thread()))
+                                     QThread.currentThread() == APP.thread(),
+                                     [(bar.isVisible(), bar.minimum(), bar.maximum(), bar.isTextVisible())
+                                      for bar in bars]))
                     raise ValueError('Owned preparation failure')
                 target = Path(folder) / 'existing.xlsx'
                 target.write_bytes(b'preserve previous export')
                 with patch.object(export_job, 'QProgressDialog', PaintedProgress), \
                         patch.object(self.window, 'excel_export_snapshot', side_effect=prepare), \
                         patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
-                        patch.object(QMessageBox, 'warning') as warning:
+                        patch.object(export_job, 'show_export_complete') as complete:
                     action.trigger()
                     self.wait_finished()
-                    self.assertEqual(observed, [(True, True, True)])
-                    self.assertIn('Owned preparation failure', warning.call_args.args[2])
+                    self.assertEqual(observed, [(True, True, True, [(True, 0, 0, False)])])
+                    self.assertIn('Owned preparation failure', complete.call_args.kwargs['error'])
                 self.assertTrue(self.window.export_action.isEnabled())
                 self.assertTrue(self.window.images_action.isEnabled())
                 self.assertEqual(target.read_bytes(), b'preserve previous export')
@@ -85,12 +88,13 @@ class ExportOpeningLayoutTests(unittest.TestCase):
                 book = load_workbook(self.window.export_excel(Path(folder) / f'{native}.xlsx', native=native))
                 try:
                     for sheet in (s for s in book if s.title.startswith('Match ')):
-                        self.assertEqual(sheet['A1'].value, 'CD')
+                        self.assertEqual(sheet['A1'].value, 'Slope')
+                        self.assertEqual(sheet['A2'].value, 'CD')
                         panels = sheet._charts if native else sheet._images
                         column, row = fixtures.drawing_cell(panels[0], sheet)
                         self.assertEqual(row, 4)
                         self.assertEqual(column, 0)
-                        self.assertEqual(sheet.freeze_panes, 'A3')
+                        self.assertEqual(sheet.freeze_panes, 'A4')
                 finally:
                     book.close()
 
@@ -135,7 +139,9 @@ class ExportOpeningLayoutTests(unittest.TestCase):
         self.assertEqual(self.window._recent_wkb_paths, paths[:20])
         self.assertEqual(len(self.window.open_recent_menu.actions()), 20)
 
-    def test_dense_original_remains_a_complete_scatter_and_two_point_line_panels(self):
+    def test_dense_original_trend_and_bias_leave_space_around_end_markers(self):
+        from metrology_app.excel_export import _parameter_data, original_trend_layout, parameter_figure
+
         count = 600
         self.window.set_reference_frame(pd.DataFrame({'CD Reference': [2 * i + 1 for i in range(count)]}))
         self.window.set_raw_frame(pd.DataFrame({'Wafer ID': ['W1'] * count,
@@ -144,26 +150,52 @@ class ExportOpeningLayoutTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             book = load_workbook(self.window.export_excel(Path(folder) / 'dense.xlsx'))
             try:
-                match, trend, bias = book['Match Original (WO Card)']._charts
+                sheet = book['Match Original (WO Card)']
+                match, trend, bias = sheet._charts
+                self.assertEqual([cell.value for cell in sheet[3][:6]],
+                                 ['Wafer', 'Die Seq', 'Row No', 'PMISH', 'PMISH+Card', 'KLA'])
                 self.assertEqual(match.scatterStyle, 'marker')
                 self.assertTrue(match.series[0].graphicalProperties.line.noFill)
                 self.assertEqual(match.series[0].marker.size, 5)
-                self.assertTrue(match.series[0].yVal.numRef.f.endswith('$E$3:$E$602'))
+                self.assertTrue(match.series[0].yVal.numRef.f.endswith('$F$4:$F$603'))
                 label = match.series[0].trendline.trendlineLbl
                 self.assertEqual(label.txPr.p[0].pPr.algn, 'ctr')
                 layout = label.layout.manualLayout
                 self.assertAlmostEqual(layout.x + layout.w / 2, .5)
                 self.assertEqual(match.title.tx.rich.p[0].pPr.algn, 'ctr')
                 for panel in (trend, bias):
-                    self.assertTrue(panel.marker)
-                    self.assertEqual(panel.x_axis.tickMarkSkip, panel.x_axis.tickLblSkip)
+                    self.assertTrue(panel.x_axis.delete)
+                    lower, upper = panel.x_axis.scaling.min, panel.x_axis.scaling.max
+                    plot_px = panel.anchor.ext.cx / 9525 * panel.layout.manualLayout.w
+                    x_sheet, address = panel.series[0].xVal.numRef.f.rsplit('!', 1)
+                    self.assertEqual(x_sheet, "'Match Original (WO Card)'")
+                    positions = [row[0].value for row in sheet[address]]
+                    self.assertEqual(positions, list(range(1, count + 1)))
+                    self.assertGreater((positions[0] - lower) / (upper - lower) * plot_px, 6)
+                    self.assertGreater((upper - positions[-1]) / (upper - lower) * plot_px, 6)
                     for series in panel.series:
+                        self.assertTrue(series.yVal.numRef.f.startswith("'Match Original (WO Card)'!"))
                         self.assertEqual(series.marker.symbol, 'circle')
                         self.assertEqual(series.marker.size, 6)
                         self.assertEqual(series.graphicalProperties.line.w, 31750)
                         self.assertFalse(series.graphicalProperties.line.noFill)
             finally:
                 book.close()
+        result = self.window.result
+        data = _parameter_data(result, 'CD', order='original')
+        sequence = original_trend_layout(data)
+        for panel in ('Trend', 'Bias'):
+            figure = parameter_figure('CD', data, result.card('CD'), 'Preview', 'All',
+                                      panel=panel, sequence=sequence)
+            try:
+                axis = figure.axes[0]
+                lower, upper = axis.get_xlim()
+                first, last = axis.lines[0].get_xdata()[[0, -1]]
+                plot_px = axis.bbox.width * 96 / figure.dpi
+                self.assertGreater((first - lower) / (upper - lower) * plot_px, 6)
+                self.assertGreater((upper - last) / (upper - lower) * plot_px, 6)
+            finally:
+                figure.clear()
 
 
 class ReportAndPreferenceTests(unittest.TestCase):

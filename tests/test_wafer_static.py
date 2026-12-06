@@ -43,6 +43,39 @@ def map_fixture(wafers=2, metrics=5):
 
 
 class StaticWaferTests(unittest.TestCase):
+    def test_ctrl_click_adds_and_removes_wafer_map_points(self):
+        from metrology_app.window import MainWindow
+
+        window = MainWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        self.addCleanup(window.plot_page.stop)
+        frame, _ = map_fixture(1, 1)
+        window.set_table(frame, "Raw Data")
+        window._set_checked_values(window.parameter_list, ["P0"])
+        window.update_plan()
+        page = window.plot_page
+        window.tabs.setCurrentWidget(page)
+        window.show()
+        page.selector.selectAll()
+        page.draw_maps()
+        finish_graphics(page)
+        APP.processEvents()
+        panel = page.map_grid.panels[0]
+        first, second = (int(panel.point_rows()[index]) for index in (10, 20))
+
+        def click(index, modifier=Qt.KeyboardModifier.NoModifier):
+            position = page.scroll.mapFromScene(panel.mapToScene(QPointF(*panel._pixel_positions[index])))
+            QTest.mouseClick(page.scroll.viewport(), Qt.MouseButton.LeftButton, modifier, pos=position)
+
+        click(10)
+        click(20, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(window._chart_edits.preview_rows, {first, second})
+        click(10, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(window._chart_edits.preview_rows, {second})
+        click(20, Qt.KeyboardModifier.ControlModifier)
+        self.assertFalse(window._chart_edits.preview_rows)
+
     def test_radius_remove_hides_point_recalculates_stats_and_restores(self):
         from metrology_app.window import MainWindow
         window = MainWindow()

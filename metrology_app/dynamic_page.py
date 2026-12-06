@@ -356,6 +356,13 @@ class DynamicPage(QWidget):
         self._grr_task = LatestTask(
             lambda job, _cancelled: dynamic_grr.evaluate(job), self._accept_grr, self._fail_grr, self,
         )
+        self._grr_template_task = LatestTask(
+            lambda source, _cancelled: dynamic_grr.load_template(source),
+            self._accept_grr_template, self._fail_grr_template, self,
+        )
+        self._grr_template_task.changed.connect(
+            lambda: self.load_grr_button.setEnabled(not self._grr_template_task.busy),
+        )
 
         self.message = QLabel(objectName="subtitle")
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -859,14 +866,18 @@ class DynamicPage(QWidget):
         source, _ = QFileDialog.getOpenFileName(self, "Load GRR Template", "", "Excel Workbook (*.xlsx)")
         if not source:
             return
-        try:
-            dynamic_grr.install_template(source)
-        except Exception as error:
-            QMessageBox.warning(self, "Could not load GRR template", str(error))
-            return
+        self.grr_status.setText("Loading GRR template…")
+        self._grr_template_task.submit(source)
+
+    def _accept_grr_template(self, template):
+        dynamic_grr.install_loaded_template(template)
         self._cancel_grr()
         self._grr_saved_inputs = None
-        self._refresh_grr(activate=True)
+        self._refresh_grr(activate=True, template_loaded=True)
+
+    def _fail_grr_template(self, error):
+        self.grr_status.clear()
+        QMessageBox.warning(self, "Could not load GRR template", error)
 
     @property
     def grr_requested(self):
@@ -909,12 +920,15 @@ class DynamicPage(QWidget):
             self._grr_preview_path = None
 
     def close_grr_preview(self):
+        self._grr_template_task.cancel()
         self._cancel_grr()
         if self._grr_preview_directory is not None:
             self._grr_preview_directory.cleanup()
             self._grr_preview_directory = None
 
-    def _refresh_grr(self, *, activate=False):
+    def _refresh_grr(self, *, activate=False, template_loaded=False):
+        if self._grr_template_task.busy and not template_loaded:
+            return
         template = dynamic_grr.cached_template_path()
         installed = template.is_file()
         self.load_grr_button.setToolTip(
@@ -943,7 +957,10 @@ class DynamicPage(QWidget):
                         self._cancel_grr()
                         self._grr_job = job
                         self._grr_messages = {**messages, **{name: ("Calculating GRR...", "") for name in valid}}
-                        self._grr_timer.start()
+                        if template_loaded:
+                            self._start_grr()
+                        else:
+                            self._grr_timer.start()
                     else:
                         self._grr_messages.update(messages)
         self._show_grr_results()

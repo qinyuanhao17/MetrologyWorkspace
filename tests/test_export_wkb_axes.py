@@ -3,8 +3,6 @@ from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
-from xml.etree import ElementTree as ET
-from zipfile import ZipFile
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
@@ -14,10 +12,6 @@ from metrology_app.analysis_export import append_report
 from metrology_app.excel_export import write_fullmap
 from tests import test_excel_export as fixtures
 from tests.match_fixtures import configure_match_fixture
-
-NS = {'d': 'http://schemas.openxmlformats.org/drawingml/2006/chartDrawing',
-      'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
-
 
 class ExportWkbAxesTests(unittest.TestCase):
     tearDown = fixtures.ExcelExportTests.tearDown
@@ -53,75 +47,20 @@ class ExportWkbAxesTests(unittest.TestCase):
                 finally:
                     book.close()
 
-    def test_group_and_wafer_have_full_height_separate_footer_levels(self):
+    def test_group_and_wafer_have_separate_native_category_levels(self):
         with tempfile.TemporaryDirectory() as folder:
             path = self.window.export_excel(Path(folder) / 'footer.xlsx')
-            with ZipFile(path) as archive:
-                parts = [ET.fromstring(archive.read(name)) for name in archive.namelist()
-                         if name.startswith('xl/drawings/identity-')]
-                def sheet_part(prefix):
-                    return next(root for root in parts
-                                if any(s.get('textlink', '').startswith(prefix)
-                                       for s in root.findall('.//d:sp', NS)))
-
-                def captions_for(root):
-                    return [
-                        (anchor, ''.join(
-                            t.text or ''
-                            for t in anchor.findall('.//a:t', NS)))
-                        for anchor in root
-                        if anchor.find('d:sp[@textlink]', NS) is not None
-                        and anchor.find(
-                            'd:sp/d:nvSpPr/d:cNvPr', NS)
-                        .get('name', '').startswith('Caption')]
-
-                group = sheet_part("'Match Group (")
-                group_names = [text for _anchor, text in captions_for(group)]
-                self.assertFalse(any(name.startswith(('W1', 'W2'))
-                                     for name in group_names))
-                self.assertEqual(
-                    group_names, ['Old Unknown', 'New MM1'])
-                shape_names = [
-                    anchor.find('d:sp/d:nvSpPr/d:cNvPr', NS).get('name')
-                    for anchor in group
-                    if anchor.find('d:sp/d:nvSpPr/d:cNvPr', NS) is not None]
-                self.assertTrue(any(
-                    name.startswith('Die Seq tick')
-                    for name in shape_names))
-                self.assertTrue(any(
-                    name.startswith('Die Seq axis title')
-                    for name in shape_names))
-                self.assertFalse(any(
-                    anchor.find('d:sp/d:nvSpPr/d:cNvPr', NS)
-                    .get('name').startswith('Leader')
-                    for anchor in group))
-
-                shown = sheet_part("'Match Group show Wafer")
-                captions = captions_for(shown)
-                names = [text for _, text in captions]
-                self.assertEqual(names.count('W1'), 2)
-                self.assertEqual(names.count('W2'), 2)
-                wafer_y = [float(anchor.find('d:from/d:y', NS).text)
-                           for anchor, text in captions if text.startswith('W')]
-                group_y = [float(anchor.find('d:from/d:y', NS).text)
-                           for anchor, text in captions
-                           if text in ('Old Unknown', 'New MM1')]
-                self.assertTrue(group_y and min(group_y) > max(wafer_y))
-                boundaries = [anchor for anchor in shown if 'boundary' in
-                              anchor.find('d:sp/d:nvSpPr/d:cNvPr', NS).get('name').lower()]
-                self.assertGreaterEqual(len(boundaries), 8)
-                group_boundaries = [
-                    anchor for anchor in boundaries
-                    if anchor.find('d:sp/d:nvSpPr/d:cNvPr', NS)
-                    .get('name').lower().startswith('group boundary')]
-                self.assertTrue(group_boundaries)
-                self.assertTrue(all(
-                    float(anchor.find('d:from/d:y', NS).text) < min(wafer_y)
-                    and float(anchor.find('d:to/d:y', NS).text)
-                    > max(group_y)
-                    for anchor in group_boundaries))
-                self.assertTrue(all(float(a.find('d:to/d:y', NS).text) -
-                                    float(a.find('d:from/d:y', NS).text) >= .06 for a in boundaries))
+            book = load_workbook(path)
+            try:
+                group = book['Match Group (WO Card)']._charts[1].series[0].cat.multiLvlStrRef
+                full = book['Match Group show Wafer(WO Card)']._charts[1].series[0].cat.multiLvlStrRef
+                self.assertEqual([p.v for p in group.multiLvlStrCache.lvl[-1].pt], ['Old Unknown', 'New MM1'])
+                self.assertEqual([p.v for p in full.multiLvlStrCache.lvl[-1].pt], ['Old Unknown', 'New MM1'])
+                self.assertEqual([p.v for p in full.multiLvlStrCache.lvl[1].pt], ['W1', 'W2', 'W1', 'W2'])
+                self.assertEqual(len(group.multiLvlStrCache.lvl), 2)
+                self.assertEqual(len(full.multiLvlStrCache.lvl), 3)
+            finally:
+                book.close()
 
     def test_fm_three_visual_columns_share_eight_cm_row_height(self):
         contents = BytesIO()

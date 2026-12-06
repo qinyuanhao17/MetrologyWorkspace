@@ -2606,11 +2606,13 @@ class MatchingWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             from openpyxl import load_workbook
 
-            report = load_workbook(window.export_excel(Path(folder) / "units.xlsx"), read_only=True)
+            from tests.test_export_source_layout import title_text
+
+            report = load_workbook(window.export_excel(Path(folder) / "units.xlsx"))
             try:
-                units = {unit for label, unit in report["_Plot data"].iter_rows(min_col=10, max_col=11, values_only=True)
-                         if label == "Unit"}
-                self.assertEqual(units, {"Å", "nm"})
+                labels = {title_text(chart.y_axis.title)
+                          for chart in report["Match Original (WO Card)"]._charts}
+                self.assertTrue({"Bias (Å)", "Bias (nm)"} <= labels)
             finally:
                 report.close()
             path = window.save_workbook(Path(folder) / "units.mwkb")
@@ -6171,8 +6173,8 @@ class MatchingWindowTests(unittest.TestCase):
 
             with pd.ExcelFile(excel_path, engine="openpyxl") as book:
                 self.assertEqual(book.sheet_names, [
-                    "_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)",
-                    "RSQ (WO Card)", "FullMap (WO Card)", "FullMap (W Card)",
+                    "Match Original (WO Card)", "Match Wafer (WO Card)",
+                    "RSQ (WO Card)", "Wafer Mean Sigma (WO Card)", "FullMap (WO Card)", "FullMap (W Card)",
                     "Wafer Map   Radius 1 F (W Card)",
                 ])
             from openpyxl import load_workbook

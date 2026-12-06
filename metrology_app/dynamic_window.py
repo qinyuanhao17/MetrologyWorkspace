@@ -20,6 +20,7 @@ class DynamicWindow(DataWorkspaceWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Dynamic")
+        self._grr_excel = None
         # Dynamic owns its input; its menu exposes local Data selection only.
         # Retain the saved scope fields for existing WKB compatibility.
         self.data_menu.removeAction(self.workbook_selection_action)
@@ -144,9 +145,19 @@ class DynamicWindow(DataWorkspaceWindow):
         if hasattr(self, "dynamic_trend"):
             self.dynamic_trend.set_input(self._frame, self.selection, self.dynamic_page.detrend_results)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._grr_excel is None:
+            self._grr_excel = dynamic_grr.ExcelPrewarm()
+            self.destroyed.connect(self._grr_excel.close)
+
     def closeEvent(self, event):
         super().closeEvent(event)
         if event.isAccepted():
+            if self._grr_excel is not None:
+                self.destroyed.disconnect(self._grr_excel.close)
+                self._grr_excel.close()
+                self._grr_excel = None
             self.dynamic_page.close_grr_preview()
             self.measurement_floating_editor.dock()
 

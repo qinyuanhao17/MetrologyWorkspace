@@ -432,21 +432,28 @@ class MatchAnalysisResult:
                 slope, intercept, r_squared = card.slope, card.intercept, card.r_squared
             else:
                 slope = intercept = r_squared = np.nan
-            group_label = "Not grouped"
-            if self.group_plan.enabled:
-                labels = list(dict.fromkeys(
-                    self.group_plan.labels[self.source_rows[row]] for row in measurement.rows
-                ))
-                group_label = ("Mixed: " if len(labels) > 1 else "") + " / ".join(labels)
             rows.append({
                 "Wafer": measurement.label,
-                "Group": group_label,
+                "Group": self._wafer_group_label(measurement.rows),
                 "Slope": slope,
                 "Intercept": intercept,
                 "R²": r_squared,
                 "Valid pairs": int(valid.sum()),
             })
         return pd.DataFrame(rows, columns=["Wafer", "Group", "Slope", "Intercept", "R²", "Valid pairs"])
+
+    def _wafer_group_label(self, rows):
+        if not self.group_plan.enabled:
+            return "Not grouped"
+        labels = list(dict.fromkeys(self.group_plan.labels[self.source_rows[row]] for row in rows))
+        return ("Mixed: " if len(labels) > 1 else "") + " / ".join(labels)
+
+    def wafer_statistics_index(self, *, group_order=False):
+        """Measurement labels and source rows for the Wafer reports."""
+        _, measurements = self._wafer_summary_groups(group_order=group_order)
+        return [(measurement.label, self._wafer_group_label(measurement.rows),
+                 tuple(self.source_rows[row] for row in measurement.rows))
+                for measurement in measurements]
 
     def group_card(self, parameter, key):
         cache_key = (parameter, key)

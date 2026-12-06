@@ -16,6 +16,7 @@ A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 P = 'http://schemas.openxmlformats.org/package/2006/relationships'
 T = 'http://schemas.openxmlformats.org/package/2006/content-types'
+NATIVE_PLOT_TOP = .15
 
 
 def _child(parent, namespace, tag, text=None, **attributes):
@@ -86,20 +87,24 @@ def footer_geometry(labels):
 
 def _drawing(
         labels, geometry=(.10, .85), width_px=None, *,
-        axis_ticks=(), axis_range=None):
+        axis_ticks=(), axis_range=None, axis_title='Die Seq', keep_all_ticks=False, dividers_only=False):
     root = ET.Element(f'{{{C}}}userShapes')
     left, width = geometry
     plot_bottom, rows = footer_geometry(labels)
     index = 1
     group_edges = {item['start'] for item in labels if item.get('role') == 'group'}
     for role in ('wafer', 'group'):
-        edges = {item['start'] for item in labels if item.get('role', 'wafer') == role and item['start'] > 0}
+        edges = {item['start'] for item in labels
+                 if item.get('role', 'wafer') == role and 0 < item['start'] < 1
+                 and item.get('plot_divider', True)}
         for edge in sorted(edges - group_edges if role == 'wafer' else edges):
             x = left + width * edge
-            _shape(root, index, f'{role.title()} plot divider', (x, .15), (x, plot_bottom),
+            _shape(root, index, f'{role.title()} plot divider', (x, NATIVE_PLOT_TOP), (x, plot_bottom),
                    color='C8C8C8' if role == 'wafer' else '000000', width=9525 if role == 'wafer' else 19050,
                    dashed=True)
             index += 1
+    if dividers_only:
+        return ET.tostring(root, encoding='utf-8', xml_declaration=True)
     for level, (top, bottom) in rows.items():
         entries = [item for item in labels if item.get('level', 0) == level]
         dense_wafers = entries[0].get('role', 'wafer') == 'wafer' and len(entries) > 12
@@ -118,7 +123,7 @@ def _drawing(
     if axis_ticks and axis_range is not None:
         index = _axis_tick_labels(
             root, labels, geometry, width_px, index,
-            axis_ticks, axis_range)
+            axis_ticks, axis_range, axis_title, keep_all_ticks)
     # Group boundaries span both footer levels. Paint every caption last so
     # those later structural lines cannot cross the Wafer text above it.
     captions = [anchor for anchor in root if anchor.find(f'{{{D}}}sp/{{{D}}}txBody') is not None]
@@ -183,8 +188,9 @@ def caption_boxes(labels, geometry=(.10, .85), *, width_px=None):
 
 
 def _axis_tick_labels(
-        root, labels, geometry, width_px, index, axis_ticks, axis_range):
-    """Cell-linked, sparse Die Seq ticks beneath a numeric chart axis."""
+        root, labels, geometry, width_px, index, axis_ticks, axis_range,
+        axis_title='Die Seq', keep_all_ticks=False):
+    """Draw cell-linked ticks at their chart positions."""
     from matplotlib.backends.backend_agg import RendererAgg
     from matplotlib.font_manager import FontProperties
     left, plot_width = geometry
@@ -195,7 +201,7 @@ def _axis_tick_labels(
     low, high = (float(value) for value in axis_range)
     span = max(1e-12, high - low)
     plot_bottom, rows = footer_geometry(labels)
-    footer_top = min(top for top, _bottom in rows.values())
+    footer_top = min((top for top, _bottom in rows.values()), default=.95)
     tick_top, tick_bottom = plot_bottom + .01, plot_bottom + .045
     title_top = tick_bottom + .008
     title_bottom = min(footer_top - .006, title_top + .04)
@@ -209,27 +215,26 @@ def _axis_tick_labels(
             default=0) + 8
         fraction = min(1., max(0., (position - low) / span))
         center_px = (left + plot_width * fraction) * width_px
-        if tick_index == 0 or center_px - measure / 2 > last_right + 4:
+        if keep_all_ticks or tick_index == 0 or center_px - measure / 2 > last_right + 4:
             selected.append((fraction, measure / width_px, label, source))
             last_right = center_px + measure / 2
     for fraction, label_width, label, source in selected:
         center = left + plot_width * fraction
         _shape(
-            root, index, 'Die Seq tick',
+            root, index, f'{axis_title} tick',
             (center - label_width / 2, tick_top),
             (center + label_width / 2, tick_bottom),
             text=label, source=source)
         index += 1
-    title = 'Die Seq'
     title_width = (
         renderer.get_text_width_height_descent(
-            title, title_font, False)[0] + 12) / width_px
+            axis_title, title_font, False)[0] + 12) / width_px
     center = left + plot_width / 2
     _shape(
-        root, index, 'Die Seq axis title',
+        root, index, f'{axis_title} axis title',
         (center - title_width / 2, title_top),
         (center + title_width / 2, title_bottom),
-        text=title)
+        text=axis_title)
     return index + 1
 
 
@@ -247,8 +252,9 @@ def _captions(
 
 def write_identity_drawings(book, path, checkpoint):
     """Extend only the unpublished temporary XLSX; existing parts stay intact."""
-    charts = [(chart, chart._identity_captions) for sheet in book for chart in sheet._charts
-              if getattr(chart, '_identity_captions', None)]
+    charts = [(chart, getattr(chart, '_identity_captions', None) or ())
+              for sheet in book for chart in sheet._charts
+              if getattr(chart, '_identity_captions', None) or getattr(chart, '_identity_axis_ticks', None)]
     if not charts:
         return
     replacements, additions = {}, {}
@@ -272,7 +278,10 @@ def write_identity_drawings(book, path, checkpoint):
                 getattr(chart, '_identity_geometry', (.10, .85)),
                 chart.width * 96 / 2.54,
                 axis_ticks=getattr(chart, '_identity_axis_ticks', ()),
-                axis_range=getattr(chart, '_identity_axis_range', None))
+                axis_range=getattr(chart, '_identity_axis_range', None),
+                axis_title=getattr(chart, '_identity_axis_title', 'Die Seq'),
+                keep_all_ticks=getattr(chart, '_identity_keep_all_ticks', False),
+                dividers_only=getattr(chart, '_identity_dividers_only', False))
             _child(content_types, T, 'Override', PartName='/' + drawing_path,
                    ContentType='application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml')
         replacements['[Content_Types].xml'] = ET.tostring(content_types, encoding='utf-8', xml_declaration=True)

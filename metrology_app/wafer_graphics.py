@@ -74,13 +74,20 @@ class StaticMapView(pg.GraphicsView):
         self._set_panel_selection(panel, picked, modifiers)
 
     def _click_panel_point(self, panel, point, modifiers):
+        toggle = modifiers & Qt.KeyboardModifier.ControlModifier
         if panel is None:
-            if self.data_point_edits is not None:
+            if self.data_point_edits is not None and not toggle:
                 self.data_point_edits.clear_highlight()
             return
         local = panel.mapFromScene(self.mapToScene(point))
         row = panel.point_row(local)
-        self._set_panel_selection(panel, {row} if row is not None else set(), modifiers)
+        picked = {row} if row is not None else set()
+        if toggle:
+            if picked:
+                current = self._box_selection.get(self._panel_key(panel), set())
+                self._set_panel_selection(panel, current ^ picked)
+        else:
+            self._set_panel_selection(panel, picked, modifiers)
 
     def _set_panel_selection(self, panel, picked, modifiers=Qt.KeyboardModifier.NoModifier):
         key = self._panel_key(panel)

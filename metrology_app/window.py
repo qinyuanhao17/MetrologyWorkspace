@@ -307,22 +307,24 @@ class MainWindow(QMainWindow):
         return self.export_excel(target, native=False)
 
     def export_excel_dialog(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Excel", "analysis.xlsx", "Excel Workbook (*.xlsx)")
+        from .export_job import default_export_path, start_export
+        default = default_export_path(self, 'analysis.xlsx')
+        path, _ = QFileDialog.getSaveFileName(self, "Export Excel", default, "Excel Workbook (*.xlsx)")
         if path:
             try:
                 from .analysis_export import capture_window
-                from .export_job import start_export
-                start_export(self, path, lambda: capture_window(self))
+                start_export(self, path, lambda **options: capture_window(self, **options))
             except Exception as error:
                 QMessageBox.warning(self, "Cannot export Excel", str(error))
 
     def export_matplotlib_dialog(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", "analysis-matplotlib.xlsx", "Excel Workbook (*.xlsx)")
+        from .export_job import default_export_path, start_export
+        default = default_export_path(self, 'analysis-matplotlib.xlsx')
+        path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)")
         if path:
             try:
                 from .analysis_export import capture_window
-                from .export_job import start_export
-                start_export(self, path, lambda: capture_window(self), native=False)
+                start_export(self, path, lambda **options: capture_window(self, **options), native=False)
             except Exception as error:
                 QMessageBox.warning(self, "Cannot export Matplotlib", str(error))
 

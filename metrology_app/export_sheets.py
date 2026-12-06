@@ -4,66 +4,82 @@ from openpyxl.formula import Tokenizer
 
 def export_sheet_names(snapshot, *, matching):
     """Plan the writer's visible names without rendering charts or writing cells."""
+    return list(export_sheet_contents(snapshot, matching=matching))
+
+
+def export_sheet_contents(snapshot, *, matching):
+    """Associate each visible sheet name with its source for chart previews."""
     from .excel_export import (
         group_show_wafer_sheet_title, sheet_title, stage_suffix)
-    names, used = [], set()
-    def add(title, suffix=''):
-        names.append(sheet_title(title, used, suffix))
+    sheets, used = {}, set()
+    def add(title, suffix='', kind='data', source=None):
+        sheets[sheet_title(title, used, suffix)] = kind, source
     def report_names(report, prefix=''):
         suffix = report['suffix']
         if report.get('kind') == 'dynamic' or any(name.startswith('Pivot ') for name in report['frames']):
-            add(prefix + 'Dynamic', suffix)
+            add(prefix + 'Dynamic', suffix, 'dynamic', report)
         elif 'fullmap_parameters' in report:
-            add(prefix + 'FullMap', suffix)
+            add(prefix + 'FullMap', suffix, 'fullmap', (
+                report['frames']['Data'], report['fullmap_parameters'], report.get('plot_labels'),
+                report['pictures'], report.get('include_fullmap_trends', True), report.get('picture_shapes')))
         else:
             for name in report['frames']:
                 add(prefix + name, suffix)
-            for name in dict.fromkeys(plot['sheet'] for plot in report['plots']):
-                add(prefix + name, suffix)
-            for name, _contents, _note in report['pictures']:
-                add(prefix + name, suffix)
+            plots_by_sheet = {}
+            for plot in report['plots']:
+                plots_by_sheet.setdefault(plot['sheet'], []).append(plot)
+            for name, plots in plots_by_sheet.items():
+                add(prefix + name, suffix, 'plots', plots)
+            for picture in report['pictures']:
+                add(prefix + picture[0], suffix, 'pictures', ([picture], report.get('picture_shapes')))
     if not matching:
         report_names(snapshot)
-        return names
-    sheet_title('_Plot data', used)
+        return sheets
+    from .wafer_statistics_export import SHEET_TITLE, statistics_index
     reports = snapshot.get('reports', ())
     scopes = set()
     for workbook, result, _raw, stage_frames in snapshot['stages']:
         suffix = stage_suffix(result.result_mode)
-        add('Match Original', suffix)
+        add('Match Original', suffix, 'match', (workbook, result, 'original', False, 'all'))
         if result.group_plan.enabled:
-            add('Match Group', suffix)
-            shown = set(result.group_plan.state.get(
-                'show_wafer_groups', ()))
-            if shown.intersection(result.group_plan.group_keys):
-                names.append(
-                    group_show_wafer_sheet_title(used, suffix))
-        add('Match Wafer', suffix)
+            add('Match Group', suffix, 'match', (workbook, result, 'group', False, 'all'))
+            if result.group_plan.group_keys:
+                name = group_show_wafer_sheet_title(used, suffix)
+                sheets[name] = 'match', (workbook, result, 'group', True, 'all')
+        add('Match Wafer', suffix, 'match', (workbook, result, 'wafer', True, 'all'))
         if result.group_plan.enabled:
             for key in result.group_plan.group_keys:
-                add('Match ' + result.group_plan.label(key), suffix)
-        if str(workbook.match_type).upper() in {'NOVA', 'KLA'}:
-            for parameter in result.parameter_names:
-                try:
-                    present = len(result.wafer_summary(parameter))
-                except ValueError:
-                    present = False
-                if present:
-                    add('RSQ', suffix)
-                    break
+                add('Match ' + result.group_plan.label(key), suffix, 'match',
+                    (workbook, result, 'group', True, key))
+        index = statistics_index(result, trend_order=True)
+        if index:
+            if str(workbook.match_type).upper() in {'NOVA', 'KLA'}:
+                add('RSQ', suffix, 'rsq', result)
+            add(SHEET_TITLE, suffix, 'wafer_statistics', (result, index, snapshot.get('wafer_statistics_options', {})))
         scope = f'map.{workbook.result_mode}'
         scopes.add(scope)
-        frames = [name for name, _frame in stage_frames]
-        if any(report.get('scope') == scope for _prefix, report in reports) and 'FullMap' not in frames:
-            frames.append('FullMap')
-        for name in frames:
-            add(sheet_title(name, set(), suffix))
-    for name, _frame in snapshot.get('extra_frames', ()):
-        add(name)
+        report = next((report for _prefix, report in reports if report.get('scope') == scope), None)
+        frames = list(stage_frames)
+        if report and not any(name == 'FullMap' for name, _frame in frames):
+            frames.append(('FullMap', report['frames']['Data']))
+        for name, frame in frames:
+            if name == 'FullMap':
+                add(name, suffix, 'fullmap', (report['frames']['Data'] if report else frame,
+                    [mapping.name for mapping in workbook.mappings], snapshot.get('plot_labels'),
+                    report['pictures'] if report else (), str(workbook.match_type).upper() == 'TEM',
+                    report.get('picture_shapes') if report else None))
+            else:
+                add(sheet_title(name, set(), suffix))
+    for name, frame in snapshot.get('extra_frames', ()):
+        if name.startswith('FullMap'):
+            add(name, kind='fullmap', source=(frame, snapshot.get('fullmap_parameters', ()),
+                                            snapshot.get('plot_labels'), (), True, None))
+        else:
+            add(name)
     for prefix, report in reports:
         if report.get('scope') not in scopes:
             report_names(report, prefix)
-    return names
+    return sheets
 
 
 def _references(expression, available):

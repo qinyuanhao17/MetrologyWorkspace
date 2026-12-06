@@ -87,8 +87,10 @@ def isolated_suite(argv):
     # Fixture teardown must not wait for a human. Save/Cancel workflow tests
     # override this default locally and assert the actual document behavior.
     from PyQt6.QtWidgets import QMessageBox
+    from metrology_app import dynamic_grr
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard), \
-            patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok):
+            patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok), \
+            patch.object(dynamic_grr, "_start_excel", side_effect=OSError("Excel is isolated from unit tests")):
         return run_suite(argv)
 
 
