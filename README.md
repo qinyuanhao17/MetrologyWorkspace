@@ -1,6 +1,6 @@
 # Metrology Workspace
 
-文档更新于 **2026-12-08**。当前本地使用版为 **`v5.7.0.zx.1207`**。
+文档更新于 **2026-12-08**。当前本地使用版为 **`v5.7.0.zx.1208`**。
 
 Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Reference Summarizer**。分析工作区可单独打开，也可随 Match 工作簿保存。Reference Summarizer 支持独立的 `.ref` 工作区。当前源码的版本标记见 [VERSION](VERSION)，已有 Windows 安装包和便携 ZIP 的功能范围见对应的[发布说明](docs/releases/v5.1.0.md)。
 

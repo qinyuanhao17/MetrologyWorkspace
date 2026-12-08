@@ -270,7 +270,7 @@ def parse_nova(path: Path, cancelled=None) -> ParsedFile:
     frame = frame.loc[~repeated]
     result.total_measurement_rows = len(frame)
     for i, values in zip(frame.index, frame.itertuples(index=False, name=None)):
-        row = collapse_lbh(dict(zip(frame.columns, values)))
+        row = dict(zip(frame.columns, values))
         result.records.append({"channel": (), "data": row,
                                "path": str(path), "line": source_lines[int(i)],
                                "schema": tuple(row)})

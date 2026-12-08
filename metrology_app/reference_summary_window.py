@@ -48,7 +48,7 @@ VENDOR_DETAILS = {
     "NOVA": {
         "filter": "Reference files (*.csv *.xlsx *.xlsm)",
         "extensions": SOURCE_EXTENSIONS,
-        "description": "Combine NOVA tables, remove repeated headers, consolidate _LBH flags and de-duplicate complete rows.",
+        "description": "Combine NOVA tables, remove repeated headers, retain original _LBH columns and de-duplicate complete rows.",
     },
     "PMISH": {
         "filter": "Reference files (*.csv *.xlsx *.xlsm)",

@@ -5,7 +5,6 @@ from pathlib import Path
 
 from .reference_input import check_cancel
 
-
 REPORT_WORKBOOK = '_reports.xlsx'
 DATA_ROWS_PER_SHEET = 1_048_575  # Excel leaves one row for the column headers.
 

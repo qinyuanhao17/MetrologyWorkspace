@@ -172,6 +172,8 @@ def suggested_filename(vendor, active, sources, other=(), *, include_date=True):
 
 
 def measurement_stem(vendor, fields, sources):
+    if vendor == 'NOVA':
+        return 'Summary'
     if vendor == 'KLA':
         original_wafers = _values(sources, {'waferid'})
         if original_wafers and all(compact(value) == 'nowaferid' for value in original_wafers):

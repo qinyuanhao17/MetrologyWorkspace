@@ -220,7 +220,9 @@ class ReferenceSummaryTests(unittest.TestCase):
         self.addCleanup(window.close)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            outputs = [root / f"NOVA_{wafer}.csv" for wafer in ("W1", "W2")]
+            batch = root / 'NOVA_batch'
+            batch.mkdir()
+            outputs = [batch / 'Summary.csv', root / 'NOVA_W2.csv']
             for index, output in enumerate(outputs, 1):
                 output.write_text(f"WaferID,ToolName,CD\nW{index},Tool{index},25\n", encoding="utf-8")
             self.assertIn(window.load_files_button, window.tabs.widget(0).findChildren(QPushButton))
@@ -229,6 +231,7 @@ class ReferenceSummaryTests(unittest.TestCase):
             picker = window.summary_output_picker
             self.assertEqual([picker.itemData(index) for index in range(picker.count())],
                              [str(output) for output in outputs])
+            self.assertEqual(window.alignment._output_vendors[outputs[0]], 'NOVA')
             picker.setCurrentIndex(1)
             self.assertIn("Tool2", window.metadata_preview.toPlainText())
             self.assertEqual(window.alignment.output_picker.currentData(), str(outputs[1]))
@@ -350,7 +353,7 @@ class ReferenceSummaryTests(unittest.TestCase):
             # Python's plain TemporaryDirectory cleanup cannot traverse >260-char paths.
             shutil.rmtree(filesystem_path(root.resolve()))
 
-    def test_nova_trailing_empty_fields_keep_values_and_collapse_lbh(self):
+    def test_nova_trailing_empty_fields_keep_values_and_original_lbh(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "results.csv"
             path.write_text('WaferID,Note,CD,A_LBH,B_LBH\n'
@@ -359,11 +362,11 @@ class ReferenceSummaryTests(unittest.TestCase):
                             'W3,plain,30,,NO_LBH,\n', encoding="utf-8")
             parsed = parse_file(path, "NOVA")
             rows = [record["data"] for record in parsed.records]
-            self.assertEqual([row["LBH"] for row in rows], ["0", "1", "1"])
+            self.assertEqual([(row["A_LBH"], row["B_LBH"]) for row in rows],
+                             [("NO_LBH", "NO_LBH"), ("NO_LBH", "OTHER"), ("", "NO_LBH")])
             self.assertEqual(rows[0]["Note"], "quoted, comma")
             self.assertEqual(rows[0]["CD"], " 10.000 ")
-            self.assertNotIn("A_LBH", rows[0])
-            self.assertNotIn("B_LBH", rows[0])
+            self.assertNotIn("LBH", rows[0])
             self.assertEqual([record["line"] for record in parsed.records], [2, 3, 4])
             path.write_text('WaferID,CD\nW1,10,unexpected\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "width mismatch"):
@@ -478,7 +481,8 @@ class ReferenceSummaryTests(unittest.TestCase):
             self.assertEqual(dialog.choose_windows_folders(0, 'Load folders', folder), ())
             show.assert_called_once()
 
-    def test_nova_summary_keeps_rows_and_removes_duplicate_header_and_lbh(self):
+    def test_nova_summary_keeps_original_lbh_in_deduplication(self):
+        import pandas as pd
         from openpyxl import load_workbook
 
         with tempfile.TemporaryDirectory() as folder:
@@ -489,6 +493,7 @@ class ReferenceSummaryTests(unittest.TestCase):
                 "W1,LOT-01,PAD1,8/18/2026 12:11:14 PM,tool,lib,10,1\n"
                 "W1,LOT-01,PAD1,8/18/2026 12:11:14 PM,tool,lib,10,1\n"
                 "WaferID,LotID,SiteName,DateTime,ToolName,MARS_Library_Name,CD,CD_LBH\n"
+                "W1,LOT-01,PAD1,8/18/2026 12:11:14 PM,tool,lib,10,2\n"
                 "W2,LOT-01,PAD1,8/18/2026 12:11:14 PM,tool,lib,20,2\n",
                 encoding="utf-8",
             )
@@ -497,27 +502,30 @@ class ReferenceSummaryTests(unittest.TestCase):
             report = run_reference_summary(
                 ReferenceSummaryRequest("NOVA", (source, broken), root)
             )
-            self.assertEqual(report.result.input_rows, 3)
-            self.assertEqual(report.result.kept_rows, 2)
+            self.assertEqual(report.result.input_rows, 4)
+            self.assertEqual(report.result.kept_rows, 3)
             self.assertEqual(report.result.duplicates, 1)
             self.assertEqual(report.result.error_count, 2)
             self.assertIn('broken.csv', report.issue_lines[0])
-            output = report.result.output_dir / 'NOVA_Wafer-W1(2)_Lot-LOT-01_PAD-PAD1.csv'
+            output = report.result.output_dir / 'Summary.csv'
             self.assertTrue(output.parent.name.startswith('NOVA_20260818_121114_'))
             self.assertTrue(output.is_file())
-            self.assertNotIn("CD_LBH", output.read_text(encoding="utf-8-sig").splitlines()[0])
+            merged = pd.read_csv(output, dtype=str, keep_default_na=False)
+            self.assertEqual(merged['CD_LBH'].tolist(), ['1', '2', '2'])
+            self.assertNotIn('LBH', merged.columns)
             self.assertEqual({path.name for path in report.output_files},
                              {output.name, '_reports.xlsx', output.with_suffix('.summary.html').name})
             book = load_workbook(output.parent / '_reports.xlsx', read_only=True)
             try:
                 self.assertEqual(book.sheetnames, ['_channels', '_files', '_issues', '_provenance', '_schemas'])
-                self.assertEqual(list(book['_channels'].values)[1], (3, 1, 2, 1, output.name))
+                self.assertEqual(list(book['_channels'].values)[1], (4, 1, 3, 1, output.name))
                 self.assertEqual(list(book['_files'].values)[1][0], str(broken))
                 self.assertEqual(list(book['_issues'].values)[1][2], 'FILE')
                 self.assertEqual(list(book['_provenance'].values)[1:],
-                                 [(output.name, 2, str(source), 2), (output.name, 3, str(source), 5)])
+                                 [(output.name, 2, str(source), 2), (output.name, 3, str(source), 5),
+                                  (output.name, 4, str(source), 6)])
                 self.assertEqual(list(book['_schemas'].values)[1][2],
-                                 'WaferID | LotID | SiteName | DateTime | ToolName | MARS_Library_Name | CD | LBH')
+                                 'WaferID | LotID | SiteName | DateTime | ToolName | MARS_Library_Name | CD | CD_LBH')
             finally:
                 book.close()
             text = output.with_suffix('.summary.html').read_text(encoding='utf-8')

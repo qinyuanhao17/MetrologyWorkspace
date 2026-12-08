@@ -9,9 +9,9 @@ Feature: Summarize multi-vendor reference exports
       When the engineer runs Reference Summarizer
       Then complete duplicate measurement rows are removed
       And the source CSV files are not modified
-      And channels, files, issues, provenance and schemas are sheets in one Excel report
+      And channels, files, issues, provenance and schemas are sheets in _reports.xlsx
       And an HTML summary lists vendor metadata beside the measurement output
-      And the measurement CSV name identifies the wafer, lot and PAD where available
+      And the measurement file is named Summary.csv
       And the output folder name includes the original measurement date where available
       And the window shows counts, checks and generated files instead of a 100-row preview
 
@@ -20,13 +20,13 @@ Feature: Summarize multi-vendor reference exports
       When the engineer cancels the batch
       Then no incomplete output folder is published
 
-    Scenario: Read surplus trailing empty fields and consolidate LBH flags
+    Scenario: Read surplus trailing empty fields and retain original LBH columns
       Given NOVA data records have extra trailing empty CSV fields
       When the engineer runs Reference Summarizer
       Then all declared measurement values and original source row identities are retained
       And extra nonempty fields and short records still produce errors
-      And the original _LBH columns are replaced by one LBH column
-      And LBH is 0 only when all original flags are NO_LBH, otherwise it is 1
+      And the original _LBH columns retain their values, including blanks
+      And rows with differing _LBH values remain separate
 
     Scenario: Choose a vendor without introductory prose
       Given the Reference Summarizer window is open
