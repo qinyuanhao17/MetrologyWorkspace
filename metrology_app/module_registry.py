@@ -30,6 +30,8 @@ class ComponentRegistry:
         self._components[spec.component_id] = spec
 
     def get(self, component_id):
+        if component_id == "summarize_ref" and "reference_summary" in self._components:
+            component_id = "reference_summary"
         try:
             return self._components[component_id]
         except KeyError as error:
@@ -122,14 +124,14 @@ def create_default_registry():
         "Offline screenshot tools", create_auto_weighting_writer,
     ))
 
-    def create_ref_summary():
-        from .ref_summary_window import RefSummaryWindow
-        return RefSummaryWindow()
+    def create_reference_summary():
+        from .reference_summary_window import ReferenceSummaryWindow
+        return ReferenceSummaryWindow()
 
     registry.register(ComponentSpec(
-        "summarize_ref", "Summarize REF",
-        "Combine KLA, NOVA or PMISH REF files, preview records, and export summary Excel by PAD.",
-        "Reference data tools", create_ref_summary,
+        "reference_summary", "Reference Summarizer",
+        "Consolidate NOVA, PMISH, KLA, or CDSEM1 reference exports with checks and provenance.",
+        "Reference data tools", create_reference_summary,
     ))
     return registry
 

@@ -15,8 +15,13 @@ def plot_label_options(saved=None):
     return result
 
 
-def measurement_caption(label, options):
-    """Omit typed metadata lines, retaining the primary identity and run labels."""
+def measurement_caption(label, options, fields=None):
+    """Format structured fields or legacy typed lines without parsing literal names."""
+    if fields is not None:
+        captions = [value for field, value in fields.items() if field not in ("pad", "lot") and value]
+        captions.extend(f"{field.upper()}: {fields[field]}" for field in ("pad", "lot")
+                        if fields.get(field) and options.get(field, True))
+        return " · ".join(captions)
     lines = str(label).splitlines()
     captions = []
     for index, line in enumerate(lines):

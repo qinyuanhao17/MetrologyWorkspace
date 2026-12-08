@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PyQt6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRectF, Qt
-from PyQt6.QtGui import QFont, QKeySequence
+from PyQt6.QtCore import (
+    QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRectF, Qt, QTimer, QUrl, pyqtSignal,
+)
+from PyQt6.QtGui import QDesktopServices, QFont, QKeySequence
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton,
     QScrollArea, QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 from pyqtgraph.graphicsItems.LegendItem import ItemSample, LegendItem
 
-from .dynamic import (changed_dynamic_parameters, dynamic_pivot,
+from . import dynamic_grr
+from .background_task import LatestTask
+from .data import die_sequence_column
+from .dynamic import (_sort_measurement_labels, changed_dynamic_parameters, dynamic_pivot,
                       prepare_dynamic_frame, selected_measurement_rows)
+from .dynamic_detrend import MIN_R_SQUARED, VALIDATION_HELP, detrend
 from .plotting import InteractivePlotWidget
 from .settings import get_settings
 from .sheet import clipboard_rows
@@ -25,7 +35,12 @@ from .table_selection import RangeSelectionTableView
 PLOT_WIDTH = 420
 PLOT_HEIGHT = 270
 PLOT_SPACING = 14
+GRR_LABEL_GAP = 5
 PLOT_COLUMNS = 3
+GRR_COLOURS = {
+    "dark": ("#4ade80", "#fbbf24", "#60a5fa", "#c4b5fd", "#f87171", "#f9a8d4"),
+    "light": ("#166534", "#92400e", "#1d4ed8", "#6b21a8", "#b91c1c", "#9d174d"),
+}
 SERIES_COLOURS = (
     "#0072B2",
     "#D55E00",
@@ -269,6 +284,8 @@ class DynamicPivotView(RangeSelectionTableView):
 
 
 class DynamicPage(QWidget):
+    grr_activated = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent, objectName="dynamicPage")
         self.frame = pd.DataFrame()
@@ -279,6 +296,10 @@ class DynamicPage(QWidget):
         self.parameter_models = {}
         self.parameter_tables = {}
         self.parameter_sections = []
+        self.detrend_method = "raw"
+        self.detrend_r_squared = MIN_R_SQUARED
+        self.detrend_results = {}
+        self.detrend_models = {}
         self.plots = []
         self.bar_items = []
         self.comparison_legend = None
@@ -289,10 +310,64 @@ class DynamicPage(QWidget):
         layout.setContentsMargins(10, 12, 10, 10)
         layout.setSpacing(10)
 
+        controls = QHBoxLayout()
+        self.load_grr_button = QPushButton("Load GRR", objectName="loadGrr")
+        self.load_grr_button.clicked.connect(self._load_grr)
+        controls.addWidget(self.load_grr_button)
+        self.grr_status = QLabel(objectName="subtitle")
+        self.grr_status.setTextFormat(Qt.TextFormat.PlainText)
+        controls.addWidget(self.grr_status, 1)
+        layout.addLayout(controls)
+
+        self._saved_grr_report = None
+        self._grr_saved_inputs = None
+        self._grr_report = None
+        self._grr_preview_directory = None
+        self._grr_preview_path = None
+        self._grr_display_path = None
+        self.grr_report_controls = QWidget()
+        report_row = QHBoxLayout(self.grr_report_controls)
+        report_row.setContentsMargins(0, 0, 0, 0)
+        self.grr_report_label = QLabel(objectName="subtitle")
+        report_row.addWidget(self.grr_report_label)
+        self.grr_report_path = QLineEdit()
+        self.grr_report_path.setReadOnly(True)
+        self.grr_report_path.setAccessibleName("Saved GRR Excel path")
+        report_row.addWidget(self.grr_report_path, 1)
+        self.open_grr_file_button = QPushButton("Open file", objectName="link")
+        self.open_grr_file_button.clicked.connect(lambda: self._open_grr_report())
+        report_row.addWidget(self.open_grr_file_button)
+        self.open_grr_folder_button = QPushButton("Open folder", objectName="link")
+        self.open_grr_folder_button.clicked.connect(lambda: self._open_grr_report(folder=True))
+        report_row.addWidget(self.open_grr_folder_button)
+        layout.addWidget(self.grr_report_controls)
+        self.grr_report_controls.hide()
+
+        self._grr_requested = False
+        self._grr_axes = ((), ())
+        self._grr_labels = {}
+        self._grr_messages = {}
+        self._grr_alignment_timer = QTimer(self, interval=0, singleShot=True)
+        self._grr_alignment_timer.timeout.connect(self._layout_grr_results)
+        self._grr_grades = {}
+        self._grr_job = None
+        self._grr_timer = QTimer(self, interval=200, singleShot=True)
+        self._grr_timer.timeout.connect(self._start_grr)
+        self._grr_task = LatestTask(
+            lambda job, _cancelled: dynamic_grr.evaluate(job), self._accept_grr, self._fail_grr, self,
+        )
+        self._grr_template_task = LatestTask(
+            lambda source, _cancelled: dynamic_grr.load_template(source),
+            self._accept_grr_template, self._fail_grr_template, self,
+        )
+        self._grr_template_task.changed.connect(
+            lambda: self.load_grr_button.setEnabled(not self._grr_template_task.busy),
+        )
+
         self.message = QLabel(objectName="subtitle")
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.message.setWordWrap(True)
-        layout.addWidget(self.message)
+        layout.addWidget(self.message, 1)
 
         self.content = QFrame(objectName="panel")
         content_layout = QVBoxLayout(self.content)
@@ -301,6 +376,8 @@ class DynamicPage(QWidget):
         dark = get_settings().get("theme") == "dark"
         self._plot_background = "#17121d" if dark else "#f8f7fa"
         self._plot_foreground = "#cfc4d5" if dark else "#5f5965"
+        self._die_source_rows = {}
+        self._die_source_rows = {}
 
         self.results_splitter = QSplitter(Qt.Orientation.Vertical)
         self.results_splitter.setObjectName("dynamicResultsSplitter")
@@ -347,10 +424,13 @@ class DynamicPage(QWidget):
 
     def set_input(self, frame, selection):
         changed = changed_dynamic_parameters(self.frame, frame, self.selection, selection)
+        if not self.isVisible() and (changed is None or changed):
+            self._cancel_grr()
         self.frame = pd.DataFrame(frame).copy()
         self.selection = dict(selection)
         if (changed is not None and self.parameter_models
                 and self._update_parameters(changed)):
+            self._refresh_grr()
             return
         self.refresh()
 
@@ -359,8 +439,10 @@ class DynamicPage(QWidget):
         if not changed:
             return True
         try:
-            prepared = prepare_dynamic_frame(self._selected_rows())
-            pivots = {parameter: dynamic_pivot(prepared, parameter) for parameter in changed}
+            selected = self._selected_rows()
+            die_column = self.selection.get("die_column") or die_sequence_column(selected.columns)
+            prepared = prepare_dynamic_frame(selected, die_column=die_column)
+            pivots = {parameter: dynamic_pivot(prepared, parameter, die_column=die_column) for parameter in changed}
         except ValueError:
             return False
         if any(not pivot.index.equals(self.parameter_models[parameter].frame.index)
@@ -373,19 +455,40 @@ class DynamicPage(QWidget):
                                   for die in model.frame.columns))
         for parameter, pivot in pivots.items():
             self.parameter_models[parameter].update_values(pivot)
+            self._calculate_detrend(parameter, pivot)
+            if parameter in self.detrend_models:
+                self.detrend_models[parameter].update_values(self._detrend_summary(parameter))
             index = parameters.index(parameter)
-            sigma = pivot.loc["3 Sigma"].to_numpy(float)
-            finite = np.isfinite(sigma)
-            x = np.arange(1, len(sigma) + 1, dtype=float)
-            self.bar_items[index + (len(parameters) if comparison else 0)].setOpts(
-                x=x[finite], height=sigma[finite])
+            bars = self.bar_items[index + (len(parameters) if comparison else 0)]
+            self._update_bars(bars, parameter, pivot, pivot.columns)
             if comparison:
-                sigma = pivot.loc["3 Sigma"].reindex(dies).to_numpy(float)
-                finite = np.isfinite(sigma)
-                x = np.arange(1, len(dies) + 1, dtype=float)
                 offset = (index - (len(parameters) - 1) / 2.0) * .78 / len(parameters)
-                self.bar_items[index].setOpts(x=(x + offset)[finite], height=sigma[finite])
+                self._update_bars(self.bar_items[index], parameter, pivot, dies, offset)
         return True
+
+    def _calculate_detrend(self, parameter, pivot):
+        if self.detrend_method != "raw":
+            self.detrend_results[parameter] = detrend(
+                pivot.iloc[:-1], self.detrend_method, min_r_squared=self.detrend_r_squared)
+
+    def _detrend_summary(self, parameter):
+        return pd.DataFrame({
+            die: [fit.raw_sigma, fit.sigma, fit.amplitude, fit.r_squared, fit.status,
+                  ", ".join(f"{name}={value:.6g}" for name, value in fit.parameters.items())]
+            for die, fit in self.detrend_results[parameter].items()
+        }, index=["Raw 3 Sigma", "Detrended 3 Sigma", "Trend amplitude", "Fit R²", "Validation", "Fit parameters"])
+
+    def _bar_values(self, parameter, pivot):
+        if self.detrend_method != "raw":
+            return pd.Series({die: fit.sigma for die, fit in self.detrend_results[parameter].items()}, dtype=float)
+        return pivot.loc["3 Sigma"]
+
+    def _update_bars(self, bars, parameter, pivot, dies, offset=0):
+        sigma = self._bar_values(parameter, pivot).reindex(dies).to_numpy(float)
+        finite = np.isfinite(sigma)
+        x = np.arange(1, len(dies) + 1, dtype=float) + offset
+        bars.setOpts(x=x[finite], height=sigma[finite])
+        bars._selection_rows = [self._die_source_rows.get(str(die), []) for die, valid in zip(dies, finite) if valid]
 
     def set_data_model(self, model):
         """Edit the loaded table through the Data sheet's own undo history."""
@@ -427,12 +530,12 @@ class DynamicPage(QWidget):
     def _selected_rows(self):
         return selected_measurement_rows(self.frame, self.selection)
 
-    def _pivot_cell_sources(self, prepared, source_rows, pivot, column):
+    def _pivot_cell_sources(self, prepared, source_rows, pivot, column, die_column):
         """Map each editable pivot cell to its Data sheet cell."""
         positions = {
             (cycle, die): row
             for row, (cycle, die) in zip(
-                source_rows, zip(prepared["Cycle"], prepared["Die Seq"])
+                source_rows, zip(prepared["Cycle"], prepared[die_column])
             )
         }
         return {
@@ -462,21 +565,34 @@ class DynamicPage(QWidget):
             self.content.hide()
             self.message.clear()
             self.message.show()
+            self._refresh_grr()
             return
         try:
             rows = self._selected_rows().drop(columns=["Cycle"], errors="ignore")
-            prepared = prepare_dynamic_frame(rows)
+            die_column = self.selection.get("die_column") or die_sequence_column(rows.columns)
+            prepared = prepare_dynamic_frame(rows, die_column=die_column)
             source_rows = list(rows.index)
             pivots = {
-                parameter: dynamic_pivot(prepared, parameter)
+                parameter: dynamic_pivot(prepared, parameter, die_column=die_column)
                 for parameter in parameters
             }
         except ValueError as error:
             self.content.hide()
             self.message.setText(str(error))
             self.message.show()
+            self._refresh_grr()
             return
 
+        dies = prepared[die_column]
+        self._grr_axes = (
+            _sort_measurement_labels(prepared["Cycle"].dropna().unique())[:dynamic_grr.CYCLE_COUNT],
+            _sort_measurement_labels(dies.dropna().unique())[:dynamic_grr.DIE_COUNT],
+        )
+        self._die_source_rows = {}
+        for die, row in zip(dies, source_rows):
+            self._die_source_rows.setdefault(str(die), []).append(int(row))
+        for parameter, pivot in pivots.items():
+            self._calculate_detrend(parameter, pivot)
         if len(parameters) > 1:
             self._add_comparison_plot(parameters, pivots)
         for index, parameter in enumerate(parameters):
@@ -485,20 +601,14 @@ class DynamicPage(QWidget):
                 pivots[parameter],
                 self._pivot_cell_sources(
                     prepared, source_rows, pivots[parameter],
-                    self.frame.columns.get_loc(parameter),
+                    self.frame.columns.get_loc(parameter), die_column,
                 ),
             )
             self._add_parameter_plot(
                 parameter, pivots[parameter],
                 SERIES_COLOURS[index % len(SERIES_COLOURS)],
             )
-        plot_columns = min(PLOT_COLUMNS, len(self.plots))
-        plot_rows = (len(self.plots) + PLOT_COLUMNS - 1) // PLOT_COLUMNS
-        plot_width = plot_columns * PLOT_WIDTH
-        plot_width += max(0, plot_columns - 1) * PLOT_SPACING
-        plot_height = plot_rows * PLOT_HEIGHT
-        plot_height += max(0, plot_rows - 1) * PLOT_SPACING
-        self.plot_host.setFixedSize(plot_width, plot_height)
+        self._refresh_grr()
         self.plot = self.plots[0]
         self.pivot_model = self.parameter_models[parameters[0]]
         self.table = self.parameter_tables[parameters[0]]
@@ -531,17 +641,22 @@ class DynamicPage(QWidget):
         self.parameter_models = {}
         self.parameter_tables = {}
         self.parameter_sections = []
+        self.detrend_results = {}
+        self.detrend_models = {}
         self.plots = []
+        self._grr_labels.clear()
+        self._grr_axes = ((), ())
 
     def _new_plot(self, title):
         plot = InteractivePlotWidget(
             background=self._plot_background, frame_tick_length=3
         )
+        plot.point_selection.set_data(getattr(self, "data_point_edits", None), ("Dynamic",))
         plot.setFixedSize(PLOT_WIDTH, PLOT_HEIGHT)
-        plot.setLabel("bottom", "Die Seq")
-        plot.setLabel("left", "3 Sigma (nm)")
+        plot.setLabel("bottom", self.selection.get("die_column") or die_sequence_column(self.frame.columns) or "Die Seq")
+        plot.setLabel("left", "3 Sigma (nm)" if self.detrend_method == "raw" else "Detrended 3 Sigma")
         plot.setToolTip(
-            "Ctrl+scroll to zoom · Drag to pan · Ordinary scrolling moves the page"
+            "Ctrl+scroll to zoom · Left-drag to select · Ctrl+left-drag to zoom · Ordinary scrolling moves the page"
         )
         plot.getAxis("left").enableAutoSIPrefix(False)
         frame_pen = pg.mkPen(self._plot_foreground)
@@ -559,7 +674,13 @@ class DynamicPage(QWidget):
             accessible_title = "selected parameters"
         plot.setAccessibleName(f"Dynamic 3 Sigma — {accessible_title}")
         row, column = divmod(len(self.plots), PLOT_COLUMNS)
-        self.plot_layout.addWidget(plot, row, column)
+        card = QWidget()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(GRR_LABEL_GAP)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(plot)
+        self.plot_layout.addWidget(card, row, column)
         self.plots.append(plot)
         return plot
 
@@ -595,6 +716,18 @@ class DynamicPage(QWidget):
             )
         section_layout.addWidget(table)
 
+        if parameter in self.detrend_results:
+            summary = self._detrend_summary(parameter)
+            summary_model = DynamicPivotModel(section)
+            summary_model.set_frame(summary)
+            summary_view = DynamicPivotView(summary_model)
+            summary_view.setAccessibleName(f"Detrend results — {parameter}")
+            summary_view.setToolTip(VALIDATION_HELP)
+            summary_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            summary_view.setFixedHeight(summary_view.horizontalHeader().sizeHint().height() + len(summary) * 28 + 22)
+            section_layout.addWidget(summary_view)
+            self.detrend_models[parameter] = summary_model
+
         self.parameter_models[parameter] = model
         self.parameter_tables[parameter] = table
         self.parameter_sections.append(section)
@@ -606,7 +739,6 @@ class DynamicPage(QWidget):
         plot.getAxis("bottom").setTicks([
             [(float(position), str(label)) for position, label in zip(x, dies)]
         ])
-        return x
 
     def _add_comparison_plot(self, parameters, pivots):
         plot = self._new_plot(None)
@@ -632,36 +764,260 @@ class DynamicPage(QWidget):
         dies = list(dict.fromkeys(
             die for parameter in parameters for die in pivots[parameter].columns
         ))
-        x = self._set_die_ticks(plot, dies)
+        self._set_die_ticks(plot, dies)
         group_width = 0.78
         bar_width = group_width / len(parameters)
         for index, parameter in enumerate(parameters):
             colour = SERIES_COLOURS[index % len(SERIES_COLOURS)]
-            sigma = pivots[parameter].loc["3 Sigma"].reindex(dies).to_numpy(float)
-            finite = np.isfinite(sigma)
             offset = (index - (len(parameters) - 1) / 2.0) * bar_width
             bars = pg.BarGraphItem(
-                x=(x + offset)[finite], height=sigma[finite],
+                x=[], height=[],
                 width=bar_width * 0.86, brush=pg.mkBrush(colour),
                 pen=pg.mkPen(colour, width=1),
             )
+            self._update_bars(bars, parameter, pivots[parameter], dies, offset)
             plot.addItem(bars)
             legend.addItem(bars, parameter)
             self.bar_items.append(bars)
 
     def _add_parameter_plot(self, parameter, pivot, colour):
-        plot = self._new_plot(
-            f"{max(0, len(pivot.index) - 1)} Cycles Dynamic of {parameter} (nm)")
+        units = " (nm)" if self.detrend_method == "raw" else ""
+        plot = self._new_plot(f"{max(0, len(pivot.index) - 1)} Cycles Dynamic of {parameter}{units}")
         dies = list(pivot.columns)
-        x = self._set_die_ticks(plot, dies)
-        sigma = pivot.loc["3 Sigma"].to_numpy(float)
-        finite = np.isfinite(sigma)
+        self._set_die_ticks(plot, dies)
         bars = pg.BarGraphItem(
-            x=x[finite], height=sigma[finite], width=0.72,
+            x=[], height=[], width=0.72,
             brush=pg.mkBrush(colour), pen=pg.mkPen(colour, width=1),
         )
+        self._update_bars(bars, parameter, pivot, dies)
         plot.addItem(bars)
         self.bar_items.append(bars)
+        label = QLabel(objectName="dynamicGrrResult")
+        label.setProperty("parameter", parameter)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setWordWrap(True)
+        label.setFixedWidth(PLOT_WIDTH)
+        label.hide()
+        plot.parentWidget().layout().addWidget(label)
+        plot.getAxis("bottom").geometryChanged.connect(self._grr_alignment_timer.start)
+        self._grr_labels[parameter] = label
+
+    @staticmethod
+    def _align_grr_label(plot, label):
+        axis = plot.getAxis("bottom")
+        center = plot.mapFromScene(axis.label.sceneBoundingRect().center())
+        center_x = label.mapFromGlobal(plot.viewport().mapToGlobal(center)).x()
+        offset = 2 * center_x - label.width()
+        left, right = max(0, offset), max(0, -offset)
+        margins = label.contentsMargins()
+        if (margins.left(), margins.right()) != (left, right):
+            label.setContentsMargins(left, 0, right, 0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_grr(activate=True)
+
+    def set_grr_report_path(self, path):
+        self._saved_grr_report = Path(path) if path is not None else None
+        self._grr_saved_inputs = (self.frame, self.selection) if path is not None else None
+        self._refresh_grr_report_path()
+
+    def _refresh_grr_report_path(self):
+        report = None
+        if self._grr_saved_inputs is not None and self._saved_grr_report.is_file():
+            saved_frame, saved_selection = self._grr_saved_inputs
+            if self.selection == saved_selection and (self.frame is saved_frame or self.frame.equals(saved_frame)):
+                report = self._saved_grr_report
+        if report is None and self._grr_report is not None:
+            try:
+                if self._grr_preview_path is None or not self._grr_preview_path.is_file():
+                    if self._grr_preview_directory is None:
+                        self._grr_preview_directory = TemporaryDirectory(
+                            prefix="metrology-grr-preview-", ignore_cleanup_errors=True,
+                        )
+                    with NamedTemporaryFile(dir=self._grr_preview_directory.name, prefix="GRR_",
+                                            suffix=".xlsx", delete=False) as preview:
+                        preview.write(self._grr_report.content)
+                    self._grr_preview_path = Path(preview.name)
+                report = self._grr_preview_path
+            except OSError as error:
+                self.grr_status.setText(f"Could not write temporary GRR Excel: {error}")
+        self._grr_display_path = report
+        text = str(report) if report is not None else ""
+        self.grr_report_label.setText(
+            "GRR Excel (saved)" if report == self._saved_grr_report else "GRR Excel (temporary)"
+        )
+        self.grr_report_path.setText(text)
+        self.grr_report_path.setToolTip(text)
+        self.grr_report_controls.setVisible(bool(text))
+
+    def _open_grr_report(self, *, folder=False):
+        self._refresh_grr_report_path()
+        report = self._grr_display_path
+        if report is None:
+            self.grr_status.setText("The GRR Excel report could not be found.")
+            return
+        target = report.parent if folder else report
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            self.grr_status.setText(f"Could not open {target}")
+
+    def _load_grr(self):
+        source, _ = QFileDialog.getOpenFileName(self, "Load GRR Template", "", "Excel Workbook (*.xlsx)")
+        if not source:
+            return
+        self.grr_status.setText("Loading GRR template…")
+        self._grr_template_task.submit(source)
+
+    def _accept_grr_template(self, template):
+        dynamic_grr.install_loaded_template(template)
+        self._cancel_grr()
+        self._grr_saved_inputs = None
+        self._refresh_grr(activate=True, template_loaded=True)
+
+    def _fail_grr_template(self, error):
+        self.grr_status.clear()
+        QMessageBox.warning(self, "Could not load GRR template", error)
+
+    @property
+    def grr_requested(self):
+        # Saving can consume the selected pivots even if the Dynamic tab was never shown.
+        return self._grr_requested or (bool(self.parameter_models) and dynamic_grr.cached_template_path().is_file())
+
+    def restore_grr(self, state):
+        self._grr_requested = bool(state)
+        self._cancel_grr()
+
+    def grr_state(self):
+        if not self.grr_requested:
+            return None
+        valid, errors = self._grr_measurements()
+        return {"parameters": [[str(name), [list(row) for row in valid[name]] if name not in errors else None]
+                               for name in self.parameter_models]}
+
+    def _grr_measurements(self):
+        valid, errors = {}, {}
+        cycles, dies = self._grr_axes
+        for name, model in self.parameter_models.items():
+            try:
+                valid[name] = dynamic_grr.input_values(model.frame, cycles=cycles, dies=dies)
+            except ValueError as error:
+                errors[name] = str(error)
+        return valid, errors
+
+    def _cancel_grr(self):
+        self._grr_timer.stop()
+        if self._grr_task.busy:
+            self._grr_task.cancel()
+        self._grr_job = None
+        self._grr_messages = {}
+        self._grr_report = None
+        if self._grr_preview_path is not None:
+            try:
+                self._grr_preview_path.unlink(missing_ok=True)
+            except OSError:
+                pass  # Excel may still hold an older temporary preview open.
+            self._grr_preview_path = None
+
+    def close_grr_preview(self):
+        self._grr_template_task.cancel()
+        self._cancel_grr()
+        if self._grr_preview_directory is not None:
+            self._grr_preview_directory.cleanup()
+            self._grr_preview_directory = None
+
+    def _refresh_grr(self, *, activate=False, template_loaded=False):
+        if self._grr_template_task.busy and not template_loaded:
+            return
+        template = dynamic_grr.cached_template_path()
+        installed = template.is_file()
+        self.load_grr_button.setToolTip(
+            "Select a different GRR master template." if installed else "Install an Excel GRR master template."
+        )
+        self.grr_status.clear()
+        if not installed:
+            self._cancel_grr()
+        elif self.isVisible():
+            valid, errors = self._grr_measurements()
+            if self.parameter_models and (activate or not self._grr_requested):
+                self._grr_requested = True
+                self.grr_activated.emit()
+            messages = {name: (error, "") for name, error in errors.items()}
+            if not valid:
+                self._cancel_grr()
+                self._grr_messages = messages
+            else:
+                try:
+                    job = dynamic_grr.request(valid.items(), template)
+                except (OSError, ValueError) as error:
+                    self._cancel_grr()
+                    self._grr_messages = {name: (str(error), "") for name in self.parameter_models}
+                else:
+                    if job != self._grr_job:
+                        self._cancel_grr()
+                        self._grr_job = job
+                        self._grr_messages = {**messages, **{name: ("Calculating GRR...", "") for name in valid}}
+                        if template_loaded:
+                            self._start_grr()
+                        else:
+                            self._grr_timer.start()
+                    else:
+                        self._grr_messages.update(messages)
+        self._show_grr_results()
+        self._refresh_grr_report_path()
+
+    def _start_grr(self):
+        self._grr_task.submit(self._grr_job)
+
+    def _accept_grr(self, report):
+        self._grr_report = report
+        self._refresh_grr_report_path()
+        palette = GRR_COLOURS["dark" if get_settings().get("theme") == "dark" else "light"]
+        for name, text in report.results:
+            grade = text.strip().casefold().rstrip(".!")
+            if grade in ("excellent", "excelent", "exellent"):
+                colour = palette[0]
+            else:
+                index = self._grr_grades.setdefault(grade, len(self._grr_grades) % (len(palette) - 1))
+                colour = palette[index + 1]
+            self._grr_messages[name] = (f"GRR: {text}", colour)
+        self._show_grr_results()
+
+    def _fail_grr(self, error):
+        for name, _ in self._grr_job.parameters:
+            self._grr_messages[name] = (f"GRR unavailable: {error}", "")
+        self._show_grr_results()
+
+    def _show_grr_results(self):
+        for parameter, label in self._grr_labels.items():
+            text, colour = self._grr_messages.get(parameter, ("", ""))
+            label.setText(text)
+            label.setStyleSheet(f"color: {colour}; font-weight: 600;" if colour else "")
+            label.setVisible(bool(text))
+        self._update_plot_host_size()
+        self._grr_alignment_timer.start()
+
+    def _layout_grr_results(self):
+        for label in self._grr_labels.values():
+            if label.isVisible():
+                self._align_grr_label(label.parentWidget().layout().itemAt(0).widget(), label)
+        self._update_plot_host_size()
+
+    def _update_plot_host_size(self):
+        label_heights = {}
+        for label in self._grr_labels.values():
+            if not label.isHidden():
+                card = label.parentWidget()
+                row, _, _, _ = self.plot_layout.getItemPosition(self.plot_layout.indexOf(card))
+                height = max(label.fontMetrics().height(), label.heightForWidth(PLOT_WIDTH))
+                label.setFixedHeight(height)
+                label_heights[row] = max(label_heights.get(row, 0), height)
+        columns = min(PLOT_COLUMNS, len(self.plots))
+        rows = (len(self.plots) + PLOT_COLUMNS - 1) // PLOT_COLUMNS
+        width = columns * PLOT_WIDTH + max(0, columns - 1) * PLOT_SPACING
+        height = rows * PLOT_HEIGHT + max(0, rows - 1) * PLOT_SPACING
+        height += sum(label_height + GRR_LABEL_GAP for label_height in label_heights.values())
+        self.plot_host.setFixedSize(width, height)
 
 
 __all__ = ["DynamicPage", "DynamicPivotModel", "DynamicPivotView"]

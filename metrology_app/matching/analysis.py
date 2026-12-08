@@ -14,16 +14,18 @@ import pandas as pd
 
 from ..card_source import (card_sources as normalize_card_sources, fit_rows, manual_cards,
                            mapping_key, mark2_field_labels, mark2_values)
+from ..data import die_sequence_column
 from ..measurements import default_identity_columns, detect_measurements, wafer_identity_labels
 from ..trend import parse_unit
 from ..workbook_type import normalize_workbook_type
-from ..id_matching import align_by_id, matching_keys as normalized_matching_keys
+from ..id_matching import align_reference, matching_keys as normalized_matching_keys
 
 
 SCHEMA_VERSION = 10
 MAX_ROWS = 100_000
 MAX_PARAMETERS = 50
-_ALLOWED_MATCH_TYPES = {"TEM", "NOVA", "KLA"}
+MATCH_TYPES = ("KLA", "NOVA", "TEM", "PMISH")
+PARAMETER_UNITS = ("nm", "Å", "degree")
 _ALLOWED_RESULT_MODES = {"preview", "final"}
 _ALLOWED_BIAS_MODES = {"absolute", "percent"}
 _ROW_COLUMN = "__wkb_row__"
@@ -257,6 +259,7 @@ class ParameterMapping:
     raw_column: str
     bias_limit: float | None = None
     show_bias_limit: bool = False
+    unit: str | None = None
 
     def __post_init__(self):
         if not all(str(value).strip() for value in (self.name, self.reference_column, self.raw_column)):
@@ -265,6 +268,12 @@ class ParameterMapping:
             object.__setattr__(self, "bias_limit", _validated_bias_limit(self.bias_limit))
         if not isinstance(self.show_bias_limit, bool):
             raise ValueError("Show Bias limit must be a checkbox value.")
+        if self.unit is not None and (not isinstance(self.unit, str) or self.unit not in PARAMETER_UNITS):
+            raise ValueError("Invalid parameter mapping unit.")
+
+    @property
+    def effective_unit(self):
+        return self.unit or parse_unit(self.reference_column)
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,9 +296,9 @@ def _validated_bias_limit(value):
     return limit
 
 
-def bias_unit(reference_column, workbook_type):
+def bias_unit(reference_column, workbook_type, *, unit=None):
     """Return the display unit for absolute Bias in a Match Workbook."""
-    return "" if workbook_type == "type2" else parse_unit(reference_column)
+    return "" if workbook_type == "type2" else (unit or parse_unit(reference_column))
 
 
 class MatchAnalysisResult:
@@ -350,7 +359,8 @@ class MatchAnalysisResult:
             bias = self.series(mapping.name)["Bias"].to_numpy(float)
             counts.append(int(np.count_nonzero(np.isfinite(bias) & (np.abs(bias) > self.bias_limits[mapping.name]))))
         self.summary["Bias limit"] = [self.bias_limits[m.name] for m in self._mappings]
-        self.summary["Bias unit"] = [bias_unit(mapping.reference_column, self.workbook_type) for mapping in self._mappings]
+        self.summary["Bias unit"] = [bias_unit(mapping.reference_column, self.workbook_type, unit=mapping.unit)
+                                     for mapping in self._mappings]
         self.summary["Bias out of range"] = counts
 
     @property
@@ -362,6 +372,10 @@ class MatchAnalysisResult:
             return self._cards[parameter]
         except KeyError as error:
             raise ValueError(f"Unknown parameter: {parameter}") from error
+
+    @property
+    def die_column(self):
+        return die_sequence_column(self._raw.columns)
 
     def raw_column(self, parameter):
         """The Raw Data column one parameter is fitted against."""
@@ -559,6 +573,41 @@ class MatchAnalysisResult:
         if custom_fields:
             columns.extend(["Metrics Key", "Metrics Labels"])
         return pd.DataFrame(rows, columns=columns + statistic_columns)
+
+    def wafer_statistics_index(self, *, group_order=False):
+        """Return measurement labels, classification and original Raw positions."""
+        _, measurements = self._measurement_groups()
+        rows = []
+        for measurement in measurements:
+            positions = tuple(self.source_rows[row] for row in measurement.rows)
+            if self.group_plan.enabled:
+                labels = list(dict.fromkeys(self.group_plan.labels[row] for row in positions))
+                group = ("Mixed: " if len(labels) > 1 else "") + " / ".join(labels)
+            else:
+                group = "Not grouped"
+            rows.append((measurement.label, group, positions))
+        if group_order:
+            order = {row: rank for rank, row in enumerate(
+                row for span in self.group_plan.trend_spans() for row in span["rows"])}
+            rows.sort(key=lambda entry: min((order.get(row, len(order)) for row in entry[2]),
+                                            default=len(order)))
+        return rows
+
+    def wafer_measurement_rows(self, *, group_order=False):
+        return tuple(rows for _, _, rows in self.wafer_statistics_index(group_order=group_order))
+
+    def wafer_series_statistics(self, parameter, row_groups):
+        """Return Reference and Raw mean and population sigma for each source-row group."""
+        positions = {row: index for index, row in enumerate(self.source_rows)}
+        frame = self.series(parameter)[["Reference", "Raw"]].to_numpy(float)
+        for rows in row_groups:
+            samples = frame[[positions[row] for row in rows if row in positions]]
+            statistics = []
+            for values in samples.T:
+                finite = values[np.isfinite(values)]
+                statistics.append((float(finite.mean()), float(finite.std(ddof=0)))
+                                  if len(finite) else (np.nan, np.nan))
+            yield tuple(statistics)
 
     def group_card(self, parameter, key):
         cache_key = (parameter, key)
@@ -834,7 +883,7 @@ class MatchWorkbook:
                     raise ValueError(
                         f"{label} column not found for {mapping.name}: {mapping.raw_column}"
                     )
-        if self.workbook_type == "type1" and self.match_type not in _ALLOWED_MATCH_TYPES:
+        if self.workbook_type == "type1" and self.match_type not in MATCH_TYPES:
             raise ValueError("Match type must be TEM, NOVA, or KLA.")
         if self.result_mode not in _ALLOWED_RESULT_MODES:
             raise ValueError("Result mode must be preview or final.")
@@ -1075,7 +1124,7 @@ class MatchWorkbook:
         """Align a derived Reference to Raw; source tables stay literal and independent."""
         if raw is None:
             raw = self.final_match_raw if self.result_mode == "final" and self.final_match_raw is not None else self.raw
-        return align_by_id(self.reference, self.effective_raw(raw), self.matching_keys)
+        return align_reference(self.reference, self.effective_raw(raw), self.matching_keys)
 
     def effective_raw(self, raw=None):
         """Canonical processing IDs, separate from the persisted Raw source."""
@@ -1126,7 +1175,7 @@ class MatchWorkbook:
             apply_card = stage == "preview"
         snapshot = self.preview_map if stage == "preview" else self.final_map
         if use_snapshot and snapshot is not None:
-            return self.participating_frame(self.effective_raw(snapshot), apply_selection=apply_selection)
+            return self._saved_analysis_frame(snapshot, apply_selection=apply_selection)
         source = self.preview_raw if stage == "preview" else self.final_raw
         if source is None:
             if self.match_type == "TEM":
@@ -1205,6 +1254,12 @@ class MatchWorkbook:
             for mapping in self.mappings
         }
 
+    def _saved_analysis_frame(self, snapshot, *, apply_selection):
+        from ..wafer_id_mapping import apply
+
+        frame = apply(snapshot, self.wafer_id_mapping, allow_missing_fields=True)
+        return self.participating_frame(frame, apply_selection=apply_selection)
+
     def dynamic_frame(self, stage, *, apply_card=None, apply_selection=True):
         """Return the stage's saved Dynamic table or its stage-data default."""
         stage = str(stage).lower()
@@ -1214,7 +1269,7 @@ class MatchWorkbook:
             self.preview_dynamic if stage == "preview" else self.final_dynamic
         )
         if snapshot is not None:
-            return self.participating_frame(self.effective_raw(snapshot), apply_selection=apply_selection)
+            return self._saved_analysis_frame(snapshot, apply_selection=apply_selection)
         return self.stage_frame(stage, apply_card=apply_card, apply_selection=apply_selection)
 
     def to_snapshot(self):
@@ -1232,10 +1287,12 @@ class MatchWorkbook:
             "workbook_type", "matching_keys", "wafer_id_mapping", "match_type", "result_mode", "bias_mode", "bias_views",
             "setup_splitter_sizes", "parameter_order", "workspace_selections",
             "correlation_selections", "trend_axis_settings", "grouping_state", "bias_limit", "card_sources")}
-        state["mappings"] = [
-            asdict(m)
-            for m in self.mappings
-        ]
+        state["mappings"] = []
+        for mapping in self.mappings:
+            record = asdict(mapping)
+            if mapping.unit is None:
+                record.pop("unit")
+            state["mappings"].append(record)
         return WorkspaceSnapshot("match_workbook", frames, {"match": state, **self.workspace_states})
 
     def save(self, path):

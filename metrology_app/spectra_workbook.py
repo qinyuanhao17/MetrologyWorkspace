@@ -1,8 +1,9 @@
 """Portable Spectra child drafts inside an existing Match Workbook container."""
 from dataclasses import asdict, replace
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import base64
 import json
 import zlib
@@ -21,29 +22,92 @@ from .workspace_store import WorkspaceSnapshot, json_text
 def _key(value):
     value = dict(value)
     value["channel"] = ChannelKey(**value["channel"])
+    if value.get("category") == "folder" and value.get("category_value"):
+        value["category_value"] = str(PureWindowsPath(value["category_value"]))
     return WaferChannelKey(**value)
 
 
-def encode_sources(sources, cache=None, cancelled=None):
+def import_compression_threads(logical_cpus, preference="auto"):
+    """Return the accepted preference, its effective limit and manual choices."""
+    count = max(1, logical_cpus or 1)
+    manual = tuple(range(2, count + 1, 2))
+    if type(preference) is int and preference in manual:
+        return preference, preference, manual
+    automatic = manual[-1] if manual else 1
+    return "auto", automatic, manual
+
+
+def compression_workers(configured, files):
+    limit = min(configured, files)
+    return limit if limit < 2 else limit - limit % 2
+
+
+def _encode_source(source):
+    metadata = {name: getattr(source, name) for name in
+                ("key", "size_bytes", "mtime_ns", "embedded_filename", "x_mm", "y_mm", "coordinate_source")}
+    metadata.update(path=str(source.path), identity=asdict(source.identity),
+                    channels=[{"metadata": c.metadata, "spectrum_type": c.spectrum_type} for c in source.channels])
+    arrays = {f"{i}_{field}": getattr(channel, field)
+              for i, channel in enumerate(source.channels) for field in ("numeric", "wavelength")}
+    stream = BytesIO()
+    np.savez(stream, **arrays)
+    return source.key, json_text(metadata), base64.b64encode(zlib.compress(stream.getvalue(), 1)).decode("ascii")
+
+
+def encode_sources(sources, cache=None, cancelled=None, *, workers=1, progress=None):
+    sources = tuple(sources)
+    total = len(sources)
+    if not total:
+        return {}
     cache = cache or {}
-    retained = {}
-    for source in sources:
-        if cancelled and cancelled():
-            break
+    cancelled = cancelled or (lambda: False)
+    records = [None] * total
+
+    def encode(index):
+        source = sources[index]
         version = source.key, id(source)
         record = cache.get(version)
-        if record is None:
-            metadata = {name: getattr(source, name) for name in
-                        ("key", "size_bytes", "mtime_ns", "embedded_filename", "x_mm", "y_mm", "coordinate_source")}
-            metadata.update(path=str(source.path), identity=asdict(source.identity),
-                            channels=[{"metadata": c.metadata, "spectrum_type": c.spectrum_type} for c in source.channels])
-            arrays = {f"{i}_{field}": getattr(channel, field)
-                      for i, channel in enumerate(source.channels) for field in ("numeric", "wavelength")}
-            stream = BytesIO()
-            np.savez(stream, **arrays)
-            record = (source.key, json_text(metadata), base64.b64encode(zlib.compress(stream.getvalue(), 1)).decode("ascii"))
-        retained[version] = record
-    return retained
+        return version, record if record is not None else _encode_source(source)
+
+    completed = 0
+
+    def accept(index, record):
+        nonlocal completed
+        records[index] = record
+        completed += 1
+        if progress:
+            progress(completed, total)
+
+    if progress:
+        progress(0, total)
+    workers = compression_workers(workers, total)
+    if workers <= 1:
+        for index in range(total):
+            if cancelled():
+                return {}
+            accept(index, encode(index))
+    else:
+        pending = {}
+        indexes = iter(range(total))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sme-embed") as pool:
+            try:
+                while not cancelled():
+                    while len(pending) < workers and not cancelled():
+                        index = next(indexes, None)
+                        if index is None:
+                            break
+                        pending[pool.submit(encode, index)] = index
+                    if not pending:
+                        break
+                    finished, _ = wait(pending, timeout=.05, return_when=FIRST_COMPLETED)
+                    if cancelled():
+                        break
+                    for future in finished:
+                        accept(pending.pop(future), future.result())
+            finally:
+                for future in pending:
+                    future.cancel()
+    return dict(records) if completed == total and not cancelled() else {}
 
 
 def snapshot(viewer):
@@ -59,14 +123,25 @@ def snapshot(viewer):
     panels = {**viewer.plot_panels, **viewer.mueller_panel.mij_plots}
     ui = {"version": 1, "save_type": viewer.spec_save_type,
           "checked": sorted(viewer._checked_keys | viewer._unavailable_checked), "selected": sorted(viewer._selected_keys),
+          "highlighted": sorted(viewer.highlighted_keys),
           "baseline": viewer._baseline_key, "analysis": viewer.analysis_mode,
           "group_by": viewer.group_by_combo.currentData(), "color_by": viewer._color_mode,
+          "group_color_level": viewer._group_color_level,
+          "folder_level": viewer._folder_level,
+          "folder_path": viewer._folder_path,
+          "import_folders": list(viewer._import_folders),
           "data_selection": deepcopy(viewer._data_selection_view),
           "test_flags": dict(viewer.test_flags), "verify_spectra_time": viewer.verify_spectra_time_action.isChecked(),
+          "info_deleted_columns": [sorted(columns) for columns in viewer.info_deleted_columns],
+          "info_included_columns": sorted(viewer.info_included_columns),
+          "info_columns_configured": viewer.info_columns_configured,
+          "groups": viewer.group_options.snapshot(),
           "test_flag_values": list(viewer.test_flag_values), "test_flag_grouping": list(viewer.test_flag_grouping),
           "views": {name: action.isChecked() for name, action in viewer.view_actions.items()},
           "colors": [[asdict(key), color.rgba()] for key, color in viewer._channel_colors.items()],
           "hidden": [asdict(key) for key in viewer._hidden_channel_keys],
+          "hidden_wafers": {section: [list(wafer) for wafer in sorted(wafers)]
+                            for section, wafers in viewer._hidden_wafers.items() if wafers},
           "expanded": [list(path) for path in viewer._expanded_paths],
           "ranges": {name: {**_view_state(panel.plot.getViewBox()),
                              "secondary": _view_state(panel.secondary) if panel.secondary is not None else None}
@@ -84,7 +159,7 @@ def _view_state(view):
 
 def _splitters(viewer):
     return (viewer.main_splitter, viewer.legend_splitter, viewer.plot_splitter, viewer.left_plot_splitter,
-            viewer.mueller_panel.plot_splitter, *viewer.mueller_panel.row_splitters)
+            viewer.mueller_panel.plot_splitter, *viewer.mueller_panel.row_splitters, viewer.legend_plot_splitter)
 
 
 def _restore_range(view, saved):
@@ -95,6 +170,8 @@ def _restore_range(view, saved):
 
 
 def _validate_ui(viewer, draft):
+    from .spectra_groups import validate_groups
+    validate_groups(draft.states.get("ui", {}).get("groups"))
     """Reject unsupported controls before replacing any live source data."""
     ui = draft.states.get("ui", {})
     if ui.get("save_type", "embedded") not in ("embedded", "paths"):
@@ -102,6 +179,17 @@ def _validate_ui(viewer, draft):
     flags = ui.get("test_flags", {})
     values = ui.get("test_flag_values", [0, 1, -1])
     grouping = ui.get("test_flag_grouping", ["wafer", "lot", "pad"])
+    removed = ui.get("info_deleted_columns", [[], [], []])
+    included = ui.get("info_included_columns", [])
+    if (type(ui.get("info_columns_configured", False)) is not bool
+            or not isinstance(removed, list) or len(removed) != 3
+            or any(not isinstance(columns, list) or any(not isinstance(column, str) for column in columns)
+                   for columns in removed)
+            or not isinstance(included, list) or any(not isinstance(column, str) for column in included)):
+        raise ValueError("Invalid Spectra Info report columns.")
+    folders = ui.get("import_folders", [])
+    if (not isinstance(folders, list) or any(not isinstance(folder, str) or not folder for folder in folders)):
+        raise ValueError("Invalid Spectra import folders.")
     if (not isinstance(flags, dict) or any(not isinstance(key, str) or type(value) is not int
                                          for key, value in flags.items())
             or type(ui.get("verify_spectra_time", True)) is not bool
@@ -110,14 +198,26 @@ def _validate_ui(viewer, draft):
             or not isinstance(grouping, list) or any(field not in ("wafer", "lot", "tool_sn", "pad") for field in grouping)
             or len(set(grouping)) != len(grouping)):
         raise ValueError("Invalid Spectra Info or Test Flag settings.")
-    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "3sigma"}
-            or ui.get("color_by") not in {"wafer", "sme"}
-            or ui.get("group_by") not in {"wafer", "lot", "pad", "die"}
+    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "average", "3sigma"}
+            or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group"}
+            or type(ui.get("group_color_level", 0)) is not int or ui.get("group_color_level", 0) < 0
+            or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder"}
+            or type(ui.get("folder_level", 0)) is not int or ui.get("folder_level", 0) < 0
+            or (ui.get("folder_path") is not None and not isinstance(ui["folder_path"], str))
             or list(draft.frames["spectra"].columns) != ["source", "metadata", "samples"]):
         raise ValueError("Invalid or unsupported Spectra file settings.")
     for name in ("checked", "selected"):
         if not isinstance(ui.get(name), list) or not all(isinstance(key, str) for key in ui[name]):
             raise ValueError("Invalid spectrum selection.")
+    if not isinstance(ui.get('highlighted',[]),list) or any(not isinstance(k,str) for k in ui.get('highlighted',[])):
+        raise ValueError('Invalid highlighted spectra.')
+    hidden_wafers = ui.get("hidden_wafers", {})
+    if (not isinstance(hidden_wafers, dict)
+            or any(section not in viewer.legends or not isinstance(wafers, list)
+                   or any(not isinstance(wafer, list) or len(wafer) != 3
+                          or not all(isinstance(part, str) for part in wafer) for wafer in wafers)
+                   for section, wafers in hidden_wafers.items())):
+        raise ValueError("Invalid Spectra wafer visibility.")
     views = ui.get("views", {})
     if set(views) != set(viewer.view_actions) or any(type(value) is not bool for value in views.values()):
         raise ValueError("Invalid Spectra views.")
@@ -153,13 +253,18 @@ def _validate_ui(viewer, draft):
 
 def decode_sources(draft):
     """Decode detached arrays/references without touching Qt objects."""
+    from .workspace_frames import StoredFrame
+
     ui = draft.states["ui"]
     spectra = []
     encoded = {}
     unavailable = {}
     path_issues = []
     seen = set()
-    for _source, metadata, payload in draft.frames["spectra"].itertuples(index=False, name=None):
+    frame = draft.frames["spectra"]
+    if isinstance(frame, StoredFrame):
+        frame = frame.load()
+    for _source, metadata, payload in frame.itertuples(index=False, name=None):
         values = json.loads(metadata)
         if ui.get("save_type", "embedded") == "paths":
             from .sme_spectra import parse_sme_file
@@ -205,13 +310,15 @@ def decode_sources(draft):
 
 def restore(viewer, draft):
     from PyQt6.QtGui import QColor
+    from .workspace_frames import StoredFrame
     _validate_ui(viewer, draft)
     ui = draft.states["ui"]
     if ui.get("version") != 1:
         raise ValueError("Unsupported Spectra Workbook draft version.")
     from .workspace_document import document_io
     decoded = (document_io(viewer, lambda: decode_sources(draft), "Opening spectra…")
-               if len(draft.frames["spectra"]) > 64 else decode_sources(draft))
+               if isinstance(draft.frames["spectra"], StoredFrame) or len(draft.frames["spectra"]) > 64
+               else decode_sources(draft))
     spectra, encoded, unavailable, path_issues = decoded
     issues = tuple(LoadIssue(Path(i["path"]), i["status"], i["message"]) for i in ui.get("issues", ()))
     issues += tuple(path_issues)
@@ -230,7 +337,15 @@ def restore(viewer, draft):
     keys = {s.key for s in spectra}
     viewer._checked_keys = set(ui["checked"]) & keys
     viewer._data_selection_view = view
+    viewer.group_options.restore(ui.get("groups"))
+    from .spectra_info import normalize_info_column_choices
+    hidden = ui.get("info_deleted_columns", [[], [], []])
+    viewer.info_deleted_columns, viewer.info_included_columns = normalize_info_column_choices(
+        hidden, ui.get("info_included_columns", []))
+    viewer.info_columns_configured = ui.get("info_columns_configured", any(hidden))
     viewer.test_flags = {key: value for key, value in ui.get("test_flags", {}).items() if key in keys | unavailable.keys() and value}
+    viewer.group_options._cache = None
+    viewer._apply_highlights(ui.get('highlighted',[]))
     viewer.test_flag_values = list(dict.fromkeys((*ui.get("test_flag_values", [0, 1, -1]), *viewer.test_flags.values())))
     viewer.test_flag_grouping = list(ui.get("test_flag_grouping", ["wafer", "lot", "pad"]))
     viewer.verify_spectra_time_action.setChecked(ui.get("verify_spectra_time", True))
@@ -240,6 +355,10 @@ def restore(viewer, draft):
     if viewer._analysis_mode == "residual" and viewer._baseline_key is None:
         viewer._analysis_mode = "original"
     viewer._color_mode = ui.get("color_by", "wafer")
+    viewer._group_color_level = ui.get("group_color_level", 0)
+    viewer._folder_level = ui.get("folder_level", 0)
+    viewer._folder_path = ui.get("folder_path")
+    viewer._import_folders = tuple(ui.get("import_folders", ()))
     for combo, value in ((viewer.group_by_combo, ui.get("group_by", "wafer")), (viewer.color_by_combo, viewer.color_mode)):
         combo.blockSignals(True)
         combo.setCurrentIndex(combo.findData(value))
@@ -251,6 +370,8 @@ def restore(viewer, draft):
         action.blockSignals(False)
     viewer._channel_colors = {_key(key): QColor.fromRgba(rgba) for key, rgba in ui.get("colors", ())}
     viewer._hidden_channel_keys = {_key(key) for key in ui.get("hidden", ())}
+    viewer._hidden_wafers = {section: {tuple(wafer) for wafer in wafers}
+                            for section, wafers in ui.get("hidden_wafers", {}).items()}
     viewer._expanded_paths = {tuple(path) for path in ui.get("expanded", ())}
     viewer._rebuild_tree(remember_expansion=False)
     viewer._update_baseline_marker()
@@ -291,7 +412,12 @@ def open_child(owner, scope):
     saved = owner._workspace_states.get(scope, {})
     try:
         if "ui" in saved:
-            restore(child, WorkspaceSnapshot("spectra_viewer", {"spectra": owner._workspace_frames[f"{scope}.spectra"]}, {"ui": saved["ui"]}))
+            from .workspace_frames import StoredFrame
+            from .workspace_document import document_io
+            frame = owner._workspace_frames[f"{scope}.spectra"]
+            if isinstance(frame,StoredFrame):
+                frame = document_io(child,frame.load,'Reading saved spectra…')
+            restore(child, WorkspaceSnapshot("spectra_viewer", {"spectra": frame}, {"ui": saved["ui"]}))
     except Exception:
         child.deleteLater()
         raise
@@ -299,11 +425,21 @@ def open_child(owner, scope):
     child._workbook_child = True
     child._spectra_workbook_owner = owner
     child.set_workbook_selection_source(owner.selection_script)
+    child.group_options.set_source(lambda: (owner._effective_raw_frame(), owner.group_controls.flags_frame(), owner.group_controls.state))
+
+    def default_reference_columns():
+        return {mapping["reference_column"] for mapping in owner._mapping_state() if mapping["checked"]} or None
+
     child.set_spectra_info_source(lambda: (
         owner._effective_raw_frame(),
-        owner._matching_reference(strict=True) if getattr(owner, "workbook_type", "type1") == "type2"
-        else owner.reference_frame,
-    ))
+        owner._matching_reference(strict=True) if owner.workbook_type == "type2" else owner.reference_frame,
+    ), reference_columns=default_reference_columns if owner.workbook_type == "type1" else None)
+    for model in (owner.reference_model, owner.raw_model, owner.final_raw_model):
+        model.changed.connect(child.schedule_spectra_info_refresh)
+    mappings = owner.mapping_table.model()
+    mappings.dataChanged.connect(child.schedule_spectra_info_mapping_refresh)
+    mappings.rowsRemoved.connect(child.schedule_spectra_info_refresh)
+    owner.result_mode.currentIndexChanged.connect(child.schedule_spectra_info_refresh)
     child._analysis_window_name = window_metadata(scope, saved)["name"]
     child.document.refresh_identity()
     last_sources = child.catalog.spectra
@@ -329,7 +465,6 @@ def open_child(owner, scope):
         if panel.secondary is not None:
             panel.secondary.sigRangeChanged.connect(lambda *_: owner.document.identity_timer.start())
     child.tree.itemSelectionChanged.connect(owner.document.identity_timer.start)
-    child.group_by_combo.currentIndexChanged.connect(lambda *_: owner.document.identity_timer.start())
     for splitter in _splitters(child):
         splitter.splitterMoved.connect(lambda *_: owner.document.identity_timer.start())
     child.save_spec_action.setShortcut("")

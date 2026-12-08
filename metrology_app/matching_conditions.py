@@ -1,6 +1,6 @@
-"""Two ordered, checkable source-field lists for Type2 composite IDs."""
+"""Type2 row matching option and ordered composite-ID fields."""
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QLabel,
                             QListWidget, QListWidgetItem, QVBoxLayout, QWidget)
 
 
@@ -12,6 +12,12 @@ class MatchingConditions(QWidget):
         self._updating = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        self.by_row = QCheckBox("Match by row position")
+        self.by_row.setToolTip(
+            "Reference and the active Raw Data must have equal row counts. "
+            "Pairs follow the original table order. Check that both tables are in the same order.")
+        self.by_row.toggled.connect(self._row_matching_changed)
+        layout.addWidget(self.by_row)
         row = QHBoxLayout()
         self.lists = {}
         for side, title in (("reference", "Reference matching fields"), ("raw", "Raw Data matching fields")):
@@ -40,13 +46,22 @@ class MatchingConditions(QWidget):
             self.changed.emit()
 
     def selection(self):
-        return {side: [fields.item(i).data(Qt.ItemDataRole.UserRole) for i in range(fields.count())
-                       if fields.item(i).checkState() == Qt.CheckState.Checked]
-                for side, fields in self.lists.items()}
+        selected = {side: [fields.item(i).data(Qt.ItemDataRole.UserRole) for i in range(fields.count())
+                           if fields.item(i).checkState() == Qt.CheckState.Checked]
+                    for side, fields in self.lists.items()}
+        if self.by_row.isChecked():
+            selected["by_row"] = True
+        return selected
+
+    def _row_matching_changed(self, enabled):
+        for fields in self.lists.values():
+            fields.setEnabled(not enabled)
+        self._changed()
 
     def set_fields(self, reference, raw, selected):
         self._updating = True
         try:
+            self.by_row.setChecked(selected.get("by_row", False))
             for side, columns in (("reference", reference), ("raw", raw)):
                 fields = self.lists[side]
                 previous = [fields.item(i).data(Qt.ItemDataRole.UserRole) for i in range(fields.count())]

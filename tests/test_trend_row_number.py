@@ -88,7 +88,7 @@ class TrendRowNumberTests(unittest.TestCase):
         page.selector.selectAll()
         page.draw_plot()
         self.assertFalse(page.ready)
-        self.assertIn("no valid Die Seq", page.status.text())
+        self.assertIn("no valid values in their Die columns", page.status.text())
 
     def test_reference_only_without_die_seq_can_draw(self):
         reference = pd.DataFrame({"Wafer ID": ["REF1", "REF1"], "CD": ["1.000", "3.000"]})

@@ -241,6 +241,7 @@ class MatchGroupTests(unittest.TestCase):
                 "head_names": {"0": "Head A"}, "new_rows": row_ids(raw)[3:], "use_group_card": True,
                 "filters": [{"table": "order", "column": "Group", "values": ["Old Head A"]}]}, flags)
             window.run_analysis()
+            window.metrics_group_combo.setCurrentText("Wafer / Lot / PAD")
             window.group_settings_action.trigger()
             self.assertTrue(window.group_settings_dialog.isVisible())
 
@@ -1170,7 +1171,7 @@ class MatchGroupTests(unittest.TestCase):
             restored.deleteLater()
             app.processEvents()
 
-    def test_grouped_correlation_windows_keep_only_the_four_standard_tabs(self):
+    def test_grouped_correlation_windows_include_the_wafer_statistics_tab(self):
         from PyQt6.QtWidgets import QApplication
         from metrology_app.matching_window import MatchingWindow
         app = QApplication.instance() or QApplication([])
@@ -1191,7 +1192,7 @@ class MatchGroupTests(unittest.TestCase):
                     children.append(child)
                     self.assertEqual(
                         [child.tabs.tabText(i) for i in range(child.tabs.count())],
-                        ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend"],
+                        ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend", "5. Wafer Mean / Sigma"],
                     )
                     self.assertGreaterEqual(
                         window.results_tabs.indexOf(window.group_plot_page), 0,
@@ -1236,7 +1237,7 @@ class MatchGroupTests(unittest.TestCase):
             snapshot.states["ui"]["tab"] = 4
             copy.restore_workspace(snapshot)
             app.processEvents()
-            self.assertEqual(copy.tabs.count(), 4)
+            self.assertEqual(copy.tabs.count(), 5)
             self.assertEqual(copy.tabs.currentIndex(), 3)
             self.assertEqual(copy.sequence_page.draw_state(), drawn)
             self.assertTrue(copy.sequence_page.ready, copy.sequence_page.status.text())
@@ -1247,7 +1248,7 @@ class MatchGroupTests(unittest.TestCase):
                 loaded.restore_workspace(load_workspace(path))
                 reopened = loaded.open_correlation_workspace()
                 app.processEvents()
-                self.assertEqual(reopened.tabs.count(), 4)
+                self.assertEqual(reopened.tabs.count(), 5)
                 self.assertEqual(reopened.sequence_page.draw_state(), drawn)
                 self.assertTrue(reopened.sequence_page.ready, reopened.sequence_page.status.text())
                 self.assertEqual(pd.to_numeric(reopened.sequence_page.groups[0]["frame"]["P Reference"]).tolist(), [8., 11., 14.])

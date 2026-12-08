@@ -107,11 +107,24 @@ def die_map_points(raw, source_rows, metadata=(), *, effective_raw=None):
 
 
 def _saved_coordinates(frames):
+    from .workspace_frames import StoredFrame
+
     for frame in frames:
-        for record in frame["metadata"]:
+        values = frame.column_values("metadata") if isinstance(frame, StoredFrame) else frame["metadata"]
+        for record in values:
             data = json.loads(record)
             if data.get("identity"):
                 yield SpectrumIdentity(**data["identity"]), data.get("x_mm"), data.get("y_mm")
+
+
+def workbook_spectral_metadata(owner):
+    """Read die coordinates without decoding saved spectral samples."""
+    saved = (frame for name, frame in owner._workspace_frames.items()
+             if name.endswith(".spectra") and name[:-8] not in owner._spectra_windows
+             and "metadata" in frame.columns)
+    live = ((s.identity, s.x_mm, s.y_mm) for viewer in owner._spectra_windows.values()
+            for s in viewer.catalog.spectra)
+    return tuple(_saved_coordinates(saved)) + tuple(live)
 
 
 def bias_map_points(owner):
@@ -133,7 +146,7 @@ def bias_map_points(owner):
                  if same_stage(scope))
     saved = tuple(frame for name, frame in owner._workspace_frames.items()
                   if name.endswith(".spectra") and same_stage(name[:-8])
-                  and name[:-8] not in owner._spectra_windows and "metadata" in frame)
+                  and name[:-8] not in owner._spectra_windows and "metadata" in frame.columns)
     inputs = (raw, effective, *live, *saved)
     cached = owner._bias_map_cache
     if cached is not None:

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import pandas as pd
-from PyQt6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLabel, QMessageBox
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
 
@@ -378,3 +378,33 @@ class WorkbookStartupTests(unittest.TestCase):
         self.assertTrue(window.raw_frame.empty)
         self.assertEqual(window.match_type.currentText(), "NOVA")
         self.assertEqual(self.path.read_bytes(), old)
+
+        window.set_reference_frame(pd.DataFrame({"CD Reference": ["2.00", "4.00", "6.00"]}))
+        raw = pd.DataFrame({"CD": ["1.00", "2.00", "3.00"]})
+        window.set_raw_frame(raw)
+        self.assertEqual(window.mapping_table.rowCount(), 0)
+        with patch.object(QInputDialog, "getItem", return_value=("CD Reference", True)):
+            window.mapping_add_button.click()
+        table = window.mapping_table
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(table.cellWidget(0, 3).currentText(), "")
+        self.assertEqual(table.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+        table.cellWidget(0, 3).setCurrentText("CD")
+        table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        table.cellWidget(0, 13).setCurrentText("Å")
+        window.run_analysis()
+        self.assertEqual(window.result.summary["Bias unit"].tolist(), ["Å"])
+
+        name = "Project_Layer_Site_V1.mwkb"
+        fields = dict(Project="Project", Layer="Layer", Site="Site", Version="V1")
+        saved = Path(self.scratch.name) / name
+        with patch("metrology_app.workbook_naming.choose_workbook_name", return_value=(name, fields)) as naming, \
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(saved), "")) as save_dialog:
+            window.save_action.trigger()
+        naming.assert_called_once()
+        self.assertEqual(Path(save_dialog.call_args.args[2]).name, name)
+        self.assertEqual(load_workspace(saved).states["match_ui"]["filename_fields"], fields)
+        reopened = self.window()
+        reopened.load_workbook(saved)
+        self.assertEqual(reopened.selected_mappings(), window.selected_mappings())
+        pd.testing.assert_frame_equal(reopened.raw_model.document_frame(), raw)

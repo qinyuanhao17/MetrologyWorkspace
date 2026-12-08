@@ -2,7 +2,7 @@
 from collections import Counter
 from copy import copy
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from threading import current_thread, main_thread, local
 
 import json
@@ -12,21 +12,22 @@ import weakref
 import numpy as np
 import pandas as pd
 
+from .data import trim_trailing_blank_rows
 from .measurements import Measurement, default_identity_columns, detect_measurements
 
 
 def _copy_state_value(value):
     """Copy only the containers of one grouping value; scalars stay shared."""
     if isinstance(value, dict):
-        if all(type(item) is str for item in value.values()):
+        if all(map(str.__instancecheck__, value.values())):
             return value.copy()
         return {key: _copy_state_value(item) for key, item in value.items()}
     if isinstance(value, list):
-        if all(type(item) is str for item in value):
+        if all(map(str.__instancecheck__, value)):
             return value.copy()
         return [_copy_state_value(item) for item in value]
     if isinstance(value, tuple):
-        if all(type(item) is str for item in value):
+        if all(map(str.__instancecheck__, value)):
             return value
         return tuple(_copy_state_value(item) for item in value)
     return value
@@ -160,6 +161,10 @@ def group_state(state=None):
         state["trend_order"] = "groups"
     if (state["enabled"] or state["mark_enabled"]) and state["trend_order"] == "wafers":
         state["trend_order"] = "groups"
+    state.setdefault("radius_order", False)
+    state.setdefault("radius_basis", "absolute")
+    if type(state["radius_order"]) is not bool or state["radius_basis"] not in ("absolute", "field"):
+        raise ValueError("Invalid Wafer radius ordering settings.")
     wafer_order = state.get("wafer_source_order", ())
     if (not isinstance(wafer_order, (list, tuple))
             or any(not isinstance(key, (list, tuple)) or len(key) != 3
@@ -342,10 +347,77 @@ def filter_mask(series, spec):
     return mask
 
 
+@lru_cache(maxsize=16384)
+def _participation_identity(key):
+    """Read the saved row identity with an equivalent integer Die Seq spelling."""
+    from .selection_script import canonical_die
+
+    try:
+        columns, values, _ordinal = json.loads(key)
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(columns, list) or not isinstance(values, list)
+            or len(columns) != len(values)
+            or not all(isinstance(value, str) for value in (*columns, *values))):
+        return None
+    for position, column in enumerate(columns):
+        if normalized(column) == "dieseq":
+            try:
+                values[position] = canonical_die(values[position])
+            except (ArithmeticError, ValueError):
+                return None
+            return tuple(columns), tuple(values)
+    return None
+
+
+def match_source_ids(keys, previous):
+    """Match literal keys first, then try a Die Seq alias if both sides are unambiguous."""
+    matches = [previous.get(key) for key in keys]
+    if not previous or all(matches):
+        return matches
+    claimed = {identifier for identifier in matches if identifier}
+    if claimed == set(previous.values()):
+        return matches
+    candidates = {}
+    for key, identifier in previous.items():
+        identity = _participation_identity(key)
+        if identity is not None:
+            candidates.setdefault(identity, set()).add(identifier)
+    identities = [_participation_identity(key) for key in keys]
+    counts = Counter(identities)
+    for position, (identifier, identity) in enumerate(zip(matches, identities)):
+        alternatives = candidates.get(identity)
+        if not identifier and alternatives and len(alternatives) == 1 and counts[identity] == 1:
+            candidate = next(iter(alternatives))
+            if candidate not in claimed:
+                matches[position] = candidate
+    return matches
+
+
+def stage_rows_align(preview, final):
+    """Allow equivalent Die Seq text while preserving positional classifications."""
+    preview_keys, final_keys = row_ids(preview), row_ids(final)
+    if preview_keys == final_keys:
+        return True
+    return (len(preview_keys) == len(final_keys)
+            and match_source_ids(final_keys, dict(zip(preview_keys, preview_keys))) == list(preview_keys))
+
+
 def participation_ids(raw, selection):
     """Persisted record IDs survive value edits and display sorting; new rows opt in."""
     previous = {record["key"]: record["id"] for record in (selection or {}).get("records", [])}
-    return tuple(previous.get(key) or uuid4().hex for key in row_ids(raw))
+    return tuple(identifier or uuid4().hex for identifier in match_source_ids(row_ids(raw), previous))
+
+
+def missing_excluded_records(previous, records):
+    """Retain unchecked identities that are temporarily absent from the table."""
+    if not previous or not previous["excluded"]:
+        return []
+    keys = {record["key"] for record in records}
+    ids = {record["id"] for record in records}
+    excluded = set(previous["excluded"])
+    return [dict(record) for record in previous["records"]
+            if record["id"] in excluded and record["id"] not in ids and record["key"] not in keys]
 
 
 @lru_cache(maxsize=6)
@@ -364,16 +436,33 @@ def participation_source_keys(frame):
 
 
 def participation_rows(raw, selection):
-    if selection is None:
+    if selection is None or not selection.get('excluded', []):
         return tuple(range(len(raw)))
     excluded = set((selection or {}).get("excluded", []))
     return tuple(i for i, key in enumerate(participation_ids(raw, selection)) if key not in excluded)
 
 
+def trim_match_raw_tail(frame, selection, *, previous=None):
+    """Keep an unchecked Raw record's pairing slot when its cells are cleared."""
+    populated = trim_trailing_blank_rows(frame)
+    excluded = set((selection or {}).get("excluded", ()))
+    if len(populated) == len(frame) or not excluded:
+        return populated
+    # During a positional edit the old identity is authoritative. A saved
+    # table already records the blank row's identity and exclusion together.
+    source = frame if previous is None else previous
+    records = {record["key"]: record["id"] for record in selection["records"]}
+    identifiers = match_source_ids(row_ids(source), records)
+    for row in range(min(len(source), len(frame)) - 1, len(populated) - 1, -1):
+        if identifiers[row] in excluded:
+            return frame.iloc[:row + 1]
+    return populated
+
+
 class GroupPlan:
     """Resolve inclusion, table order and grouped Trend spans from complete sources."""
 
-    def __init__(self, raw, test_flags=None, state=None, reference=None):
+    def __init__(self, raw, test_flags=None, state=None, reference=None, *, wafer_excluded=()):
         self.raw = raw
         self.reference = reference if reference is not None else pd.DataFrame(index=range(len(raw)))
         self.state = applied_state(state)
@@ -382,6 +471,7 @@ class GroupPlan:
         self.mark2_labels = (labels_for_raw(raw, self.state["mark2"])
                              if self.mark2_enabled and len(raw) else ())
         self.ids = row_ids(raw)
+        self.wafer_excluded = frozenset(wafer_excluded)
         self.mark_enabled = self.state["mark_enabled"]
         if "flags" in self.state:
             test_flags = pd.DataFrame({"TestFlag": self.state["flags"]})
@@ -403,7 +493,7 @@ class GroupPlan:
                     parsed_values[key] = flag_value(value)
                 return parsed_values[key]
             except ValueError:
-                if i in selected:
+                if i in selected and i not in self.wafer_excluded:
                     raise
                 return ""
         self.flags = tuple(parsed_flag(i, value) for i, value in enumerate(values))
@@ -425,7 +515,8 @@ class GroupPlan:
         for mark_id, assigned_ids in self.state["mark_rows"].items():
             for row_id in assigned_ids:
                 assigned[row_id] = mark_id
-        self.marks = tuple(assigned.get(row_id, self.fallback_mark) for row_id in self.ids)
+        marked = match_source_ids(self.ids, dict(zip(assigned, assigned))) if assigned else self.ids
+        self.marks = tuple(assigned.get(row_id, self.fallback_mark) for row_id in marked)
         self.row_groups = tuple(
             f"{mark if self.mark_enabled else 'All'}:{'' if mark_groups else flag}"
             for mark, flag in zip(self.marks, self.flags)
@@ -453,7 +544,9 @@ class GroupPlan:
                 spec = {**spec, "values": [heads.get(value, value) for value in spec["values"]]}
             mask &= filter_mask(series, spec)
         self.visible_rows = tuple(int(i) for i in np.flatnonzero(mask))
-        self.included_rows = (tuple(sorted(selected)) if self.state["data_selection"] is not None else self.visible_rows)
+        self.point_selected_rows = (tuple(sorted(selected)) if self.state["data_selection"] is not None else self.visible_rows)
+        self.included_rows = (tuple(row for row in self.point_selected_rows if row not in self.wafer_excluded)
+                              if self.wafer_excluded else self.point_selected_rows)
         # Sort the complete source once: view filters must not silently remove
         # participating records from the "Current table order" Trend.
         displayed = pd.DataFrame(index=(range(len(raw)) if self.state["data_selection"] is not None else list(self.visible_rows)))
@@ -517,6 +610,7 @@ class GroupPlan:
             return None
         result = copy(self)
         result.raw, result.reference = raw, reference
+        result.__dict__.pop("_wafer_radius", None)
         reuse_row_ids(self.raw, raw)
         return result
 
@@ -560,6 +654,30 @@ class GroupPlan:
             return tuple(i for i in self.included_rows if self.marks[i] == key)
         return tuple(i for i in self.included_rows if self.row_groups[i] == key)
 
+    @property
+    def sorts_wafer_radius(self):
+        order = self.state["trend_order"]
+        return self.state["radius_order"] and (order == "wafers" or (self.enabled and order == "groups"))
+
+    @cached_property
+    def _wafer_radius(self):
+        from .data import coordinate_name, coordinates
+        from .reference_alignment import MM_PER_COORDINATE_UNIT, infer_alignment_columns
+
+        columns = infer_alignment_columns(self.raw)
+        field = self.state["radius_basis"] == "field"
+        x, y = (columns.field_x, columns.field_y) if field else (columns.x, columns.y)
+        if x is None or y is None or not self.raw.columns.is_unique:
+            return None
+        xy = coordinates(self.raw, x, y)
+        if not field and x != y:
+            scales = [MM_PER_COORDINATE_UNIT.get(coordinate_name(column)[1:])
+                      for column in (x, y)]
+            if scales[0] is not None and scales[1] is not None and scales[0] != scales[1]:
+                xy = xy * scales
+        values = np.hypot(xy["x"].to_numpy(float), xy["y"].to_numpy(float))
+        return np.where(np.isfinite(values), values, np.inf)
+
     def trend_spans(self, key="all", *, collect_wafers=False):
         """One continuous ordinal axis, with source-aligned wafer and group spans.
 
@@ -583,11 +701,14 @@ class GroupPlan:
                     buckets.setdefault(identity, []).append(row)
             else:
                 buckets[()] = list(self.included_rows)
+            radius = self._wafer_radius if keys is not None and self.sorts_wafer_radius else None
             source_order = {tuple(key): index for index, key in enumerate(self.state.get("wafer_source_order", ()))}
             identities = sorted(buckets, key=lambda key: source_order.get(key, len(source_order))) if source_order else buckets
             spans, previous = [], None
             for identity in identities:
                 rows = buckets[identity]
+                if radius is not None:
+                    rows = sorted(rows, key=radius.__getitem__)
                 for row in rows:
                     if row not in allowed:
                         continue
@@ -616,9 +737,10 @@ class GroupPlan:
                 spans[-1]["rows"].append(row)
                 previous = boundary
             return spans
-        names = {normalized(c): c for c in self.raw}
-        die = names.get("dieseq")
+        from .data import die_sequence_column
+        die = die_sequence_column(self.raw.columns)
         die_values = pd.to_numeric(self.raw[die], errors="coerce").to_numpy(float) if die else None
+        radius = self._wafer_radius if self.sorts_wafer_radius else None
         spans = []
         for group in self.group_keys:
             group_rows = set(self.rows(group)) & allowed
@@ -626,6 +748,8 @@ class GroupPlan:
                 rows = [i for i in measurement.rows if i in group_rows]
                 if die_values is not None and rows:
                     rows = [rows[i] for i in np.argsort(die_values[rows], kind="stable")]
+                if radius is not None:
+                    rows.sort(key=radius.__getitem__)
                 if rows:
                     spans.append({"group": group, "label": f"{self.label(group)}\n{measurement.label}", "rows": rows})
         return spans

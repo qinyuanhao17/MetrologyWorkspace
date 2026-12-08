@@ -1,6 +1,7 @@
 """One atomic, typed SQLite container for every metrology document.
 
-Only plain tables and JSON cross this interface; no GUI or executable objects.
+Tables, JSON and immutable stored-frame references cross this interface;
+no GUI or executable objects. The on-disk format remains tables and JSON.
 Column identifiers are generated so duplicate headers can be saved as drafts.
 """
 from contextlib import closing
@@ -15,21 +16,24 @@ import re
 import shutil
 import sqlite3
 import tempfile
-
+from time import sleep
+from .workspace_frames import StoredFrame, FrameSource, read_frame, check_frame
 from .workbook_type import normalize_workbook_type
 from .notes import WORKBOOK_NOTES_SCOPE, workbook_note_records
 
 FORMAT_VERSION = 1
-WORKSPACE_TYPES = {"match_workbook", "wafer_map", "dynamic", "correlation_trend", "auto_weighting", "spectra_viewer"}
-EXTENSIONS = {"match_workbook": ".mwkb", "wafer_map": ".wmap", "dynamic": ".wdyn", "correlation_trend": ".wct", "auto_weighting": ".waw", "spectra_viewer": ".spec"}
+WORKSPACE_TYPES = {"match_workbook", "wafer_map", "dynamic", "correlation_trend", "auto_weighting", "spectra_viewer", "reference_summary"}
+EXTENSIONS = {"match_workbook": ".mwkb", "wafer_map": ".wmap", "dynamic": ".wdyn", "correlation_trend": ".wct", "auto_weighting": ".waw", "spectra_viewer": ".spec", "reference_summary": ".ref"}
 WORKSPACE_LABELS = {"match_workbook": "Match Workbook", "wafer_map": "Wafer Map / Radius",
-                    "dynamic": "Dynamic", "correlation_trend": "Correlation and Trend", "auto_weighting": "AutoWeighting Writer", "spectra_viewer": "Spectra Viewer"}
-WORKSPACE_FILTER = "Metrology workspaces (*.mwkb *.wkb *.wmap *.wdyn *.wct *.waw *.spec *.bak);;Backups (*.bak)"
+                    "dynamic": "Dynamic", "correlation_trend": "Correlation and Trend", "auto_weighting": "AutoWeighting Writer", "spectra_viewer": "Spectra Viewer",
+                    "reference_summary": "Reference Summarizer"}
+WORKSPACE_FILTER = "Metrology workspaces (*.mwkb *.wkb *.wmap *.wdyn *.wct *.waw *.spec *.ref *.bak);;Backups (*.bak)"
 MATCH_FILTER = "Match Workbook (*.mwkb *.wkb *.bak);;Backups (*.bak)"
 _UNCHECKED = object()
 REQUIRED_FRAMES = {"match_workbook": {"reference", "raw"}, "wafer_map": {"input_data"},
                    "dynamic": {"input_data"}, "correlation_trend": {"reference_data", "raw_data"},
-                   "auto_weighting": {"parameters", "steps"}, "spectra_viewer": {"spectra"}}
+                   "auto_weighting": {"parameters", "steps"}, "spectra_viewer": {"spectra"},
+                   "reference_summary": set()}
 
 
 @dataclass
@@ -39,6 +43,7 @@ class WorkspaceSnapshot:
     states: dict = field(default_factory=dict)
     revision: str | None = None
     warnings: list = field(default_factory=list)
+    source_stamp: tuple | None = None
 
 
 def is_workspace_path(path):
@@ -46,7 +51,7 @@ def is_workspace_path(path):
     return Path(path).suffix.lower() in {*EXTENSIONS.values(), ".wkb", ".bak"}
 
 
-def workspace_kind(path):
+def workspace_kind(path, *, allow_recovery=True):
     """Read routing metadata only. Opening still validates the whole document."""
     source = Path(path).resolve()
     if not source.is_file():
@@ -54,6 +59,9 @@ def workspace_kind(path):
     try:
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if (not allow_recovery and 'workspace_state' in tables
+                    and connection.execute("SELECT 1 FROM workspace_state WHERE scope='recovery' LIMIT 1").fetchone()):
+                raise ValueError('Use Recover Workbook Draft to open a recovery file.')
             if "workspace_manifest" in tables:
                 rows = connection.execute("SELECT format_version, workspace_type FROM workspace_manifest").fetchall()
                 if len(rows) == 1 and rows[0][0] == FORMAT_VERSION and rows[0][1] in WORKSPACE_TYPES:
@@ -109,6 +117,15 @@ def file_revision(path):
     return digest.hexdigest()
 
 
+def file_stamp(path):
+    """Cheap identity/change guard around a read; overwrite conflicts still use SHA-256."""
+    try:
+        value = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
 def _validate(snapshot):
     import pandas as pd
 
@@ -119,19 +136,20 @@ def _validate(snapshot):
     if any(not isinstance(scope, str) or not isinstance(state, dict)
            for scope, state in snapshot.states.items()):
         raise ValueError("Invalid WKB document state.")
-    if snapshot.workspace_type == "match_workbook" and "match" not in snapshot.states:
-        raise ValueError("This WKB is missing its Match settings.")
     if snapshot.workspace_type == "match_workbook":
-        normalize_workbook_type(snapshot.states["match"].get("workbook_type", "type1"))
+        if "match" not in snapshot.states:
+            raise ValueError("This WKB is missing its Match settings.")
         from .card_source import card_sources
-        card_sources(snapshot.states["match"].get("card_sources"))
+        from .id_matching import matching_keys
+        from .wafer_id_mapping import config as wafer_mapping_config
+        match = snapshot.states["match"]
+        normalize_workbook_type(match.get("workbook_type", "type1"))
+        card_sources(match.get("card_sources"))
+        matching_keys(match.get("matching_keys"))
+        wafer_mapping_config(match.get("wafer_id_mapping"))
         if WORKBOOK_NOTES_SCOPE in snapshot.states:
             workbook_note_records(snapshot.states[WORKBOOK_NOTES_SCOPE])
-        from .id_matching import matching_keys
-        matching_keys(snapshot.states["match"].get("matching_keys"))
-        from .wafer_id_mapping import config as wafer_mapping_config
-        wafer_mapping_config(snapshot.states["match"].get("wafer_id_mapping"))
-    if any(not isinstance(name, str) or not isinstance(frame, pd.DataFrame)
+    if any(not isinstance(name, str) or not isinstance(frame, (pd.DataFrame, StoredFrame))
            for name, frame in snapshot.frames.items()):
         raise ValueError("Invalid WKB measurement table.")
 
@@ -147,6 +165,22 @@ def _temporary(target):
                                          dir=target.parent, delete=False)
     handle.close()
     return Path(handle.name)
+
+
+def _replace_workspace_file(source, target, *, expected_revision=_UNCHECKED):
+    """Allow short-lived Windows file handles to release an atomic save target."""
+    for delay in (.05, .1, .2, .4, None):
+        if expected_revision is not _UNCHECKED and file_revision(target) != expected_revision:
+            raise ValueError("This workspace changed in another window while saving. Use Save As.")
+        try:
+            os.replace(source, target)
+            return
+        except OSError as error:
+            # Windows can report access denied instead of a sharing violation
+            # when replacing a file another process briefly holds open.
+            if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+        sleep(delay)
 
 
 class _PayloadConnection(sqlite3.Connection):
@@ -187,7 +221,8 @@ def save_workspace(path, snapshot, *, expected_revision=_UNCHECKED, backup=True)
             raise ValueError("This WKB changed in another window or application. "
                              "Reopen it or use Save As; the existing file was not overwritten.")
         if original_revision is not None:
-            load_workspace(target, expected_type=snapshot.workspace_type)
+            _read_workspace(target, snapshot.workspace_type, defer_spectra=True,
+                            pin_deferred=False, known_revision=original_revision)
         temporary = _temporary(target)
         with closing(sqlite3.connect(temporary, factory=_PayloadConnection)) as connection, connection:
             # This uniquely named DB is not a document yet. Intermediate pages
@@ -213,19 +248,24 @@ def save_workspace(path, snapshot, *, expected_revision=_UNCHECKED, backup=True)
                                "(name TEXT PRIMARY KEY, table_name TEXT, columns_json TEXT, "
                                "dtypes_json TEXT, row_count INTEGER)")
             for position, (name, frame) in enumerate(snapshot.frames.items()):
-                if not isinstance(frame, pd.DataFrame):
+                if not isinstance(frame, (pd.DataFrame, StoredFrame)):
                     raise TypeError(f"{name} must be a DataFrame.")
                 table = f"frame_{position}"
                 columns = list(frame.columns)
                 if not all(isinstance(column, str) for column in columns):
                     raise ValueError("Measurement headers must be strings.")
-                stored = frame.reset_index(drop=True).copy()
-                stored.columns = [f"c{i}" for i in range(len(columns))]
-                stored.insert(0, "row_order", range(len(stored)))
-                stored.to_sql(table, connection, index=False, chunksize=2000)
+                if isinstance(frame,StoredFrame):
+                    frame.write(connection,table)
+                    types = frame.types
+                else:
+                    stored = frame.reset_index(drop=True).copy()
+                    stored.columns = [f"c{i}" for i in range(len(columns))]
+                    stored.insert(0, "row_order", range(len(stored)))
+                    stored.to_sql(table, connection, index=False, chunksize=2000)
+                    types = [str(dtype) for dtype in frame.dtypes]
                 connection.execute("INSERT INTO frame_catalog VALUES (?, ?, ?, ?, ?)",
                                    (name, table, json_text(columns),
-                                    json_text([str(dtype) for dtype in frame.dtypes]), len(frame)))
+                                    json_text(types), len(frame)))
             mappings = snapshot.states.get("match", {}).get("mappings", ())
             if mappings:
                 connection.execute("CREATE TABLE parameter_mappings "
@@ -239,22 +279,30 @@ def save_workspace(path, snapshot, *, expected_revision=_UNCHECKED, backup=True)
         with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
         saved_revision = file_revision(temporary)
-        if backup and target.exists():
-            backup_path = target.with_name(target.name + ".bak")
-            backup_temp = _temporary(backup_path)
-            try:
+        backup_path = target.with_name(target.name + ".bak")
+        backup_temp = _temporary(backup_path) if backup and original_revision is not None else None
+        try:
+            if backup_temp is not None:
                 shutil.copyfile(target, backup_temp)
                 with backup_temp.open("r+b") as stream:
                     os.fsync(stream.fileno())
-                os.replace(backup_temp, backup_path)
-            finally:
+                if file_revision(backup_temp) != original_revision:
+                    raise ValueError("This workspace changed in another window while saving. Use Save As.")
+            _replace_workspace_file(temporary, target, expected_revision=original_revision)
+            committed = True
+            snapshot.revision = saved_revision
+            temporary = None
+            if backup_temp is not None:
+                try:
+                    _replace_workspace_file(backup_temp, backup_path)
+                except OSError:
+                    message = f"Saved, but the previous version could not be moved to {backup_path}. It is available at {backup_temp}."
+                    logging.getLogger(__name__).warning(message)
+                    snapshot.warnings.append(message)
+                    backup_temp = None
+        finally:
+            if backup_temp is not None:
                 backup_temp.unlink(missing_ok=True)
-        if file_revision(target) != original_revision:
-            raise ValueError("This workspace changed in another window while saving. Use Save As.")
-        os.replace(temporary, target)
-        committed = True
-        snapshot.revision = saved_revision
-        temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -268,14 +316,24 @@ def save_workspace(path, snapshot, *, expected_revision=_UNCHECKED, backup=True)
     return target
 
 
-def load_workspace(path, expected_type=None):
+def load_workspace(path, expected_type=None, *, defer_spectra=False):
     """Read without creating a missing file or partially loading a wrong type."""
+    return _read_workspace(path,expected_type,defer_spectra=defer_spectra)
+
+
+def validate_workspace(path, expected_type=None):
+    """Validate schemas, row ownership and state without retaining embedded samples."""
+    return _read_workspace(path,expected_type,defer_spectra=True,pin_deferred=False).revision
+
+
+def _read_workspace(path, expected_type, *, defer_spectra, pin_deferred=True, known_revision=None):
     import pandas as pd
 
     source = Path(path).resolve()
     if not source.is_file():
         raise FileNotFoundError(source)
-    revision = file_revision(source)
+    stamp = file_stamp(source)
+    revision = known_revision if known_revision is not None else file_revision(source)
     try:
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
             tables = {row[0] for row in connection.execute(
@@ -302,6 +360,7 @@ def load_workspace(path, expected_type=None):
                     if scope == "recovery" and version == 2 and states[scope].get("payload_version") != 2:
                         raise ValueError("Invalid recovery state version.")
                 frames = {}
+                backing = None
                 used_tables = set()
                 for name, table, headers, dtypes, row_count in connection.execute("SELECT * FROM frame_catalog"):
                     if not isinstance(table, str) or not re.fullmatch(r"frame_[0-9]+", table) or table in used_tables:
@@ -312,21 +371,22 @@ def load_workspace(path, expected_type=None):
                             or not all(isinstance(column, str) for column in columns)
                             or not all(isinstance(dtype, str) for dtype in types)):
                         raise ValueError("Invalid measurement column schema.")
-                    frame = pd.read_sql_query(f'SELECT * FROM "{table}" ORDER BY row_order', connection)
-                    if (len(frame) != row_count or len(types) != len(columns)
-                            or list(frame.columns) != ["row_order", *[f"c{i}" for i in range(len(columns))]]
-                            or frame["row_order"].tolist() != list(range(row_count))):
-                        raise ValueError(f"Incomplete measurement table: {name}")
-                    frame = frame.drop(columns="row_order")
-                    for i, dtype in enumerate(types):
-                        frame[frame.columns[i]] = frame.iloc[:, i].astype(dtype)
-                    frame.columns = columns
+                    if defer_spectra and (name=='spectra' or name.endswith('.spectra')) and 'samples' in columns:
+                        for dtype in types:
+                            pd.api.types.pandas_dtype(dtype)
+                        check_frame(connection,table,columns,types,row_count)
+                        if backing is None:
+                            backing = FrameSource(source,revision,pin=pin_deferred)
+                        frame = StoredFrame(backing,table,columns,types,row_count)
+                    else:
+                        frame = read_frame(connection,table,columns,types,row_count)
                     frames[name] = frame
                 snapshot = WorkspaceSnapshot(kind, frames, states)
             _validate(snapshot)
     except (sqlite3.Error, pd.errors.DatabaseError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("This file is not a valid metrology WKB workspace.") from error
-    if file_revision(source) != revision:
+    if file_stamp(source) != stamp:
         raise ValueError("This WKB changed while being loaded. Reopen the latest file.")
     snapshot.revision = revision
+    snapshot.source_stamp = stamp
     return snapshot

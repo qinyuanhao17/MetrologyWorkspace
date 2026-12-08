@@ -128,7 +128,7 @@ class CorrelationTests(unittest.TestCase):
 
             self.assertEqual(
                 [window.tabs.tabText(index) for index in range(window.tabs.count())],
-                ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend"],
+                ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend", "5. Wafer Mean / Sigma"],
             )
             self.assertEqual(tuple(window.raw_model.frame()), tuple(raw))
             self.assertEqual(
@@ -748,7 +748,7 @@ class CorrelationTests(unittest.TestCase):
                 self.assertTrue(rows, page.objectName())
                 for row in rows:
                     widgets = [row.itemAt(position).widget() for position in range(row.count())]
-                    widgets = [widget for widget in widgets if widget is not None]
+                    widgets = [widget for widget in widgets if widget is not None and widget.isVisible()]
                     self.assertLessEqual(row.minimumSize().width(), page.width(),
                                          f"{page.objectName()} toolbar needs "
                                          f"{row.minimumSize().width()} px")
@@ -1255,16 +1255,16 @@ class CorrelationTests(unittest.TestCase):
             self.assertEqual(len(set(row.sizes())), 1)
             self.assertEqual(grid.row_splitters[1].sizes(), row.sizes())
 
-            # Left drag selects a region and zooms into it.
+            # Ctrl+left drag zooms, leaving an unmodified drag for point selection.
             view = first.getPlotItem().getViewBox()
             self.assertEqual(view.state["mouseMode"], pg.ViewBox.RectMode)
             before = view.viewRange()
             rect = first.rect()
             start = QPoint(int(rect.width() * .3), int(rect.height() * .3))
             end = QPoint(int(rect.width() * .7), int(rect.height() * .7))
-            QTest.mousePress(first.viewport(), Qt.MouseButton.LeftButton, pos=start)
+            QTest.mousePress(first.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, pos=start)
             QTest.mouseMove(first.viewport(), end, delay=20)
-            QTest.mouseRelease(first.viewport(), Qt.MouseButton.LeftButton, pos=end)
+            QTest.mouseRelease(first.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, pos=end)
             APP.processEvents()
             zoomed = view.viewRange()
             self.assertLess(zoomed[0][1] - zoomed[0][0], .9 * (before[0][1] - before[0][0]))
@@ -1732,7 +1732,7 @@ class CorrelationTests(unittest.TestCase):
         window = CorrelationWindow()
         try:
             window.load_path(ROOT / "sample_data" / "OCD_measurement_data.csv")
-            self.assertEqual(window.tabs.count(), 4)
+            self.assertEqual(window.tabs.count(), 5)
             self.assertEqual(window.tabs.tabText(0), "1. Ref Data")
             self.assertEqual(window.tabs.tabText(1), "2. Raw Data")
             self.assertEqual(window.tabs.tabText(2), "3. Correlation")
@@ -2063,9 +2063,11 @@ class CorrelationTests(unittest.TestCase):
             seen = []
             real = sequence_module.widget_to_qimage
 
-            def spy(widget, scale, max_pixels):
-                seen.append(page.panel_hosts[0].side_widget.isHidden())
-                return real(widget, scale, max_pixels)
+            def spy(widget, scale, max_pixels, *, regions):
+                control = page.panel_hosts[0].side_widget
+                control_center = control.mapTo(widget, control.rect().center())
+                seen.append(bool(regions) and not any(rect.contains(control_center) for rect, _ in regions))
+                return real(widget, scale, max_pixels, regions=regions)
 
             with patch("metrology_app.sequence_page.widget_to_qimage", side_effect=spy):
                 page.copy_png()

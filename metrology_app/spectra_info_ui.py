@@ -1,23 +1,51 @@
 """Spectra Info tables and local Test Flag assignment."""
 from collections import defaultdict
+import re
 
 from PyQt6.QtCore import Qt, QSignalBlocker
 from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog,
-                            QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-                            QPushButton, QTabWidget, QTableView, QTreeWidget, QTreeWidgetItem,
+                            QHeaderView, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
+                            QMainWindow, QMessageBox, QMenu, QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem,
                             QVBoxLayout, QWidget)
 
 from .appearance import fit_window_to_screen
 from .settings import apply_theme
+from .spectra_info import INFO_COLUMNS, REQUIRED_REPORT_COLUMNS
 from .table_clipboard import attach_copy_feedback
-from .widgets import ScrollSafeComboBox
+from .table_selection import RangeSelectionTableView
+from .widgets import CheckableListWidget, ScrollSafeComboBox
 
 
 class SpectraInfoWindow(QMainWindow):
     def __init__(self, viewer):
         super().__init__(viewer, Qt.WindowType.Window)
         from .matching_window import DataFrameModel
+        owner = self
+
+        class InfoModel(DataFrameModel):
+            def flags(self, index):
+                flags = super().flags(index)
+                if index.isValid() and self.frame.columns[index.column()] == "Test Flag":
+                    flags |= Qt.ItemFlag.ItemIsEditable
+                return flags
+
+            def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+                if role == Qt.ItemDataRole.EditRole and index.isValid():
+                    return str(self.frame.iat[index.row(), index.column()])
+                return super().data(index, role)
+
+            def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+                if (role != Qt.ItemDataRole.EditRole or not index.isValid()
+                        or not self.flags(index) & Qt.ItemFlag.ItemIsEditable):
+                    return False
+                if not owner.edit_flag(index.row(), value):
+                    return False
+                self.frame["Test Flag"] = self.frame["Test Flag"].astype(object)
+                self.frame.iat[index.row(), index.column()] = int(str(value).strip())
+                self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+                return True
         self.viewer = viewer
+        viewer.add_edit_history_actions(self)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Spectra Info")
         fit_window_to_screen(self, (1250, 730), minimum=(750, 450))
@@ -30,6 +58,9 @@ class SpectraInfoWindow(QMainWindow):
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh)
         tools.addWidget(refresh)
+        self.columns_button = QPushButton("Choose Columns…", objectName="spectraInfoChooseColumns")
+        self.columns_button.clicked.connect(self.open_column_picker)
+        tools.addWidget(self.columns_button)
         self.copy_button = QPushButton("Copy Table")
         self.export_button = QPushButton("Export CSV…", objectName="primary")
         self.copy_button.clicked.connect(self.copy_table)
@@ -39,14 +70,24 @@ class SpectraInfoWindow(QMainWindow):
         layout.addLayout(tools)
         self.tabs = QTabWidget()
         self.models, self.tables = [], []
-        for title in ("Spectra Info", "With Test Flag"):
-            table = QTableView()
-            model = DataFrameModel()
+        self.column_picker = None
+        for tab, title in enumerate(("Spectra Info", "With Test Flag", "XY")):
+            table = RangeSelectionTableView()
+            table.copy_headers_for_full_columns = True
+            model = InfoModel(parent=self)
             table.setModel(model)
             table.setAlternatingRowColors(True)
             table.setSortingEnabled(False)
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             table.horizontalHeader().setDefaultSectionSize(135)
+            header = table.horizontalHeader()
+            header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            header.customContextMenuRequested.connect(
+                lambda point, i=tab, h=header: self.build_column_menu(
+                    i, h.logicalIndexAt(point), header=True).exec(h.mapToGlobal(point)))
+            table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            table.customContextMenuRequested.connect(
+                lambda point, i=tab, t=table: self.build_column_menu(i, t.indexAt(point).column()).exec(t.viewport().mapToGlobal(point)))
             attach_copy_feedback(table)
             self.models.append(model)
             self.tables.append(table)
@@ -63,18 +104,24 @@ class SpectraInfoWindow(QMainWindow):
     def refresh(self):
         try:
             self.result = self.viewer.spectra_info()
-            frames = (self.result.without_flags, self.result.with_flags)
+            frames = (self.result.without_flags, self.result.with_flags, self.result.xy)
             problems = self.result.issues
         except ValueError as error:
             import pandas as pd
             self.result = None
-            frames, problems = (pd.DataFrame(), pd.DataFrame()), (str(error),)
-        for model, table, frame in zip(self.models, self.tables, frames):
-            model.set_frame(frame)
+            frames, problems = (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()), (str(error),)
+        self.source_columns = [tuple(frame.columns) for frame in frames]
+        if self.result is not None:
+            self.source_columns[0] = (*INFO_COLUMNS, *self.result.available_reference_columns)
+        for tab, (model, table, frame) in enumerate(zip(self.models, self.tables, frames)):
+            frame = frame.drop(columns=list(self.viewer.info_deleted_columns[tab]), errors="ignore")
+            if not model.frame.equals(frame):
+                model.set_frame(frame)
             signature = "|".join(frame.columns)
             if table.property("spectraInfoColumns") != signature:
                 widths = {"Time": 185, "Die Seq": 70, "Tool SN": 90, "Type": 90,
-                          "Relative Column": 110, "Relative Row": 110, "Test Flag": 80}
+                          "Relative Column": 110, "Relative Row": 110, "Test Flag": 80,
+                          "FIELD X": 90, "FIELD Y": 90, "X(mm)": 110, "Y(mm)": 110}
                 for column, name in enumerate(frame.columns):
                     table.setColumnWidth(column, widths.get(name, 135))
                 table.setProperty("spectraInfoColumns", signature)
@@ -87,8 +134,132 @@ class SpectraInfoWindow(QMainWindow):
         self.issues.setVisible(bool(problems))
         self.copy_button.setEnabled(not problems)
         self.export_button.setEnabled(not problems)
-        self.status.setText(f"{len(frames[0]):,} visible rows · original Raw Data order"
+        order = ("original Raw Data order" if self.result is not None and self.result.raw_order
+                 else "natural Wafer / Lot / PAD / Die / Time order")
+        self.status.setText(f"{len(frames[0]):,} visible rows · {order}"
                             + (f" · {len(problems)} matching issues" if problems else ""))
+
+    def build_column_menu(self, tab, column, *, header=False):
+        menu = QMenu(self)
+        frame = self.models[tab].frame
+        if 0 <= column < len(frame.columns):
+            selected = [index.column() for index in self.tables[tab].selectionModel().selectedColumns()]
+            columns = sorted(selected) if column in selected else [column]
+            names = [frame.columns[i] for i in columns if frame.columns[i] not in REQUIRED_REPORT_COLUMNS]
+            if names:
+                menu.addAction("Delete Column" if len(names) == 1 else "Delete Columns",
+                               lambda: self.viewer.delete_info_columns(tab, names))
+            if header:
+                copy = menu.addAction("Copy Column" if len(columns) == 1 else "Copy Columns",
+                                      lambda: self._copy_frame(frame.iloc[:, columns]))
+                copy.setEnabled(not self.problems)
+        hidden = self.viewer.info_deleted_columns[tab]
+        if hidden:
+            restore = menu.addMenu("Restore Columns")
+            restore.addAction("Restore All Columns", lambda: self.viewer.restore_info_columns(tab, hidden))
+            restore.addSeparator()
+            for name in sorted(hidden, key=str.casefold):
+                restore.addAction(name, lambda _checked=False, column=name: self.viewer.restore_info_columns(tab, (column,)))
+        menu.addAction("Choose Columns…", self.open_column_picker)
+        menu.addSeparator()
+        menu.addAction(self.undo_action)
+        menu.addAction(self.redo_action)
+        return menu
+
+    def open_column_picker(self):
+        if self.column_picker is not None:
+            self.column_picker.raise_()
+            return self.column_picker
+        dialog = self.column_picker = QDialog(self, objectName="spectraInfoColumnPicker")
+        dialog.setWindowTitle("Choose Spectra Info columns")
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        lists = {}
+        visible = {tab: set(self.models[tab].frame.columns) for tab in (0, 2)}
+        for tab in (0, 2):
+            choices = CheckableListWidget()
+            for name in dict.fromkeys(self.source_columns[tab]):
+                item = QListWidgetItem(name)
+                if name in REQUIRED_REPORT_COLUMNS:
+                    item.setCheckState(Qt.CheckState.Checked)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setToolTip("Required column")
+                else:
+                    item.setCheckState(Qt.CheckState.Checked if name in visible[tab] else Qt.CheckState.Unchecked)
+                choices.addItem(item)
+            tabs.addTab(choices, self.tabs.tabText(tab))
+            lists[tab] = choices
+        tabs.setCurrentIndex(int(self.tabs.currentIndex() == 2))
+        layout.addWidget(tabs, 1)
+
+        def set_column_checks(state):
+            choices = tabs.currentWidget()
+            with QSignalBlocker(choices):
+                for row in range(choices.count()):
+                    item = choices.item(row)
+                    if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                        item.setCheckState(state)
+
+        actions = QHBoxLayout()
+        for label, state, tip in (
+            ("All", Qt.CheckState.Checked, "Select all columns on this tab"),
+            ("None", Qt.CheckState.Unchecked, "Keep only the required columns on this tab"),
+        ):
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _checked, state=state: set_column_checks(state))
+            actions.addWidget(button)
+        actions.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+
+        def finished(code):
+            self.column_picker = None
+            if code == QDialog.DialogCode.Accepted:
+                hidden = [set(names) for names in self.viewer.info_deleted_columns]
+                included = set(self.viewer.info_included_columns)
+                for tab, choices in lists.items():
+                    for row in range(choices.count()):
+                        item = choices.item(row)
+                        name = item.text()
+                        checked = item.checkState() == Qt.CheckState.Checked
+                        if checked == (name in visible[tab]):
+                            continue
+                        if checked:
+                            hidden[tab].discard(name)
+                            if tab == 0:
+                                included.add(name)
+                        else:
+                            hidden[tab].add(name)
+                self.viewer.set_info_columns(hidden, included=included)
+            if not self.viewer.info_columns_configured:
+                self.viewer.info_columns_configured = True
+                self.viewer.stateChanged.emit()
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        fit_window_to_screen(dialog, (540, 495), minimum=(350, 300))
+        dialog.open()
+        return dialog
+
+    def edit_flag(self, row, value):
+        if self.problems or self.result is None or not 0 <= row < len(self.result.spectrum_keys):
+            return False
+        if not re.fullmatch(r"[+-]?\d+", str(value).strip()):
+            self.status.setText("Test Flag must be an integer.")
+            return False
+        try:
+            value = int(str(value).strip())
+        except ValueError:
+            self.status.setText("Test Flag must be an integer.")
+            return False
+        self.viewer.set_test_flags({self.result.spectrum_keys[row]: value})
+        return True
 
     def table_frame(self):
         self.refresh()
@@ -97,7 +268,10 @@ class SpectraInfoWindow(QMainWindow):
         return self.models[self.tabs.currentIndex()].frame.copy()
 
     def copy_table(self):
-        frame = self.table_frame()
+        self._copy_frame(self.table_frame())
+
+    @staticmethod
+    def _copy_frame(frame):
         QApplication.clipboard().setText(frame.to_csv(sep="\t", index=False, lineterminator="\n"))
 
     def export_csv(self, path):
@@ -118,16 +292,17 @@ class SpectraInfoWindow(QMainWindow):
 
 class TestFlagDialog(QDialog):
     """Marks-style per-measurement-set assignment, independent of participation."""
-    def __init__(self, viewer):
-        super().__init__(viewer)
+    def __init__(self, viewer, *, parent=None, records=None):
+        super().__init__(parent or viewer)
         self.setWindowTitle("Set Test Flag")
         self.resize(760, 700)
         self.viewer = viewer
+        self.records = tuple(viewer.catalog.spectra if records is None else records)
         self.assignments = dict(viewer.test_flags)
         layout = QVBoxLayout(self)
-        from .spectra_viewer import _ViewMenu
+        from .spectra_plots import SpectrumViewMenu
         self.group_picker = QPushButton()
-        self.group_menu = _ViewMenu(self.group_picker)
+        self.group_menu = SpectrumViewMenu(self.group_picker)
         self.group_picker.setMenu(self.group_menu)
         self.group_columns = (("wafer", "Wafer ID"), ("lot", "Lot ID"), ("tool_sn", "Tool SN"), ("pad", "PAD Name"))
         for field, title in self.group_columns:
@@ -250,7 +425,7 @@ class TestFlagDialog(QDialog):
         fields = self.group_fields()
         self.group_picker.setText(" / ".join(a.text() for a in self.group_menu.actions() if a.isChecked()) or "All spectra")
         groups = defaultdict(list)
-        for source in self.viewer.catalog.spectra:
+        for source in self.records:
             groups[tuple(str(getattr(source.identity, field)) for field in fields)].append(source.key)
         self.tree.clear()
         self.combos, self.anchor = [], None

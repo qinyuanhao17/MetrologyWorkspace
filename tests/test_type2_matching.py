@@ -26,6 +26,76 @@ def sources():
 
 
 class Type2MatchingTests(unittest.TestCase):
+    def test_row_matching_checks_active_stage_counts_and_pairs_literal_positions(self):
+        ref, raw = sources()
+        ref = ref.iloc[:4].copy()
+        # Repeated and incompatible IDs still count as row pairs.
+        ref["WaferID"] = "REF wafer"
+        ref["Col/X"] = "1"
+        final = raw.iloc[:3].copy()
+        options = dict(workbook_type="type2", matching_keys={**KEYS, "by_row": True},
+                       final_match_raw=final)
+        mappings = [ParameterMapping("CD", "CD", "CD")]
+        result = MatchWorkbook(ref, raw, mappings, **options).analyze()
+        self.assertEqual(result.id_alignment.reference_rows, (0, 1, 2, 3))
+        self.assertEqual(result.card("CD").valid_pairs, 4)
+        np.testing.assert_array_equal(result.series("CD")["Reference"], [7, 3, 5, 17])
+        with self.assertRaisesRegex(ValueError, "Reference: 4; Raw Data: 3"):
+            MatchWorkbook(ref, raw, mappings, result_mode="final", **options).analyze()
+        with self.assertRaisesRegex(ValueError, "Reference: 3; Raw Data: 4"):
+            MatchWorkbook(ref.iloc[:3], raw, mappings, **options).analyze()
+
+    def test_row_matching_checkbox_requires_equal_rows_and_survives_reopen_without_ids(self):
+        from metrology_app.ref_export import write_ref
+        from openpyxl import load_workbook
+
+        ref, raw = sources()
+        window, reopened = MatchingWindow(), MatchingWindow()
+        try:
+            window.apply_analysis_settings({"workbook_type": "type2"}, refresh=False)
+            window.set_reference_frame(ref)
+            window.set_raw_frame(raw)
+            conditions = window.matching_conditions
+            self.assertFalse(conditions.by_row.isChecked())
+            conditions.by_row.click()
+            self.assertFalse(window.run_action.isEnabled())
+            self.assertIn("Reference: 5; Raw Data: 4", conditions.status.text())
+            self.assertTrue(all(not field_list.isEnabled() for field_list in conditions.lists.values()))
+
+            window.set_reference_frame(ref.iloc[:4])
+            self.assertTrue(window.run_action.isEnabled(), window.status.text())
+            np.testing.assert_array_equal(window.run_analysis().series("CD")["Reference"], [7, 3, 5, 17])
+            child = window.open_correlation_workspace()
+            self.assertEqual(child.reference_model.document_frame()["CD"].tolist(),
+                             ["7.0000", "3.0000", "5.0000", "17.0000"])
+            with TemporaryDirectory() as folder:
+                book = window.current_workbook()
+                exported = write_ref(Path(folder) / "REF.xlsx", book, book.raw, book.mappings)
+                with Path(exported).open("rb") as stream:
+                    excel = load_workbook(stream, read_only=True)
+                    try:
+                        self.assertEqual(list(excel["REF"].values),
+                                         [("CD",), ("7.0000",), ("3.0000",), ("5.0000",), ("17.0000",)])
+                    finally:
+                        excel.close()
+                path = window.save_workbook(Path(folder) / "row.mwkb")
+                reopened.load_workbook(path)
+                self.assertTrue(reopened.matching_conditions.by_row.isChecked())
+                self.assertFalse(reopened.document.is_dirty())
+                self.assertEqual(reopened.result.id_alignment.reference_rows, (0, 1, 2, 3))
+
+            window.set_matching_keys({**KEYS, "by_row": True})
+            conditions.by_row.click()
+            self.assertEqual(conditions.selection(), KEYS)
+            self.assertTrue(all(field_list.isEnabled() for field_list in conditions.lists.values()))
+            np.testing.assert_allclose(window.run_analysis().series("CD")["Reference"], [3, np.nan, 5, 7])
+        finally:
+            for target in (window, reopened):
+                target.document.force_close = True
+                target.close()
+                target.deleteLater()
+            APP.processEvents()
+
     def test_type2_bias_uses_source_values_without_parameter_units(self):
         ref, raw = sources()
         ref = ref.rename(columns={"CD": "CD (um)"}).assign(SWA=ref["CD"])

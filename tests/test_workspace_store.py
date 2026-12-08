@@ -80,16 +80,39 @@ class WorkspaceStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = save_workspace(Path(directory) / "dynamic.wdyn", snapshot)
             other = save_workspace(Path(directory) / "other.wdyn", newer)
-            replace = os.replace
+            copyfile = shutil.copyfile
             def external_change(source, target):
-                result = replace(source, target)
-                if str(target).endswith(".bak"):
-                    shutil.copyfile(other, path)
+                result = copyfile(source, target)
+                if Path(source) == path:
+                    copyfile(other, path)
                 return result
-            with patch.object(os, "replace", side_effect=external_change):
+            with patch.object(shutil, "copyfile", side_effect=external_change):
                 with self.assertRaisesRegex(ValueError, "changed in another"):
                     save_workspace(path, snapshot)
             self.assertEqual(load_workspace(path).frames["input_data"].iloc[0, 0], "3.00")
+
+    def test_failed_publish_leaves_the_formal_document_and_previous_backup(self):
+        snapshot = WorkspaceSnapshot("dynamic", {"input_data": pd.DataFrame({"CD": ["1.00"]})})
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_workspace(Path(directory) / "dynamic.wdyn", snapshot)
+            snapshot.frames["input_data"].iloc[0, 0] = "2.00"
+            save_workspace(path, snapshot)
+            backup = path.with_name(path.name + ".bak")
+            original_bytes, backup_bytes = path.read_bytes(), backup.read_bytes()
+            snapshot.frames["input_data"].iloc[0, 0] = "3.00"
+            replace = os.replace
+
+            def fail_on_document(source, target):
+                if Path(target) == path:
+                    raise OSError("publication failed")
+                return replace(source, target)
+
+            with patch.object(os, "replace", side_effect=fail_on_document):
+                with self.assertRaisesRegex(OSError, "publication failed"):
+                    save_workspace(path, snapshot)
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual(backup.read_bytes(), backup_bytes)
+            self.assertEqual(set(Path(directory).iterdir()), {path, backup})
 
     def test_wrong_extension_and_wrong_existing_type_are_refused(self):
         snapshot = WorkspaceSnapshot("wafer_map", {"input_data": pd.DataFrame()})

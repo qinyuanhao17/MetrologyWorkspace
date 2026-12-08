@@ -600,7 +600,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertEqual(window.order_source.text(), "3 rows × 4 columns")
         self.assertEqual(window.reference_source.text(), "3 rows × 1 columns")
         self.assertEqual(window.raw_source.text(), "3 rows × 2 columns")
-        self.assertEqual(window.mapping_size.text(), "1 rows × 13 columns")
+        self.assertEqual(window.mapping_size.text(), "1 rows × 14 columns")
         self.assertNotIn("Clipboard", window.order_source.text())
         self.assertNotIn("Clipboard", window.reference_source.text())
         self.assertNotIn("Clipboard", window.raw_source.text())
@@ -2289,7 +2289,7 @@ class MatchingWindowTests(unittest.TestCase):
                     workspace.tabs.tabText(index)
                     for index in range(workspace.tabs.count())
                 ],
-                ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend"],
+                ["1. Ref Data", "2. Raw Data", "3. Correlation", "4. Trend", "5. Wafer Mean / Sigma"],
             )
             self.assertEqual(list(workspace.raw_model.frame().columns),
                              list(self.raw().columns))
@@ -2902,7 +2902,7 @@ class MatchingWindowTests(unittest.TestCase):
         ))
         self.assertEqual(
             [action.text() for action in self.window.menuBar().actions()],
-            ["File", "Analysis", "Groups"],
+            ["File", "Export", "Analysis", "Wafer ID mapping", "Groups", "Note"],
         )
         self.assertEqual(
             [action.text() for action in self.window.file_menu.actions()],
@@ -2913,6 +2913,7 @@ class MatchingWindowTests(unittest.TestCase):
                 "Reveal Workbook in Folder",
                 "Save Workbook",
                 "Save Workbook As…",
+                "Save Workbook With Project Name…",
                 "Export Excel",
                 "Export Matplotlib",
                 "Recover Workbook Draft…",
@@ -2921,7 +2922,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertFalse(self.window.reveal_wkb_action.isEnabled())
         self.assertEqual(
             [action.text() for action in self.window.match_type_menu.actions()],
-            ["KLA", "NOVA", "TEM"],
+            ["KLA", "NOVA", "TEM", "PMISH"],
         )
         self.assertEqual(
             [action.text() for action in self.window.bias_menu.actions()],
@@ -2978,7 +2979,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertEqual(headers, [
             "Use", "Parameter", "Reference column", "Raw Data column",
             "Slope", "Intercept", "R²", "Valid pairs", "Match type", "Result mode",
-            "Bias limit ±", "Bias out of range", "Die Map",
+            "Bias limit ±", "Bias out of range", "Die Map", "Unit",
         ])
         self.assertEqual(self.window.mapping_table.item(0, 7).text(), "3")
         self.assertEqual(self.window.mapping_table.item(0, 8).text(), "KLA")
@@ -5125,7 +5126,7 @@ class MatchingWindowTests(unittest.TestCase):
         self.window.run_analysis()
 
         self.assertIsInstance(self.window.results_tabs, QTabWidget)
-        self.assertEqual(self.window.results_tabs.count(), 2)
+        self.assertEqual(self.window.results_tabs.count(), 3)
         self.assertEqual(self.window.results_tabs.tabText(0), "All parameter plots")
         self.assertEqual(self.window.results_tabs.tabText(1), "Single-Wafer metrics")
         group = self.window.plot_groups["CD"]
@@ -5162,7 +5163,7 @@ class MatchingWindowTests(unittest.TestCase):
             with pd.ExcelFile(excel_path, engine="openpyxl") as book:
                 self.assertEqual(book.sheet_names, [
                     "_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)",
-                    "RSQ (WO Card)", "FullMap (WO Card)", "FullMap (W Card)",
+                    "RSQ (WO Card)", "Wafer Mean Sigma (WO Card)", "FullMap (WO Card)", "Mean&STD", "FullMap (W Card)",
                 ])
             from openpyxl import load_workbook
             exported = load_workbook(excel_path)

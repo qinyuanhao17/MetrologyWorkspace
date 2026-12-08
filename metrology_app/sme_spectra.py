@@ -11,10 +11,12 @@ import os
 import re
 import struct
 import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 from .file_paths import filesystem_path
@@ -798,9 +800,9 @@ def file_metadata_dataframe(spectra) -> Any:
          "Tool SN": s.identity.tool_sn, "FIELD X": s.identity.field_x,
          "FIELD Y": s.identity.field_y, "Time": s.identity.timestamp,
          "Folder": str(s.path.parent), "Instrument": ", ".join(dict.fromkeys(c.instrument for c in s.channels)),
-         "Channel Count": len(s.channels)} for s in spectra], columns=[
+         "Channel Count": len(s.channels), "X(mm)": s.x_mm, "Y(mm)": s.y_mm} for s in spectra], columns=[
              "Cur SME File Path", "Wafer ID", "Lot ID", "PAD Name", "Die Seq", "SME Name",
-             "Tool SN", "FIELD X", "FIELD Y", "Time", "Folder", "Instrument", "Channel Count"])
+             "Tool SN", "FIELD X", "FIELD Y", "Time", "Folder", "Instrument", "Channel Count", "X(mm)", "Y(mm)"])
 
 
 def metadata_dataframe(spectra) -> Any:
@@ -918,25 +920,83 @@ def load_folder(
     progress: Callable[[int, int, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> LoadResult:
+    if not filesystem_path(Path(folder).resolve()).is_dir():
+        raise ValueError("Spectrum folder does not exist")
+    return load_folders((folder,), progress=progress, cancelled=cancelled)
+
+
+def _read_sme(path):
+    try:
+        return parse_sme_file(path)
+    except Exception as error:
+        status = ("encrypted" if isinstance(error, EncryptedSME)
+                  else "unsupported" if isinstance(error, UnsupportedSME) else "error")
+        return LoadIssue(path, status, str(error))
+
+
+def _read_sme_in_order(paths, workers, cancelled):
+    """Bound read-ahead and preserve the scanner's stable file order."""
+    workers = min(workers, len(paths))
+    if workers < 2:
+        for path in paths:
+            if cancelled():
+                return
+            yield path, _read_sme(path)
+        return
+
+    remaining = iter(paths)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sme-read") as pool:
+        pending = deque()
+        for _ in range(workers):
+            if cancelled():
+                break
+            path = next(remaining)
+            pending.append((path, pool.submit(_read_sme, path)))
+        try:
+            while pending and not cancelled():
+                path, future = pending.popleft()
+                result = future.result()
+                if cancelled():
+                    break
+                yield path, result
+                if not cancelled() and (path := next(remaining, None)) is not None:
+                    pending.append((path, pool.submit(_read_sme, path)))
+        finally:
+            for _, future in pending:
+                future.cancel()
+
+
+def load_folders(
+    folders: Iterable[Path],
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    workers: int = 1,
+) -> LoadResult:
     if progress:
         progress(0, 0, "Scanning spectrum folders…")
-    paths = scan_sme_files(folder, cancelled=cancelled)
+    paths = {}
     spectra: list[SpectrumFile] = []
     issues: list[LoadIssue] = []
+    for folder in dict.fromkeys(Path(folder).resolve() for folder in folders):
+        if cancelled and cancelled():
+            return LoadResult((), tuple(issues), True)
+        try:
+            for path in scan_sme_files(folder, cancelled=cancelled):
+                paths.setdefault(path, None)
+        except (OSError, ValueError) as error:
+            issues.append(LoadIssue(folder, "error", str(error)))
     total = len(paths)
     if cancelled and cancelled():
-        return LoadResult((), (), True)
+        return LoadResult((), tuple(issues), True)
     if progress:
         progress(0, total, "Scanning spectrum folders…")
-    for index, path in enumerate(paths, 1):
-        if cancelled and cancelled():
-            return LoadResult(tuple(spectra), tuple(issues), True)
-        try:
-            spectra.append(parse_sme_file(path))
-        except Exception as error:
-            status = ("encrypted" if isinstance(error, EncryptedSME)
-                      else "unsupported" if isinstance(error, UnsupportedSME) else "error")
-            issues.append(LoadIssue(path, status, str(error)))
+    stopped = cancelled or (lambda: False)
+    for index, (path, record) in enumerate(_read_sme_in_order(paths, workers, stopped), 1):
+        if isinstance(record, LoadIssue):
+            issues.append(record)
+        else:
+            spectra.append(record)
         if progress:
             progress(index, total, path.name)
     return LoadResult(tuple(spectra), tuple(issues), bool(cancelled and cancelled()))
@@ -1000,12 +1060,17 @@ class SpectrumCatalog:
             )
         return self._ordered
 
-    def grouped(self, group_by: str = "wafer") -> dict:
-        if group_by not in SPECTRUM_GROUP_FIELDS:
+    def grouped(self, group_by: str = "wafer", *, folder_key=None) -> dict:
+        if group_by == "folder" and folder_key is not None:
+            fields = ("folder",)
+        elif group_by in SPECTRUM_GROUP_FIELDS:
+            fields = SPECTRUM_GROUP_FIELDS[group_by]
+        else:
             raise ValueError(f"Unknown spectrum grouping: {group_by}")
-        fields = SPECTRUM_GROUP_FIELDS[group_by]
 
         def values(spectrum):
+            if group_by == "folder":
+                return (folder_key(spectrum),)
             identity = spectrum.identity
             return tuple(identity.point_id if field == "die" else getattr(identity, field)
                          for field in fields)

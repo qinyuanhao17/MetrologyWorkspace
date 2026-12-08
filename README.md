@@ -1,17 +1,23 @@
 # Metrology Workspace
 
-文档更新：**2026-11-29**。以下操作说明以当前本地源码为准。
+文档更新于 **2026-12-08**。当前本地使用版为 **`v5.7.0.zx.1207`**。
 
-Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Summarize REF** 七个工具。每次打开都会创建一个独立窗口，同一工具可以同时开多个实例；分析工作区支持窗口命名、勾选随 WKB 保存，Summarize REF 则直接导出汇总 Excel。版本文件 `VERSION` 仍为 **5.1.0**，本地源码已包含后续开发功能；已有 Windows 安装包和便携 ZIP 的功能范围以对应的[发布说明](docs/releases/v5.1.0.md)为准，不能仅凭版本号判断是否包含本文新增内容。
+Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Reference Summarizer**。分析工作区可单独打开，也可随 Match 工作簿保存。Reference Summarizer 支持独立的 `.ref` 工作区。当前源码的版本标记见 [VERSION](VERSION)，已有 Windows 安装包和便携 ZIP 的功能范围见对应的[发布说明](docs/releases/v5.1.0.md)。
 
 ## 当前源码更新概览
 
+- **Excel 自动坐标轴**。在 **Export Excel** 的预览中勾选 **Use Excel automatic axis scaling**，Excel 会自动计算可见数值轴的最小值、最大值、主单位和次单位，并将刻度标签的数字格式设为 **Text**（`@`）。该选项默认关闭，工作表数据仍保留原有数据类型。启用后，Bias 的正负范围可能不再对称。Wafer／Die 标签使用的隐藏定位轴保留固定范围。**Export Matplotlib** 生成的图片沿用程序绘制时的坐标轴。
+- **Type2 统计页**。原 **Single wafer matrix** 在 Type2 中显示为 **Statistical Chart**。Type2 界面隐藏 **Wafer Mean / Sigma**，原生 Excel 和 Matplotlib 报表也省略 **Wafer Mean Sigma** 工作表。原生 Excel 仍可导出 **Mean&STD**，Type1 保留 **Wafer Mean / Sigma**。
+- **旧工作簿与 Windows 导出**。修复旧工作簿在导出时因独立保存的 FullMap 或 Dynamic 表缺少 Raw Data 映射字段而失败的问题。大型 `.xlsx` 由程序在目标目录完成最终写入并继承该目录的权限。用下文的 Windows 启动器，在普通权限下验证了桌面 Excel 导出和文档根目录的 Matplotlib 导出。
+- **v5.7.0 ZX 整合**。加入 Reference Summarizer 与 Wafer Alignment、Dynamic 去趋势和 GRR、Group Script、光谱多目录导入和 Excel 交互预览。旧工作簿可按原类型打开。Type2 继续支持组合 ID 配对和等行数时的显式按行配对。
 - **Match Workbook**：Card 来源支持全部匹配数据、指定 Group／Mark2 标签或手动系数；Type2 Preview 可按 Mark2 标签额外补 Offset，并查看、复制 Offset 表。Mean Bias 自动纵轴至少覆盖 ±0.001，小图与放大图共享绘图设置。
 - **Wafer ID mapping**：增加 **Paste Wafer ID List…**，直接粘贴“原 Wafer ID／新 Wafer ID”两列；列表中未包含的 wafer 沿用原 ID。
 - **Workbook Export**：集中提供 Excel、Wafer ID mapping、Mark2 Excel 和 REF 导出。REF 可选择匹配参数，按 Raw Data 顺序输出；启用有效 Mark2 Offset 时可选 `REF − Offset`，补偿数值保留四位小数。
 - **Wafer Map**：绘图设置集中在可展开／收起的 **Plot settings** 中；RBF／Cubic 插值独立于连续渐变／分层填色，测点、等高线、边界和统计信息可配置。
 - **图片导出**：可导出整张地图阵列，或将当前页／全部已选地图逐张导出为 PNG、SVG、PDF。单图按 `Wafer_参数` 命名，重名时补充分组信息或数字后缀，保留已有文件。
 - **Spectra Viewer**：兼容已验证的新命名光谱与 Poi 位点；读取到 Poi 光谱时显示毫米 XY 列，并提供对所有光谱图共用的 X／Y 范围 Apply 控件。
+
+Excel 自动坐标轴通过 19 项定向测试，并用桌面 Excel 核对了散点图 X/Y 轴的四项自动设置和文本格式。旧 Type2 `261110test.mwkb` 成功导出，36 条可见数值轴均通过核对。全量回归覆盖 1,671 项（排除 AutoWeighting），22 项跳过，10 条失败为改动前可复现的问题或已记录的离屏浮窗测试失败。详见[本地实施记录](../Version%20Review/v5.7.0-实施记录.md)。
 
 ## 历史发布摘要
 
@@ -23,7 +29,13 @@ v4.0.1 增加独立工具 **AutoWeighting Writer**（v4.0.0 安装包不含此�
 
 ## 运行
 
-当前本地开发使用项目根目录下的 `.venv`。在项目目录运行：
+### 本地 Windows 启动
+
+双击上一级项目目录中的 [Start-MetrologyWorkspace.cmd](../Start-MetrologyWorkspace.cmd)。启动器固定加载同级 `MetrologyWorkspace/` 中的本地最新版，并使用 `.venv` 配置对应的基础 Python 和项目依赖。日常使用以普通权限启动即可。以后更新源码时，继续使用 `MetrologyWorkspace/`，历史源码和备份放在 `Version Review/`，启动器路径可以一直沿用。
+
+### 开发环境
+
+使用 `.venv` 的开发环境可以在源码目录运行下列命令。
 
 ```powershell
 .\.venv\Scripts\python.exe main.py
@@ -96,12 +108,7 @@ Interaction references: [Planify](https://github.com/alainm23/planify) and
 
 Windows 安装包和便携版的历史说明见 [v5.1.0 发布说明](docs/releases/v5.1.0.md)；更早的下载示例见 [v4.3.1 Release](https://github.com/qinyuanhao17/MetrologyWorkspace/releases/tag/v4.3.1)。使用对应版本的 Setup 安装，或将 ZIP 完整解压后双击 `MetrologyWorkspace.exe`，无需另装 Python。`_internal` 文件夹必须和 EXE 放在同一目录；不要只复制 EXE。设置保存在 EXE 旁边的 `settings.yaml` 中，提醒事项使用上面说明的独立用户目录。更新前关闭旧版并备份自己的设置和数据；包内不附带用户数据。本地源码新增功能需要使用更新后的源码或包含这些改动的构建。
 
-重新构建便携版：
-
-```powershell
-python -m pip install -r requirements-build.txt
-python -m PyInstaller --noconfirm --clean MetrologyWorkspace.spec
-```
+本地构建、压缩和验证便携版，以及生成 Setup 安装包的步骤见 [Windows x64 本地打包指南](docs/windows-packaging.md)。
 
 ## 设置
 
@@ -115,15 +122,11 @@ python -m PyInstaller --noconfirm --clean MetrologyWorkspace.spec
 
 内容与程序代码分开，保存在项目根目录的 `help/`：编辑 `toc.yaml` 调整标题、顺序与父子层级，编辑 `pages/*.md` 写正文，截图放入 `images/`。保存后在 Help 中点击 Refresh，无须重新启动软件。维护规范及正文模板见 [Help 维护说明](help/README.md)。帮助文档不写入 WKB。
 
-## Summarize REF
+## Reference Summarizer
 
-主窗口 **AutoWeighting Writer** 下方的 **Summarize REF** 打开独立汇总窗口，沿用软件的 Light/Dark 主题。选择 **KLA / NOVA / PMISH**，点击 **Browse…** 选择数据文件夹，再点击 **Parse REF files**；会递归扫描文件夹及子目录中的 CSV/TXT，按路径顺序解析。窗口显示实际成功/跳过文件数、总记录数、Wafer 数及逐文件日志；预览只展示前 100 行，**Export summary Excel…** 导出全部汇总记录。解析或导出过程中可点击 **Cancel**，更换厂商或文件夹后需要重新解析。
+选择 KLA、NOVA、PMISH 或 CDSEM1，通过 **Choose files…** 或 **Choose folders…** 添加来源并核对勾选项。用 **Change…** 指定输出位置，再点 **Run summary**。本版按厂商规则读取 CSV 或 Excel 首表，输出测量 CSV、摘要及相应的 Excel 审计报告。旧 `.txt` 输入会被跳过，旧的按 PAD 分表 Excel 工作流应改用新的测量 CSV。
 
-厂商读取逻辑由提供的 REF 汇总代码迁入：KLA 按 `Site #,` 数据段读取，补入 WaferID/LotID/Recipe/PadName，并支持 `NoWaferID` 的 Lot/Slot 回退；NOVA 清除数据中重复的表头；PMISH 读取文件前六行的 WaferID/LotID/ToolSN，并提取 `Seq,` 数据段、排除后续统计行。KLA/PMISH 沿用原代码去除列名括号内容的规则。读取时保留测量文本和身份前导零；单个文件失败会记录并继续处理其余文件。
-
-KLA 结果按 PAD 分工作表；PMISH 有 `Pad name` 或 `PadName` 列时也按 PAD 分表，其余结果导出到 `Summary`。Excel 保留表头样式和列宽，过长、重名或含非法字符的 PAD 工作表名会做兼容处理。导出先生成完整候选文件，成功后替换目标，取消或失败不会用不完整结果覆盖已有文件。此工具不修改输入文件，不另存 WKB；解析、合并和 Excel 写入在后台执行，预览界面只在主线程更新。
-
-实现分为 `ref_summary_window.py`（PyQt6 界面与后台任务）、`ref_summary.py`（扫描、汇总、Excel 导出）及 `ref_parsers/`（三种厂商解析器）；通过 `module_registry.py` 注册入口。
+Wafer Alignment 支持载入汇总结果、配对晶圆与坐标，并把链接、分析及选择保存到 `.ref`。Match Workbook 里的 **Export REF…** 仍能按当前 Raw Data 顺序生成独立 Excel。操作见 [Reference Summarizer 帮助](help/pages/summarize_ref.md)。
 
 ## Data 工作区
 
@@ -209,15 +212,17 @@ Mueller 横轴只显示自动生成的等间隔主刻度文字，保留次网格
 
 新建 Workbook 的设置页提供 **Workbook Type：Type1 / Type2**，默认 Type1。Type1 保留原有 KLA / NOVA / TEM 设置和按行位置配对；Type2 使用下面的组合 ID 匹配，不再选择仪器 Match Type，图表统一标为 Reference。类型在创建后固定，显示在 Workbook 窗口标题中，并随正式保存、另存为及恢复草稿保留；Preview/Final 共用该类型。缺少 `workbook_type` 字段的旧 `.wkb` / `.mwkb` 默认按 Type1 读取，打开时不改写原文件，下次保存时补入字段。
 
-### Type2：组合 ID 匹配
+### Type2：组合 ID 与按行匹配
 
 在 Reference、Raw Data 中粘贴完整原表，再使用 Parameter mapping 上方并排的两个 **matching fields** 列表勾选身份字段。列表可上下拖动；选中的字段按各自显示顺序一一对应。例如左侧 `WaferID / Col/X / Row/Y` 对应右侧 `Wafer ID / FIELD X / FIELD Y`。两侧必须选择相同的非零字段数；字段不存在时会提示，不能按位置回退配对。Parameter mapping 仍用于指定量测值之间的对应，不是 ID 条件；Type2 可按相同字段名建议量测参数映射。
 
 Type2 按源表数值计算，界面和 Excel 导出的绝对 **Bias** 及超限阈值均省略单位。**Bias %** 仍显示百分比。
 
+如两张表已按相同顺序排列，可在 Matching settings 勾选 **Match by row position**。程序先检查 Reference 和当前 Preview／Final Raw Data 的数据行数。相等时按原始行顺序逐行配对，表格的显示排序和筛选不改变配对。行数不相等时显示双方行数并禁用 **Run analysis**。该开关默认关闭，随工作簿保存；关闭后恢复原来选定的 ID 字段。
+
 设置区域顶部的 **Expand matching settings** 默认勾选。取消勾选可一起收起左右 ID 字段和 Parameter mapping，释放空间并避免误编辑；**Run analysis** 保持可用，继续使用当前配置。再次勾选可展开编辑。折叠状态随 Workbook 保存和草稿恢复，旧文件默认展开；折叠和展开不触发重新拟合。
 
-两张表可以行数不同、顺序不同。分析以 Raw 原始行空间为基准查找 Reference：未匹配的 Raw 记录保留，Reference 值为空；多余的 Reference 记录只保留在源表中。散点拟合及关联窗口的 Correlation 使用成功配对且数值有效的记录，Trend 保留完整 Raw 行空间和对应 Ref 空缺。Reference 筛选使用按 ID 对齐后的参考值。原始源表、字符串及行顺序不被改写。
+组合 ID 模式下，两张表可以行数不同、顺序不同。分析以 Raw 原始行空间为基准查找 Reference：未匹配的 Raw 记录保留，Reference 值为空；多余的 Reference 记录只保留在源表中。散点拟合及关联窗口的 Correlation 使用成功配对且数值有效的记录，Trend 保留完整 Raw 行空间和对应 Ref 空缺。Reference 筛选使用对齐后的参考值。原始源表、字符串及行顺序不被改写。
 
 ID 内部按字段元组比较，避免字符串拼接冲突。身份文本保留前导零、区分大小写，忽略两端空白；明确的坐标/Die 字段仅规范数值写法（例如 `0` 与 `0.0`），不进行坐标偏移、单位换算或近似匹配。同一个 ID 的多条 Raw 记录可各自匹配同一条唯一 Reference。Reference 侧出现重复 ID 或任一侧匹配字段有空值时，对应记录不配对。列表下方按 Raw 行统计匹配数量，并标出重复或空键对应的数据行号。
 
@@ -337,11 +342,11 @@ Card 的定义为：
 
 父窗口 **Save Workbook As…**（`Ctrl+Shift+S`）另存整本工作簿，新路径成为后续保存目标。子窗口保存、独立副本与关闭提示的范围见下方“统一文档保存与恢复”。**Open Recent WKB** 保留最近成功打开或保存的工作簿，**Reveal Workbook in Folder** 定位当前文件。旧 WKB 缺少独立 Final、Map、Dynamic 或选择状态时仍可读取。文件内含数据，不依赖原 Excel/CSV，也不执行 pickle。
 
-**Export Excel** exports editable native charts; **Export Matplotlib** redraws the plots with Matplotlib and embeds them in one workbook. An export dialog selects the output sheets (all by default); unselected formula/chart dependencies remain hidden and editable. Match parameter tables start horizontally at A1, with plots over the data from A5 and literal Raw Data to the right. Reference inputs live in those parameter tables without a duplicate visible Ref block. Preview sheets end with `(WO Card)` and Final sheets with `(W Card)`. FM starts its prepared Wafer/Die Seq/parameter report at A1 and its visual columns at A5: FM Trend (TEM only), Wafer Map, Radius. The complete Copy PNG grid is retained; each Map grid row is 8 cm high. Dynamic retains editable sources, linked pivots and 3 Sigma charts, with 18 cm-wide charts and a top-aligned summary; per-Die Cycle Trend remains in the application but is not duplicated in Excel.
+**Export Excel** creates editable native charts. **Export Matplotlib** embeds the rendered plots in an Excel workbook. Click a sheet name to preview its charts and use the checkbox to select it for export. The preview supports pan and zoom, custom Trend / Bias width and a report-level Bias % option. In **Export Excel**, **Use Excel automatic axis scaling** applies to the exported workbook. The preview continues to show the program's axes. Worksheet formulas retain their dependencies as hidden editable sheets. In Type1, the Wafer Mean Sigma sheet uses source measurements to calculate mean, population sigma and Raw minus Reference differences. Preview sheets end with `(WO Card)` and Final sheets with `(W Card)`. FullMap keeps the complete Wafer Map and Radius PNG grid, with a Trend section for TEM. Dynamic includes editable sources, linked pivots and 3 Sigma charts.
 
 在 **Export Excel** 的工作表选择框可勾选 **Mean&STD**，按当前 Preview/Final、Classify by、Values 和 Statistics charts 导出 Single-Wafer Metrics。各参数的数据横向分块，最左侧保留共用的单级或多级分类标签，右侧的原生带标记折线图都引用这片标签区域。
 
-Each stage includes Original, Group and Wafer views. Group/Wafer formulas refer back to Original by source row without altering literal measurements. Trend/Bias retain every observation and tight X limits; their width grows with visible Die Seq and identity-caption demand, and tick marks match visible tick-label spacing. Wafer and Group footer layers follow the WKB hierarchy. Generated text uses English and Times New Roman.
+Each stage includes Original, Group and Wafer views. Group/Wafer formulas refer back to Original by source row without altering literal measurements. Trend/Bias retain every observation. By default, they use tight X limits. Their width grows with visible Die Seq and identity-caption demand, and tick marks match visible tick-label spacing. Wafer and Group footer layers follow the WKB hierarchy. Generated text uses English and Times New Roman.
 
 Native Match charts use a real Excel linear trendline with editable equation/R² labels, not a synthetic Fit series. Select the measurement series to expose its draggable X/Y source-range outlines. Editing worksheet inputs refits the Excel trendline; software Card calculations are not replaced by that independent fit. Titles/equations are centered. Match markers are 5 pt; Trend/Bias use 4 pt markers and 1.8 pt strokes. Matplotlib uses the corresponding thicker styles.
 

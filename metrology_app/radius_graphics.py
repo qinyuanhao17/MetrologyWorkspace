@@ -7,7 +7,8 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsRectItem, QToolTip
 
-from .wafer_graphics import WaferPanel
+from .wafer_graphics import (WaferPanel, paint_chart_preview, paint_point_selection,
+                             panel_point_state)
 from .plotting.identity_labels import measurement_caption
 
 
@@ -24,6 +25,7 @@ class RadiusPanel(pg.GraphicsObject):
         self.base = 10
         self.identity_labels = {"pad": True, "lot": True}
         self._pixel_positions = np.empty((0, 2))
+        self.manual_limits = {}
         self.status_callback = None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setAcceptHoverEvents(True)
@@ -54,7 +56,7 @@ class RadiusPanel(pg.GraphicsObject):
         # Cache comparisons must describe the previous draw even if a caller
         # later reuses its dict or edits an array in place.
         owned = dict(source)
-        for key in ("radius", "value"):
+        for key in ("radius", "value", "source_rows"):
             if key in owned:
                 owned[key] = np.array(owned[key], copy=True)
         if "die" in owned:
@@ -67,9 +69,11 @@ class RadiusPanel(pg.GraphicsObject):
         if populated != (self.scatter is not None):
             return False
         previous = self.source
+        if any(previous.get(key) != source.get(key) for key in ("label", "metric", "unit")):
+            self.manual_limits.clear()
         self._source_geometry_changed = (populated and (previous["limit"] != source["limit"]
             or not np.array_equal(previous["radius"], source["radius"])
-            or not np.array_equal(previous["value"], source["value"])))
+            or not np.array_equal(previous["value"], source["value"]))) or bool(self.manual_limits)
         self.source = self._owned_source(source)
         if populated:
             values = source["value"]
@@ -95,23 +99,76 @@ class RadiusPanel(pg.GraphicsObject):
         self.box, self.base, self.identity_labels = QRectF(box), base, identity_labels
         if self.scatter is not None:
             self.clip.setRect(box)
-            limit = self.source["limit"]
-            low, high = self.y_limits
-            x = box.left()+(self.source["radius"]+limit)/(2*limit)*box.width()
+            left, right = self.axis_limits("X")
+            low, high = self.axis_limits("Y")
+            x = box.left()+(self.source["radius"]-left)/(right-left)*box.width()
             y = box.bottom()-(self.source["value"]-low)/(high-low)*box.height()
-            self.scatter.setData(x=x, y=y)
-            self.zero.setData(x=[box.center().x()]*2, y=[box.top(), box.bottom()])
+            zero = box.left()-left/(right-left)*box.width()
+            self.zero.setData(x=[zero]*2, y=[box.top(), box.bottom()])
             self._pixel_positions = np.column_stack((x, y)) if len(x) else np.empty((0, 2))
+            self.refresh_point_visibility()
         self.update()
 
-    def hover_text(self, point):
-        """Nearest source die showing its value and signed radius."""
-        if self.scatter is None or not len(self._pixel_positions):
+    def axis_limits(self, axis):
+        limit = self.source["limit"]
+        return self.manual_limits.get(axis, (-limit, limit) if axis == "X" else self.y_limits)
+
+    def axis_at(self, point):
+        if self.scatter is None:
+            return None
+        box = self.box
+        if QRectF(box.left(), box.bottom(), box.width(), 24).contains(point):
+            return "X"
+        if QRectF(box.left()-53, box.top(), 53, box.height()).contains(point):
+            return "Y"
+        return None
+
+    def set_axis_limits(self, axis, limits):
+        self.manual_limits[axis] = limits
+        self._source_geometry_changed = True
+        self.set_geometry(self.box, self.base, self.identity_labels)
+
+    def point_bounds(self):
+        return self.box
+
+    def has_source_rows(self):
+        return "source_rows" in self.source
+
+    def point_rows(self):
+        return self.source.get("source_rows", np.arange(len(self._pixel_positions)))
+
+    def refresh_point_visibility(self):
+        if self.scatter is None:
+            return
+        _, removed = panel_point_state(self)
+        points = self._pixel_positions
+        if removed:
+            points = points[~np.isin(self.point_rows(), tuple(removed))]
+        self.scatter.setData(x=points[:, 0], y=points[:, 1])
+
+    def _point_index(self, point, *, include_removed=False):
+        if not len(self._pixel_positions):
             return None
         delta = self._pixel_positions - np.array([point.x(), point.y()])
         distances = np.einsum("ij,ij->i", delta, delta)
+        _selected, removed = panel_point_state(self)
+        if removed and not include_removed:
+            distances[np.isin(self.point_rows(), tuple(removed))] = np.inf
         index = int(distances.argmin())
-        if distances[index] > 10 * 10:
+        return index if distances[index] <= 10 * 10 else None
+
+    def point_row(self, point, *, include_removed=False):
+        if not self.box.contains(point):
+            return None
+        index = self._point_index(point, include_removed=include_removed)
+        if index is not None:
+            return int(self.point_rows()[index])
+        return None
+
+    def hover_text(self, point):
+        """Nearest source die showing its value and signed radius."""
+        index = self._point_index(point)
+        if index is None:
             return None
         source = self.source
         die = str(source.get("die", [""] * len(source["value"]))[index] or "").strip()
@@ -151,6 +208,8 @@ class RadiusPanel(pg.GraphicsObject):
             painter.setFont(self.font(base))
             self.text(painter, "No valid samples", box)
             return
+        paint_point_selection(self, painter)
+        paint_chart_preview(self, painter)
         detail = max(6, base-1)
         line = detail*1.45*100/72
         bottom = box.top()-5*100/72
@@ -158,11 +217,12 @@ class RadiusPanel(pg.GraphicsObject):
         painter.setFont(self.font(base, True))
         self.text(painter, self.source["metric"], QRectF(box.left()-30, bottom-3*line, box.width()+60, line))
         painter.setFont(self.font(detail))
-        caption = measurement_caption(self.source["label"], self.identity_labels).replace("\n", " · ")
+        caption = measurement_caption(self.source["label"], self.identity_labels,
+                                      self.source.get("caption_fields")).replace("\n", " · ")
         self.text(painter, caption, QRectF(box.left()-30, bottom-2*line, box.width()+60, line))
         self.text(painter, self.source["stats"], QRectF(box.left()-30, bottom-line, box.width()+60, line))
-        self._paint_ticks(painter, (-self.source["limit"], self.source["limit"]), horizontal=True)
-        self._paint_ticks(painter, self.y_limits, horizontal=False)
+        self._paint_ticks(painter, self.axis_limits("X"), horizontal=True)
+        self._paint_ticks(painter, self.axis_limits("Y"), horizontal=False)
         painter.setFont(self.font(max(6, base-1)))
         self.text(painter, f'Signed radius ({self.source["unit"]})',
                   QRectF(box.left(), box.bottom()+25, box.width(), 22))

@@ -129,7 +129,7 @@ def _raw_identity_columns(raw):
     return columns
 
 
-def _columns(frame, identity_columns):
+def _columns(frame, identity_columns, *, allow_missing=False):
     resolved = []
     for column in identity_columns:
         matches = [c for c in frame if _name(c) == _name(column)]
@@ -137,6 +137,8 @@ def _columns(frame, identity_columns):
             resolved.append(column)
         elif len(matches) == 1:
             resolved.append(matches[0])
+        elif allow_missing and not matches:
+            return None
         else:
             raise ValueError(f"Raw Data has a missing or ambiguous Wafer ID mapping field: {column}")
     return resolved
@@ -212,15 +214,24 @@ def original_raw(frame):
     return result
 
 
-def apply(frame, state, *, source_only=False):
+def apply(frame, state, *, source_only=False, allow_missing_fields=False):
     """Return canonical processing rows; reject incomplete or ambiguous coverage."""
     if frame is None or frame.empty or not state or not state["records"]:
         return frame
     mapping = _MappingProvenance.from_state(state)
+    if not allow_missing_fields and frame.attrs.get(_ATTR) == mapping:
+        return frame
+    columns = _columns(frame, mapping.columns, allow_missing=allow_missing_fields)
+    if columns is None:
+        # An independently saved analysis table may have only map or cycle
+        # identities. Its Wafer IDs belong to that table.
+        if _ATTR in frame.attrs:
+            frame = frame.copy()
+            frame.attrs.pop(_ATTR)
+        return frame
     if frame.attrs.get(_ATTR) == mapping:
         return frame
     frame = original_raw(frame)
-    columns = _columns(frame, mapping.columns)
     wafer = next(i for i, c in enumerate(mapping.columns) if _name(c) == "waferid")
     numeric = tuple(map(_coordinate, columns))
     lookup, canonical = {}, {}

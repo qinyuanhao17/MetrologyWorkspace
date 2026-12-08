@@ -1,4 +1,4 @@
-"""Explicit, source-preserving composite-ID matching for Type2 workbooks."""
+"""Source-preserving Reference alignment for Type2 workbooks."""
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -9,7 +9,8 @@ import pandas as pd
 def matching_keys(state=None):
     if state is None:
         return {"reference": [], "raw": []}
-    if not isinstance(state, dict) or set(state) - {"reference", "raw"}:
+    if (not isinstance(state, dict) or set(state) - {"reference", "raw", "by_row"}
+            or type(state.get("by_row", False)) is not bool):
         raise ValueError("Invalid matching conditions.")
     result = {}
     for side in ("reference", "raw"):
@@ -19,6 +20,8 @@ def matching_keys(state=None):
                 or len(set(values)) != len(values)):
             raise ValueError("Matching conditions must contain distinct column names.")
         result[side] = list(values)
+    if state.get("by_row"):
+        result["by_row"] = True
     return result
 
 
@@ -55,9 +58,12 @@ class IDAlignment:
     duplicate_raw: tuple
     blank_reference: tuple
     blank_raw: tuple
+    by_row: bool = False
 
     @property
     def message(self):
+        if self.by_row:
+            return f"Matched by row: {self.matched:,} / {self.raw_count:,} Raw rows"
         text = f"Matched IDs: {self.matched} / {self.raw_count} Raw rows; {self.raw_count-self.matched} unmatched"
         if self.unused_reference:
             text += f"; {self.unused_reference} unused Reference rows"
@@ -71,6 +77,8 @@ class IDAlignment:
 
     @property
     def details(self):
+        if self.by_row:
+            return self.message + "\nReference and Raw Data are paired in their original table order."
         lines = [self.message,
                  "Raw rows with the same ID can share a unique Reference row. Duplicate Reference IDs and incomplete IDs are excluded."]
         for label, rows in (("Duplicate Reference", self.duplicate_reference), ("Repeated Raw", self.duplicate_raw),
@@ -80,8 +88,27 @@ class IDAlignment:
         return "\n".join(lines)
 
 
-def align_by_id(reference, raw, conditions):
+def align_reference(reference, raw, conditions):
+    """Use row positions only when explicitly selected and both counts agree."""
     keys = matching_keys(conditions)
+    if not keys.get("by_row"):
+        return _align_ids(reference, raw, keys)
+    count = len(raw)
+    if len(reference) != count:
+        raise ValueError(
+            f"Row matching requires equal row counts. Reference: {len(reference):,}; Raw Data: {count:,}.")
+    for side, frame in (("Reference", reference), ("Raw Data", raw)):
+        if not frame.columns.is_unique:
+            raise ValueError(f"Rename duplicate {side} headers before row matching.")
+    return IDAlignment(reference.reset_index(drop=True), tuple(range(count)), count, count,
+                       0, (), (), (), (), by_row=True)
+
+
+def align_by_id(reference, raw, conditions):
+    return _align_ids(reference, raw, matching_keys(conditions))
+
+
+def _align_ids(reference, raw, keys):
     if not keys["reference"] or len(keys["reference"]) != len(keys["raw"]):
         raise ValueError("Choose the same non-zero number of Reference and Raw matching fields, in corresponding order.")
     for side, frame in (("reference", reference), ("raw", raw)):

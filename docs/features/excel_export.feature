@@ -227,3 +227,23 @@ Feature: Export analysis with editable Excel charts or Matplotlib pictures
     When writing its replacement fails after a partial temporary file is created
     Then the previous complete export remains intact
     And the partial export is removed
+
+  Scenario: Preview report settings before exporting selected sheets
+    Given a Match Workbook has a completed analysis
+    When the analyst opens an Excel export and clicks a sheet name
+    Then the preview displays that sheet's charts and retains the export checkboxes
+    And the report uses the selected chart width and Bias percent option
+
+  # Automated by ExportOpeningLayoutTests.test_excel_axis_option_controls_exported_value_axes
+  Scenario: Let Excel set the value axes of exported charts
+    Given a Match Workbook has a completed analysis
+    When the analyst enables "Use Excel automatic axis scaling" in the Excel export preview
+    Then Excel controls the value axis bounds and tick intervals
+    And value axis labels use the Text format while chart data remains numeric
+    And leaving the option unchecked preserves the existing settings
+
+  Scenario: Export the Wafer Mean Sigma sheet with its dependencies
+    Given a Match Workbook has wafer identities and a completed analysis
+    When the analyst exports only Wafer Mean Sigma
+    Then the statistics sheet includes four panels for each parameter
+    And the source cells required by the editable formulas remain available in hidden sheets

@@ -8,16 +8,19 @@ Unicode true
 !ifndef APP_VERSION
 !define APP_VERSION "4.0.0"
 !endif
+!ifndef APP_FILE_VERSION
+!define APP_FILE_VERSION "${APP_VERSION}.0"
+!endif
 Name "Metrology Workspace ${APP_VERSION}"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\MetrologyWorkspace"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${APP_FILE_VERSION}"
 VIAddVersionKey "ProductName" "Metrology Workspace"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
+VIAddVersionKey "FileVersion" "${APP_FILE_VERSION}"
 VIAddVersionKey "FileDescription" "Metrology Workspace Windows x64 Setup"
 VIAddVersionKey "LegalCopyright" "Metrology Workspace contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MetrologyWorkspace"

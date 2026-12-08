@@ -95,7 +95,8 @@ class ExcelExportTests(unittest.TestCase):
                 book.close()
 
     def setUp(self):
-        chooser = patch('metrology_app.export_job.choose_export_sheets', side_effect=lambda owner, names: names)
+        chooser = patch('metrology_app.export_job.choose_export_sheets',
+                        side_effect=lambda owner, names, **preview: (names, None, preview.get('bias_percent'), None, False))
         chooser.start()
         self.addCleanup(chooser.stop)
         self.window = MatchingWindow()
@@ -125,7 +126,8 @@ class ExcelExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             book = self.export(folder)
             self.assertEqual(book.sheetnames,
-                             ["_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)"])
+                             ["_Plot data", "Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)",
+                              "Wafer Mean Sigma (WO Card)", "Mean&STD"])
             self.assertEqual(book["_Plot data"].sheet_state, "hidden")
             # Source strings stay text in the data sheets.
             self.assertEqual(source_cell(book["Match Original (WO Card)"], "CD", 2).value, "1.000")
@@ -199,7 +201,7 @@ class ExcelExportTests(unittest.TestCase):
             self.assertEqual(book.sheetnames,
                              ["_Plot data", "Match Original (WO Card)", "Match Group (WO Card)",
                               "Match Wafer (WO Card)", "Match Head A (WO Card)",
-                              "Match Head B (WO Card)", "RSQ (WO Card)"])
+                              "Match Head B (WO Card)", "RSQ (WO Card)", "Wafer Mean Sigma (WO Card)", "Mean&STD"])
             for title, rows in (("Match Head A", 2), ("Match Head B", 1)):
                 sheet = book[title + " (WO Card)"]
                 self.assertTrue(sheet._charts, f"{title} needs its own charts")
@@ -267,7 +269,8 @@ class ExcelExportTests(unittest.TestCase):
             image = pictures["Match Original (WO Card)"]._images[0]
             self.assertEqual(
                 drawing_cell(image, pictures["Match Original (WO Card)"])[0], 0)
-            for title in native.sheetnames:
+            self.assertNotIn('Mean&STD', pictures.sheetnames)
+            for title in pictures.sheetnames:
                 self.assertEqual(list(native[title].values), list(pictures[title].values))
             self.assertEqual(list(Path(folder).rglob("*.png")), [])
             from io import BytesIO
@@ -300,7 +303,7 @@ class ExcelExportTests(unittest.TestCase):
             expected.append(buffer.getvalue())
         with tempfile.TemporaryDirectory() as folder:
             book = load_workbook(self.window.export_excel(Path(folder) / 'large.xlsx', native=False))
-            self.assertEqual(sum(len(sheet._images) for sheet in book), 7)
+            self.assertEqual(sum(len(sheet._images) for sheet in book), 11)
             original = book['Match Original (WO Card)']
             cell = source_cell(original, 'CD', 3001)
             self.assertEqual(cell.value, '3000.000')
@@ -613,7 +616,7 @@ class ExcelExportTests(unittest.TestCase):
                 self.assertEqual(self.window.statusBar().currentMessage(), 'Exported responsive.xlsx')
                 self.assertGreater(len(ticks), 10)
                 self.assertLess(max(right-left for left, right in zip(ticks, ticks[1:])), .5)
-                self.assertEqual(sum(len(sheet._images) for sheet in load_workbook(target)), 28)
+                self.assertEqual(sum(len(sheet._images) for sheet in load_workbook(target)), 44)
             finally:
                 heartbeat.stop()
         after = self.window.workspace_snapshot()
@@ -635,7 +638,13 @@ class ExcelExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             target = self.window.export_excel(Path(folder) / 'previous.xlsx')
             previous = target.read_bytes()
-            with patch('os.replace', side_effect=OSError('Cannot publish this report')), \
+            def reject_publish(source, destination):
+                self.assertEqual(Path(destination), target)
+                self.assertEqual(Path(source).parent, target.parent)
+                self.assertNotEqual(Path(source), target)
+                raise OSError('Cannot publish this report')
+
+            with patch('os.replace', side_effect=reject_publish), \
                     patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
                     patch.object(QMessageBox, 'warning', return_value=QMessageBox.StandardButton.Ok) as warning:
                 self.window.export_action.trigger()

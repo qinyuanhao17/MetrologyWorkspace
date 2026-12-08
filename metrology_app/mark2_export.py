@@ -53,6 +53,7 @@ def layout(columns, values, footer, *, width=25, origin=1):
     return {"name": "Mark2", "mode": "mark2", "x": np.arange(origin, origin + len(values), dtype=float),
             "limits": (origin - .5, max(origin, origin + len(values) - 1) + .5),
             "ticks": [], "width": width, "native_width": width, "captions": footer,
+            "captions_are_display": True,
             "mark2": {"columns": columns, "values": values, "origin": origin}}
 
 

@@ -1311,7 +1311,8 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.apply_load_result(LoadResult(tuple(spectra), ()), replace=True)
         self.window.check_all_spectra()
         combo = self.window.color_by_combo
-        self.assertEqual([combo.itemText(i) for i in range(combo.count())], ["Wafer", "SME Name"])
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                         ["Wafer", "SME Name", "Folder", "TestFlag", "Group"])
         panel = self.window.plot_panels["S"]
         self.assertEqual(len(panel.groups), 6)
         wafer_colors = {g.key: g.color.name() for g in panel.groups}
@@ -1455,7 +1456,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 menu.close()
         QTimer.singleShot(0, choose_show_all)
         self.window.legends["NCS"].customContextMenuRequested.emit(QPoint(15, 15))
-        self.assertEqual(popup_actions, ["Show All", "Hide All", "Select Channel"])
+        self.assertEqual(popup_actions, ["Show All", "Hide All", "Select Channel", "Select Wafer"])
         self.assertFalse(any(b.text() == "Show All" for b in self.window.findChildren(QPushButton)))
         self.assertFalse(self.window.channel_hidden(ncs))
         self.assertTrue(self.window.channel_hidden(reflectance))
@@ -1643,6 +1644,14 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 "Uncheck All Spectra",
                 "Check Selected",
                 "Uncheck Selected",
+                "Highlight",
+                "Clear Highlight",
+                "Set Mark",
+                "Set Test Flag",
+                "Check Unselected",
+                "Uncheck Unselected",
+                "Apply Check To Similar Wafer",
+                "Apply Flag to Similar Wafer",
                 "Set as BSL",
                 "Clear BSL",
                 "Fold Tree",

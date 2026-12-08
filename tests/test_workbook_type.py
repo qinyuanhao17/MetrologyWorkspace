@@ -30,6 +30,21 @@ def workbook(**settings):
 
 
 class WorkbookTypeModelTests(unittest.TestCase):
+    def test_explicit_units_round_trip_and_refresh_without_converting_bias(self):
+        book = workbook()
+        original = book.analyze()
+        expected = original.series("CD")
+        mapping = book.mappings[0]
+        book.mappings = (ParameterMapping(mapping.name, mapping.reference_column, mapping.raw_column,
+                                          unit="Å"),)
+        refreshed = book.analyze(reuse=original)
+        self.assertEqual(refreshed.summary["Bias unit"].tolist(), ["Å"])
+        pd.testing.assert_frame_equal(refreshed.series("CD"), expected)
+        with tempfile.TemporaryDirectory() as folder:
+            reopened = MatchWorkbook.load(book.save(Path(folder) / "mapped.mwkb"))
+        self.assertEqual(reopened.mappings[0].unit, "Å")
+        self.assertEqual(reopened.analyze().summary["Bias unit"].tolist(), ["Å"])
+
     def test_types_round_trip_and_share_preview_and_final_calculations(self):
         with tempfile.TemporaryDirectory() as folder:
             for stage in ("preview", "final"):
@@ -43,8 +58,13 @@ class WorkbookTypeModelTests(unittest.TestCase):
                         self.assertEqual(load_workspace(saved).states["match"]["workbook_type"], kind)
                         pd.testing.assert_frame_equal(restored.raw, book.raw)
                         pd.testing.assert_frame_equal(restored.reference, book.reference)
-                        pd.testing.assert_frame_equal(restored.analyze().summary.drop(columns="Match type"),
-                                                      original.analyze().summary.drop(columns="Match type"))
+                        restored_summary = restored.analyze().summary
+                        original_summary = original.analyze().summary
+                        self.assertEqual(restored_summary["Bias unit"].tolist(),
+                                         [""] if kind == "type2" else ["nm"])
+                        comparison_columns = ["Match type", "Bias unit"]
+                        pd.testing.assert_frame_equal(restored_summary.drop(columns=comparison_columns),
+                                                      original_summary.drop(columns=comparison_columns))
                         pd.testing.assert_frame_equal(restored.analyze().series("CD"), original.analyze().series("CD"))
 
     def test_old_containers_and_legacy_wkb_default_to_type1(self):

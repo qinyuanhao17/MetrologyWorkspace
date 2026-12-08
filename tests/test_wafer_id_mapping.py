@@ -250,6 +250,28 @@ class WaferMappingWindowTests(unittest.TestCase):
             window.restore_workspace(snapshot)
             self.assertEqual(window._selected_metrics_charts(), ("wafer_r2", "wafer_slope"))
 
+    def test_type2_uses_the_local_statistical_chart_in_reports(self):
+        window = self.window
+        window.set_wafer_id_mapping(self.mapping)
+        tabs = window.results_tabs
+        metrics = tabs.indexOf(window.wafer_groups_widget)
+        self.assertTrue(tabs.isTabVisible(metrics))
+        self.assertEqual(tabs.tabText(metrics), "Statistical Chart")
+        self.assertFalse(tabs.isTabVisible(tabs.indexOf(window.match_statistics_page)))
+        self.assertFalse(window.wafer_statistics_menu_action.isVisible())
+        with TemporaryDirectory() as directory:
+            for native in (True, False):
+                with self.subTest(native=native):
+                    names, _, charts, *_ = window.excel_export_sheet_plan(native=native, preview=True)
+                    self.assertFalse(any(name.startswith("Wafer Mean Sigma") for name in names))
+                    self.assertEqual("Mean&STD" in charts, native)
+                    path = window.export_excel(Path(directory) / f"type2-{native}.xlsx", native=native)
+                    book = load_workbook(path)
+                    try:
+                        self.assertEqual([sheet.title for sheet in book if sheet.sheet_state == "visible"], names)
+                    finally:
+                        book.close()
+
     def test_wkb_recovery_final_stage_excel_and_selection_script(self):
         self.window.result_mode.setCurrentText("Final")
         self.window.set_raw_frame(self.raw.copy())
@@ -291,6 +313,33 @@ class WaferMappingWindowTests(unittest.TestCase):
         self.window.restore_workspace(recovery)
         self.assertEqual(self.window.result.card("CD").valid_pairs, 5)
         self.assertEqual(self.window.wafer_id_mapping, self.mapping)
+
+    def test_export_preserves_independent_saved_map_with_legacy_columns(self):
+        self.window.set_wafer_id_mapping(self.mapping)
+        independent = pd.DataFrame({"WaferID": ["Map W1", "Map W2"], "DieOrder": ["001", "002"],
+                                    "X": ["0", "1"], "Y": ["2", "3"], "CD": ["4.50", "6.00"]})
+        self.window.preview_map_frame = independent
+        self.window.preview_dynamic_frame = independent
+        with TemporaryDirectory() as directory:
+            source = self.window.save_workbook(Path(directory) / "legacy-map.mwkb")
+            reopened = MatchingWindow()
+            reopened.document.force_close = True
+            try:
+                reopened.load_workbook(source)
+                pd.testing.assert_frame_equal(reopened.workbook.dynamic_frame("preview"), independent)
+                path = reopened.export_excel(Path(directory) / "legacy-map.xlsx")
+                report = load_workbook(path)
+                try:
+                    sheet = report["FullMap (WO Card)"]
+                    headers = [cell.value for cell in sheet[1]]
+                    column = headers.index("WaferID") + 1
+                    self.assertEqual([sheet.cell(row, column).value for row in (2, 3)], ["Map W1", "Map W2"])
+                    self.assertEqual(reopened.workbook.effective_raw()["Wafer ID"].tolist(), ["W1"] * 3 + ["W2"] * 3)
+                finally:
+                    report.close()
+            finally:
+                reopened.close()
+                reopened.deleteLater()
 
     def test_invalid_import_keeps_previous_mapping_and_literal_sources(self):
         self.window.set_wafer_id_mapping(self.mapping)

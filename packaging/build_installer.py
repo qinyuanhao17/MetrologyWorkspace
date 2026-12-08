@@ -11,8 +11,10 @@ PORTABLE_SHA256 = 'a3599de63275f07209e746b34c7b2959d3c8c6d2f1630e8b4a68b7e6c1e9a
 
 
 def build(archive, compiler, output, *, version='4.0.0', portable_sha256=PORTABLE_SHA256):
-    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-        raise ValueError('An explicit numeric application version is required.')
+    version_match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:\.zx\.(\d+))?', version)
+    if not version_match or any(int(part) > 65535 for part in version_match.groups('0')):
+        raise ValueError('Use a numeric release version or a ZX integration version.')
+    file_version = '.'.join(str(int(part)) for part in version_match.groups('0'))
     if not re.fullmatch(r'[0-9a-fA-F]{64}', portable_sha256):
         raise ValueError('An explicit portable SHA-256 is required.')
     archive, compiler, output = map(lambda p: Path(p).resolve(), (archive, compiler, output))
@@ -32,7 +34,8 @@ def build(archive, compiler, output, *, version='4.0.0', portable_sha256=PORTABL
         payload = scratch / 'MetrologyWorkspace'
         files = sorted(path.relative_to(payload) for path in payload.rglob('*') if path.is_file())
         forbidden = {'settings.yaml', 'reminders.sqlite3'}
-        if any(path.name in forbidden or path.suffix.lower() in ('.wkb', '.mwkb', '.log') for path in files):
+        if any(path.name in forbidden or path.suffix.lower() in ('.wkb', '.mwkb', '.ref', '.spectra', '.log')
+               for path in files):
             raise ValueError('User data may not be distributed in an installer.')
         if (payload / 'VERSION').read_text(encoding='utf-8').strip() != version:
             raise ValueError(f'Payload version is not {version}.')
@@ -46,7 +49,7 @@ def build(archive, compiler, output, *, version='4.0.0', portable_sha256=PORTABL
         manifest = scratch / 'uninstall-files.nsh'
         manifest.write_text('\n'.join(lines), encoding='utf-8-sig')
         subprocess.run([str(compiler), '/V2', f'/DPAYLOAD={payload}', f'/DOUTPUT={output}',
-                        f'/DAPP_VERSION={version}', f'/DMANIFEST={manifest}',
+                        f'/DAPP_VERSION={version}', f'/DAPP_FILE_VERSION={file_version}', f'/DMANIFEST={manifest}',
                         str(Path(__file__).with_name('windows-installer.nsi'))], check=True)
     print(f'Installer: {output}')
     print(f'Bytes: {output.stat().st_size}')

@@ -8,6 +8,12 @@ from PyQt6.QtWidgets import QLabel, QMessageBox, QProgressDialog
 from .export_sheet_dialog import choose_export_sheets
 
 
+def default_export_path(window, fallback):
+    owner = getattr(window, '_managed_owner', None) or window
+    path = owner.document.path
+    return str(Path(path).with_suffix('.xlsx')) if path else fallback
+
+
 def _write_export(path, snapshot, matching, native, cancelled, progress):
     from .analysis_export import append_report
     from .excel_export import save_atomic, style_workbook, write_workbook
@@ -20,10 +26,10 @@ def _write_export(path, snapshot, matching, native, cancelled, progress):
         book._export_cancelled, book._export_progress = cancelled, progress
         with rendering_session(book, native=native):
             book.remove(book.active)
-            append_report(book, set(), snapshot, native=native)
+            append_report(book, set(), snapshot, native=native, trend_width_cm=snapshot.get('trend_width_cm'))
             from .export_sheets import select_export_sheets
             select_export_sheets(book, snapshot.get('selected_sheets'))
-            style_workbook(book)
+            style_workbook(book, excel_auto_axes=native and snapshot.get('excel_auto_axes', False))
             save_atomic(book, path, cancelled=cancelled)
 
 
@@ -89,7 +95,8 @@ class ExportJob(QThread):
 
     def _run_process(self):
         import os
-        from tempfile import TemporaryDirectory
+        from shutil import copyfileobj
+        from tempfile import NamedTemporaryFile, TemporaryDirectory
         # The owner can remove this worker's partial files even after a native
         # crash. Never scan/delete another export's temporary siblings.
         with TemporaryDirectory(prefix='.export-job-', dir=self.path.parent) as folder:
@@ -100,7 +107,19 @@ class ExportJob(QThread):
                 return
             if self.cancelled.is_set():
                 raise InterruptedError('Export cancelled')
-            os.replace(candidate, self.path)
+            # A file moved from a private Windows temp directory keeps its ACL.
+            # Create the publishing file beside the target so it inherits the
+            # destination directory's access rules before the atomic replace.
+            output = NamedTemporaryFile(prefix='.export-', suffix='.xlsx', dir=self.path.parent, delete=False)
+            temporary = Path(output.name)
+            try:
+                with output, candidate.open('rb') as source:
+                    copyfileobj(source, output)
+                if self.cancelled.is_set():
+                    raise InterruptedError('Export cancelled')
+                os.replace(temporary, self.path)
+            finally:
+                temporary.unlink(missing_ok=True)
         self.exported.emit(str(self.path))
 
     def _collect_process(self, candidate):
@@ -200,26 +219,41 @@ def start_export(window, path, snapshot, *, matching=False, native=True, sheet_p
             progress.repaint()
             if job.cancelled.is_set() or progress.wasCanceled():
                 raise InterruptedError("Export cancelled")
-            from .export_sheets import export_sheet_names
+            from .export_preview import preview_charts
+            from .export_sheets import export_sheet_contents
             if sheet_plan is None:
                 job.snapshot = snapshot() if callable(snapshot) else snapshot
-                names = export_sheet_names(job.snapshot, matching=matching, native=native)
+                contents = export_sheet_contents(job.snapshot, matching=matching, native=native)
+                names = list(contents)
+                charts = preview_charts(contents, plot_labels=job.snapshot.get('plot_labels'), native=native)
+                stages = job.snapshot.get('stages', ()) if matching else ()
+                bias = any('percent' in stage.bias_views for stage, *_ in stages) if stages else None
+                preview = dict(charts=charts, bias_percent=bias)
             else:
-                names, capture = sheet_plan(native=native)
+                names, capture, charts, pending, load, bias, pictures = sheet_plan(native=native, preview=True)
+                preview = dict(charts=charts, bias_percent=bias, pending_sheets=pending,
+                               load_sheet=lambda name: load(name, job.cancelled.is_set), may_have_pictures=pictures)
             if job.cancelled.is_set() or progress.wasCanceled():
                 raise InterruptedError("Export cancelled")
             progress.hide()
-            selected = choose_export_sheets(window, names)
-            if selected is None or job.cancelled.is_set():
+            options = choose_export_sheets(window, names, show_excel_axis_option=native, **preview)
+            if options is None or job.cancelled.is_set():
                 raise InterruptedError("Export cancelled")
+            selected, width_cm, bias_percent, image_dpi, excel_auto_axes = options
             progress.show()
             if sheet_plan is not None:
                 update("Preparing selected reports…")
                 progress.repaint()
-                job.snapshot = capture(selected, job.cancelled.is_set)
+                job.snapshot = capture(selected, job.cancelled.is_set, image_dpi=image_dpi)
+            elif image_dpi is not None and callable(snapshot) and any(
+                    chart.is_picture for name in selected for chart in charts.get(name, ())):
+                job.snapshot = snapshot(image_dpi=image_dpi)
             if job.cancelled.is_set() or progress.wasCanceled():
                 raise InterruptedError("Export cancelled")
-            job.snapshot = dict(job.snapshot, selected_sheets=selected)
+            job.snapshot = dict(job.snapshot, selected_sheets=selected, trend_width_cm=width_cm,
+                                excel_auto_axes=excel_auto_axes)
+            if matching:
+                job.snapshot['bias_percent'] = bias_percent
             update("Exporting Excel charts…" if native else "Exporting Matplotlib…")
         except InterruptedError:
             failure("Export cancelled")

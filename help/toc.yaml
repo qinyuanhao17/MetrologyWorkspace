@@ -24,7 +24,7 @@ topics:
     file: pages/dynamic.md
   - title: AutoWeighting Writer
     file: pages/auto_weighting.md
-  - title: Summarize REF
+  - title: Reference Summarizer
     file: pages/summarize_ref.md
   - title: 如何维护帮助文档
     file: README.md

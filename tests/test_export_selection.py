@@ -11,10 +11,11 @@ from PIL import Image
 from openpyxl import Workbook, load_workbook
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QDialogButtonBox, QFileDialog
+from PyQt6.QtWidgets import QDialogButtonBox, QFileDialog, QWidget
 
 from metrology_app.analysis_export import capture_saved_window
 from metrology_app.excel_export import report_sequence_layout, write_fullmap, write_workbook
+from metrology_app.export_figure_view import ExportFigureView
 from metrology_app.export_sheet_dialog import ExportSheetDialog
 from metrology_app.export_sheets import export_sheet_names, select_export_sheets
 from tests import test_excel_export as fixtures
@@ -44,6 +45,48 @@ class ExportSelectionTests(unittest.TestCase):
                                  [sheet.title for sheet in book if sheet.sheet_state == 'visible'])
             finally:
                 book.close()
+
+    def test_preview_uses_the_selected_sheet_and_preserves_checkbox_state(self):
+        names, _, charts, _, _, bias, _ = self.window.excel_export_sheet_plan(native=True, preview=True)
+        dialog = ExportSheetDialog(names, charts=charts, bias_percent=bias)
+        try:
+            title = 'Match Wafer (WO Card)'
+            dialog.sheets.setCurrentRow(names.index(title))
+            dialog.custom_width.setChecked(True)
+            dialog.width_cm.setValue(47)
+            dialog.bias_percent.setChecked(True)
+            dialog.refresh_preview()
+            trend = next(chart for chart in charts[title] if chart.label.endswith('Trend'))
+            self.assertEqual(trend.render(dialog.trend_width())['width_cm'], 47)
+            self.assertEqual(dialog.selected_sheets(), names)
+            self.assertTrue(dialog.include_bias_percent())
+            dialog.show()
+            deadline = time.monotonic() + 4
+            panels = dialog.sheet_preview.widget().findChildren(QWidget)
+            while not any(isinstance(panel, ExportFigureView) for panel in panels) and time.monotonic() < deadline:
+                QTest.qWait(10)
+                panels = dialog.sheet_preview.widget().findChildren(QWidget)
+            self.assertTrue(any(isinstance(panel, ExportFigureView) for panel in panels))
+        finally:
+            dialog.close()
+
+    def test_wafer_statistics_only_keeps_formula_source_in_both_formats(self):
+        snapshot = self.window.excel_export_snapshot()
+        title = 'Wafer Mean Sigma (WO Card)'
+        with TemporaryDirectory() as folder:
+            for native in (True, False):
+                with self.subTest(native=native):
+                    path = Path(folder) / f'wafer-stats-{native}.xlsx'
+                    write_workbook(path, **snapshot, native=native, selected_sheets=[title], trend_width_cm=47)
+                    book = load_workbook(path)
+                    try:
+                        self.assertEqual(book.active.title, title)
+                        self.assertEqual(book.sheetnames, ['_Plot data', 'Match Original (WO Card)', title])
+                        self.assertTrue(all(sheet.sheet_state == 'hidden' for sheet in book.worksheets[:-1]))
+                        self.assertIn("'Match Original (WO Card)'!", book.active['D2'].value)
+                        self.assertEqual(len(book.active._charts if native else book.active._images), 4)
+                    finally:
+                        book.close()
 
     def test_select_all_ungrouped_sheets_accepts_original_without_footer_captions(self):
         self.window.group_controls.enabled.setChecked(False)
@@ -199,10 +242,10 @@ class ExportSelectionTests(unittest.TestCase):
             for dialog in self.window.findChildren(ExportSheetDialog):
                 dialog.reject()
         fallback.timeout.connect(release_stuck_dialog)
-        def choose(owner, names):
+        def choose(owner, names, **preview):
             QTimer.singleShot(0, owner.close)
             fallback.start(1000)
-            return choose_export_sheets(owner, names)
+            return choose_export_sheets(owner, names, **preview)
         self.window.document.force_close = True
         with TemporaryDirectory() as folder, \
                 patch.object(QFileDialog, 'getSaveFileName', return_value=(str(Path(folder) / 'closed.xlsx'), '')), \

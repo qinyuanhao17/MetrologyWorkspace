@@ -16,9 +16,10 @@ import numpy as np
 import pandas as pd
 import pyqtgraph as pg
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
 from matplotlib.transforms import ScaledTranslation
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFontMetricsF, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
@@ -30,11 +31,14 @@ from .appearance import (MAX_COPY_PIXELS, MAX_EXPORT_PIXELS, configure_resolutio
                          TREND_LINE_WIDTH, TREND_MARKER_SIZE)
 from .appearance import widget_to_qimage
 from .array_plot import drawn_axes
-from .data import number
+from .data import die_sequence_column, number
 from .map_selector import MapSelector
 from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
 from .plotting.parameter_filter import ParameterFilterBar
-from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis, WaferSpacing, fit_tick_labels, space_wafer_plot, span_label_ticks
+from .plotting.sequence_axis import (
+    DieSequenceAxis, SpanLabelAxis, WaferSpacing, WaferWidthSpinBox,
+    fit_tick_labels, space_wafer_plot, span_label_ticks,
+)
 from .plotting.curve import ResponsivePlotDataItem
 from .plotting.annotations import (attach_point_hover, plain_y_axes, plain_matplotlib_y,
                                   set_plot_statistics)
@@ -57,6 +61,10 @@ COMPARE_COLOURS = (
     "#666666",  # neutral grey
 )
 COMPARE_CONTROL_WIDTH = 180
+RAW_COMPARE_COLOURS = ("#5b9bd5", "#007c83", "#5342a6", "#0066c1", "#8b42a5",
+                       "#008f9e", "#193b61", "#45a8a1")
+REF_COMPARE_COLOURS = ("#ed7d31", "#ba1746", "#b48500", "#863a23", "#e45175",
+                       "#a42119", "#c55a11", "#77591d")
 
 
 class CompareComboBox(QComboBox):
@@ -81,7 +89,7 @@ def find_column(frame, aliases):
 
 
 def format_die(value):
-    return f"{value:g}" if np.isfinite(value) else ""
+    return np.format_float_positional(value, trim="-") if np.isfinite(value) else ""
 
 
 def tick_spacing(extent, panel_pixels):
@@ -121,8 +129,11 @@ def sampled_ticks(groups, tick_step, extent, panel_pixels):
 class SequencePage(QWidget):
     """One line-and-marker curve per selected numeric parameter."""
 
-    def __init__(self):
+    point_double_clicked = pyqtSignal(object, int)
+
+    def __init__(self, *, defer_initial_input=False):
         super().__init__(objectName="sequencePage")
+        self.plot_decimals = 3
         settings = get_settings()
         self.frame = pd.DataFrame()
         self.selection = {}
@@ -146,6 +157,7 @@ class SequencePage(QWidget):
         self.base_size = (1100, 650)
         self.wafer_column = None
         self.die_column = None
+        self._point_input_pending = False
         self.compare_timer = QTimer(self)
         self.compare_timer.setSingleShot(True)
         self.compare_timer.setInterval(140)
@@ -182,7 +194,7 @@ class SequencePage(QWidget):
         toolbar.addWidget(self.summary)
         header.addLayout(toolbar)
 
-        options = QHBoxLayout()
+        options = self.plot_options = QHBoxLayout()
         options.setSpacing(8)
         options.addWidget(QLabel("Columns", objectName="muted"))
         self.columns = QComboBox()
@@ -192,7 +204,7 @@ class SequencePage(QWidget):
         options.addWidget(self.columns)
         self.reset_button = QPushButton("Reset views")
         self.reset_button.setToolTip(
-            "Ctrl+scroll to zoom · Drag a box to zoom · Right-drag to pan.\n"
+            "Ctrl+scroll to zoom · Ctrl+left-drag to zoom · Left-drag to select · Right-drag to pan.\n"
             "Ordinary scrolling moves the page.\n"
             "Reset returns every curve to its original range."
         )
@@ -218,6 +230,9 @@ class SequencePage(QWidget):
         )
         self.expand_wafer_ids.toggled.connect(self.expand_layout)
         options.addWidget(self.expand_wafer_ids)
+        self.wafer_width = WaferWidthSpinBox()
+        self.wafer_width.valueChanged.connect(self.expand_layout)
+        options.addWidget(self.wafer_width)
         self.axis_ratio_label = QLabel("Y axes", objectName="muted")
         options.addWidget(self.axis_ratio_label)
         self.axis_mode = QComboBox()
@@ -273,7 +288,7 @@ class SequencePage(QWidget):
         box_layout.setContentsMargins(0, 0, 0, 0)
         box_bar = QHBoxLayout()
         box_bar.addStretch()
-        self.selector = MapSelector()
+        self._selector = MapSelector()
         for title, handler in (("All", self.selector.selectAll), ("None", self.selector.clearSelection)):
             control = QPushButton(title, objectName="subtle")
             control.clicked.connect(handler)
@@ -286,6 +301,30 @@ class SequencePage(QWidget):
         layout.addWidget(self.status)
         self.selector.changed.connect(self.selector_changed)
         self.invalidate()
+        self._defer_input = defer_initial_input
+        self._selector_waiting = False
+
+    @property
+    def selector(self):
+        self._apply_waiting_input()
+        return self._selector
+
+    def _apply_waiting_input(self):
+        if getattr(self, "_selector_waiting", False):
+            self._selector_waiting = self._defer_input = False
+            self._update_selector()
+
+    def showEvent(self, event):
+        self._apply_waiting_input()
+        super().showEvent(event)
+
+    def selector_state(self):
+        if not self._selector_waiting:
+            return self._selector.selected_cells(), self._selector.pending_draw
+        wafers, metrics = self.selection["wafers"], self.selection["metrics"]
+        cells = {(wafer, metric) for wafer in wafers for metric in metrics}
+        available = self.selection.get("available_cells")
+        return (cells if available is None else cells & available), True
 
     def draw_state(self):
         """Return the last successful curve-box selection for WKB persistence."""
@@ -362,7 +401,17 @@ class SequencePage(QWidget):
         self.frame = frame
         self.selection = selection.copy()
         self.wafer_column = find_column(frame, ("waferid", "wafer", "waferno"))
-        self.die_column = find_column(frame, ("dieseq", "diesequence", "diesequenceno", "dieid"))
+        self.die_column = selection.get("die_column") or die_sequence_column(frame.columns)
+        if self._defer_input and not self.isVisible():
+            # There are no box edits before the first visit. Build the grid
+            # using the latest data when the page first needs the selector.
+            self._selector_waiting = bool(selection.get("wafers") and selection.get("metrics"))
+            return
+        self._selector_waiting = self._defer_input = False
+        self._update_selector()
+
+    def _update_selector(self):
+        selection = self.selection
         self._updating_input = True
         try:
             self.selector.set_array(
@@ -376,6 +425,62 @@ class SequencePage(QWidget):
                 and self.selector.selected_cells()):
             self.input_refresh_timer.start()
 
+    def set_point_selection(self, selection):
+        self.selection = selection.copy()
+        self._point_input_pending = self.has_drawn_once
+
+    def repaint_points(self, widget, points, removed):
+        curves = widget.listDataItems() + [item for view in widget.secondary_views for item in view.addedItems
+                                          if isinstance(item, pg.PlotDataItem)]
+        selection = widget.point_selection
+        spacing = getattr(widget, "_wafer_spacing", None)
+        updated = False
+        for item in curves:
+            baseline = getattr(item, "_point_edit_baseline", None)
+            if baseline is None:
+                rows = selection.original_rows.get(item, getattr(item.scatter, "_selection_rows", None))
+                if not removed or rows is None or points.isdisjoint(rows):
+                    continue
+                selection.prepare_item_update(item)
+                x = item.xData
+                saved = getattr(item, "_wafer_ordinals", None)
+                if saved is not None and x is saved[1]:
+                    x = saved[0]
+                elif spacing is not None:
+                    x = spacing.inverse(x)
+                baseline = (x, item.yData, tuple(item.opts["data"]), np.asarray(rows), set())
+                item._point_edit_baseline = baseline
+            x, y, dies, rows, exclusions = baseline
+            affected = points.intersection(rows if removed else exclusions)
+            if not affected:
+                continue
+            if item in selection.masks or selection.selected:
+                selection.prepare_item_update(item)
+            if removed:
+                exclusions.update(affected)
+            else:
+                exclusions.difference_update(affected)
+            keep = ~np.isin(rows, tuple(exclusions))
+            ordinals = x[keep]
+            display = spacing.forward(ordinals) if spacing is not None else ordinals
+            labels = [die for die, include in zip(dies, keep) if include]
+            item.setData(x=display, y=y[keep], data=labels)
+            attach_point_hover(item, labels)
+            item._wafer_ordinals = (ordinals, item.xData)
+            widget.set_point_rows(item.scatter, rows[keep])
+            updated = True
+        if updated:
+            selection.update_highlight()
+            set_plot_statistics(widget, [(item.name() or widget.getAxis("left").labelText, item.yData)
+                                         for item in curves], True)
+            self._export_dirty = True
+            self._copy_image = self._copy_dpi = None
+        return updated
+
+    def _refresh_point_input(self):
+        if self._point_input_pending:
+            self.draw_plot()
+
     def selector_changed(self):
         """Changed curve boxes wait for the explicit Draw selected click."""
         self.invalidate(preserve_plot=getattr(self, "_updating_input", False))
@@ -387,6 +492,7 @@ class SequencePage(QWidget):
         self.stack.setCurrentWidget(self.selector_panel if available else self.empty)
 
     def invalidate(self, *, preserve_plot=False):
+        self._point_input_pending = False
         self._cancel_background_draw()
         self.input_refresh_timer.stop()
         self.parameter_filter.set_parameters(
@@ -412,7 +518,8 @@ class SequencePage(QWidget):
         if not available:
             self.empty.clear()
             self.stack.setCurrentWidget(self.empty)
-        else:
+        elif not (preserve_plot and self.plot_host is not None and not self.selector.pending_draw
+                  and self.stack.currentWidget() is self.interactive_scroll):
             self.stack.setCurrentWidget(self.selector_panel)
         count = len(self.selector.selected_cells())
         self.summary.setText(f"{count} / {rows * columns} selected  ·  {rows} × {columns}")
@@ -457,6 +564,62 @@ class SequencePage(QWidget):
             target.append(current["start"] - .5)
         return groups, wafers
 
+    def _classification_spans(self, groups, edges):
+        """Optional Wafer identities above base groups, with combined captions below."""
+        show_wafer = self.selection.get("wafer_caption_keys", ())
+        combined = self.selection.get("combined_labels", {})
+        pairs = list(zip(groups, edges))
+        identities = [(group, edge) for group, edge in pairs if group["key"] in show_wafer]
+        captions = (wafer_identity_labels(
+            self.frame, [group["source_positions"] for group, _ in identities], self.wafer_column,
+            show_pad=self.identity_labels["pad"], show_lot=self.identity_labels["lot"]) if identities else [])
+        wafers = [(start, end, caption) for (_, (start, end)), caption in zip(identities, captions)]
+        combinations = []
+        for group, (start, end) in pairs:
+            label = combined.get(group["key"], "")
+            if label and combinations and combinations[-1][1:] == (start, label):
+                combinations[-1] = (combinations[-1][0], end, label)
+            elif label:
+                combinations.append((start, end, label))
+        return wafers, combinations
+
+    def _add_export_caption_row(self, axis, spans, offset, base, *, wafer=False):
+        renderer = self.figure.canvas.get_renderer()
+        font = axis.xaxis.label.get_fontproperties().copy()
+        font.set_size(max(6, base - 2))
+        ticks = span_label_ticks(
+            spans, axis.get_xlim(), axis.bbox.width,
+            lambda text: renderer.get_text_width_height_descent(text, font, False)[0],
+            optional_fields=wafer)
+        transform = axis.get_xaxis_transform() + ScaledTranslation(
+            0, -offset / 72, self.figure.dpi_scale_trans)
+        for position, caption in ticks:
+            axis.text(position, 0, caption, transform=transform, ha="center", va="top",
+                      color="#5f6368", fontproperties=font, clip_on=False)
+        self._add_export_caption_dividers(axis, spans, offset, base)
+
+    def _add_export_caption_dividers(self, axis, spans, offset, base):
+        edges = sorted({edge for start, end, _ in spans for edge in (start, end)})
+        lines = max((label.count("\n") + 1 for _, _, label in spans), default=1)
+        height = (base + 3) * lines * self.figure.dpi / (72 * axis.bbox.height)
+        transform = axis.get_xaxis_transform() + ScaledTranslation(
+            0, -offset / 72, self.figure.dpi_scale_trans)
+        dividers = LineCollection([[(edge, -height), (edge, 0)] for edge in edges],
+                                  transform=transform, color="#000000", linewidth=1.25,
+                                  clip_on=False)
+        axis.add_collection(dividers, autolim=False)
+
+    @staticmethod
+    def _add_caption_axis(widget, spans, row, *, optional_fields=False, show_boundaries=False):
+        axis = SpanLabelAxis(spans, font=widget.font(), optional_fields=optional_fields,
+                             show_boundaries=show_boundaries)
+        axis.setPen(pg.mkPen(QColor(0, 0, 0, 0)))
+        axis.setTextPen(pg.mkPen("#5f6368"))
+        widget.getPlotItem().layout.addItem(axis, row, 1)
+        axis.linkToView(widget.getViewBox())
+        axis.refresh()
+        return axis
+
     def set_identity_labels(self, options):
         """Update wafer text in place; Group names, curves and zoom stay intact."""
         if self.identity_labels == options:
@@ -464,11 +627,18 @@ class SequencePage(QWidget):
         self.identity_labels = dict(options)
         if self.ready:
             spans = self._label_spans()
+            wafers, _ = self._classification_spans(
+                self.axis_groups, [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups])
             for widget in self.plot_widgets:
                 axis = getattr(widget, "_wafer_axis", None)
                 if axis is not None:
                     axis.spans = spans
                     axis.setToolTip(" · ".join(label for _, _, label in spans))
+                    axis.refresh()
+                axis = getattr(widget, "_group_wafer_axis", None)
+                if axis is not None:
+                    axis.spans = wafers
+                    axis.setToolTip(" · ".join(label for _, _, label in wafers))
                     axis.refresh()
             self._export_dirty = True
             self._copy_image = self._copy_dpi = None
@@ -936,6 +1106,8 @@ class SequencePage(QWidget):
             task.close()
 
     def draw_plot(self, *_, prepared=None, background_render=False):
+        self._apply_waiting_input()
+        self._point_input_pending = False
         self._cancel_background_draw()
         self.input_refresh_timer.stop()
         self._numeric_columns = prepared["numeric"] if prepared is not None else {}
@@ -954,7 +1126,7 @@ class SequencePage(QWidget):
             groups, extent = ((prepared["groups"], prepared["extent"]) if prepared is not None
                               else self._sequence_groups(cells))
             if not groups:
-                raise ValueError("The selected measurement sets contain no valid Die Seq values.")
+                raise ValueError("The selected measurement sets contain no valid values in their Die columns.")
 
             drawn_wafers, drawn_metrics = drawn_axes(wafers, metrics, cells)
             if not drawn_metrics:
@@ -971,8 +1143,9 @@ class SequencePage(QWidget):
             self.view_groups = used or groups
             axis_groups = {}
             for group in self.view_groups:
-                key = group["key"][1] if group["source"] is not None else group["key"]
-                axis_groups.setdefault(key, group)
+                key = group["span_key"]
+                if key not in axis_groups or group["stop"] > axis_groups[key]["stop"]:
+                    axis_groups[key] = group
             self.axis_groups = sorted(axis_groups.values(), key=lambda group: group["start"])
             if self.selection.get("mark2"):
                 labels = {float(x): values for g in groups for x, values in zip(g["positions"], g["mark2_values"])}
@@ -1134,9 +1307,33 @@ class SequencePage(QWidget):
         source_name, metric = comparison
         return self._source(source_name), str(metric)
 
-    @staticmethod
-    def _compare_color(index):
-        return COMPARE_COLOURS[index % len(COMPARE_COLOURS)]
+    def _comparison_colours(self, panel):
+        primary = (panel.get("source") or {}).get("color", LINE_COLOR)
+        used = {pg.mkColor(primary).name().lower()}
+        if panel.get('source') is not None:
+            used.update((RAW_COMPARE_COLOURS[0], REF_COMPARE_COLOURS[0]))
+        colours = []
+        for comparison in panel.get("comparisons", ()):
+            source, _metric = self._comparison_series(panel, comparison)
+            name = normalized_name((source or {}).get("name", ""))
+            palette = (RAW_COMPARE_COLOURS if "raw" in name else
+                       REF_COMPARE_COLOURS if "reference" in name else COMPARE_COLOURS)
+            color = next((value for value in palette if value not in used), None)
+            if color is None and palette is not COMPARE_COLOURS:
+                hues = range(170, 286, 7) if palette is RAW_COMPARE_COLOURS else (*range(0, 53, 7), 350, 355)
+                shades = (QColor.fromHsv(hue, saturation, value).name()
+                          for value in (175, 218, 128, 245) for saturation in range(165, 241, 15)
+                          for hue in hues)
+                color = next((shade for shade in shades if shade not in used), None)
+            if color is None:
+                index = len(used)
+                color = pg.intColor(index, hues=360, values=11).name().lower()
+                while color in used:
+                    index += 1
+                    color = pg.intColor(index, hues=360, values=11).name().lower()
+            used.add(color)
+            colours.append(color)
+        return colours
 
     @staticmethod
     def _legend_label(source, metric):
@@ -1161,9 +1358,13 @@ class SequencePage(QWidget):
         width, height = self.base_size
         base = int(self.font_size.currentText())
         label_spans = self._label_spans()
+        wafers, combined = self._classification_spans(
+            self.axis_groups, [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups])
         # Reserve physical annotation space for every row, not just the last.
         # A fixed hspace made large-font wafer labels overlap the next title.
         label_lines = max((label.count("\n") + 1 for _, _, label in label_spans), default=1)
+        label_lines += sum(max((label.count("\n") + 1 for _, _, label in spans), default=0)
+                           for spans in (wafers, combined))
         footer = max(95, (3 * base + 12 + label_lines * max(6, base - 2) * 1.2 + 8)
                      * self.figure.dpi / 72)
         if self.selection.get("mark2"):
@@ -1207,7 +1408,7 @@ class SequencePage(QWidget):
                     markersize=TREND_MARKER_SIZE,
                     markerfacecolor=color, label=label,
                 )
-                plain_matplotlib_y(target)
+                plain_matplotlib_y(target, self.plot_decimals)
                 return lines, values
 
             primary_color = (panel_source["color"]
@@ -1219,7 +1420,7 @@ class SequencePage(QWidget):
             legend_lines = list(primary_lines[:1])
             secondary_axes = []
             mixed_units = set()
-            for compare_index, comparison in enumerate(comparisons):
+            for comparison, secondary_color in zip(comparisons, self._comparison_colours(panel)):
                 compare_source, secondary = self._comparison_series(
                     panel, comparison
                 )
@@ -1236,7 +1437,6 @@ class SequencePage(QWidget):
                 )
                 if spec["mixed_units"]:
                     mixed_units.update((spec["unit"], spec["secondary_unit"]))
-                secondary_color = self._compare_color(compare_index)
                 target = ax
                 if spec["kind"] == "second-axis":
                     twin = ax.twinx()
@@ -1327,6 +1527,20 @@ class SequencePage(QWidget):
                     position, label = ticks[index]
                     text.set_position((position, 0))
                     text.set_text(label)
+            offset = 3 * base + 12
+            levels = max((label.count("\n") + 1 for _, _, label in wafers), default=0)
+            if self.selection.get("show_group_labels"):
+                base_offset = offset + ((base + 3) * levels + 5 if levels else 0)
+                self._add_export_caption_dividers(ax, label_spans, base_offset, base)
+            if wafers or combined:
+                if wafers:
+                    self._add_export_caption_row(ax, wafers, offset, base, wafer=True)
+                    for text in texts:
+                        text.set_transform(text.get_transform() + ScaledTranslation(
+                            0, -((base + 3) * levels + 5) / 72, self.figure.dpi_scale_trans))
+                if combined:
+                    base_levels = max((label.count("\n") + 1 for _, _, label in label_spans), default=1)
+                    self._add_export_caption_row(ax, combined, offset + (base + 3) * (levels + base_levels) + 10, base)
 
     def clear_interactive(self, message=None):
         self._single_curve_layout = None
@@ -1437,8 +1651,10 @@ class SequencePage(QWidget):
         """Fit each wafer locally while retaining the existing plotted items."""
         if self.plot_host is None or not self.plot_widgets:
             return
-        self._copy_image = self._copy_dpi = None
         enabled = self.expand_wafer_ids.isChecked()
+        wafer_width = self.wafer_width.value()
+        wafer_spans = [(group["start"] - .5, group["stop"] + .5, "")
+                       for group in self.axis_groups] if wafer_width else ()
         widths = []
         for host, widget in zip(self.panel_hosts, self.plot_widgets):
             axis = getattr(widget, "_wafer_axis", None)
@@ -1447,8 +1663,10 @@ class SequencePage(QWidget):
             if enabled and axis is not None:
                 metrics = QFontMetricsF(axis.style.get("tickFont") or widget.font())
                 chrome = max(160, ceil(widget.width() - widget.getViewBox().sceneBoundingRect().width()))
-                spacing = WaferSpacing(axis.spans, self.x_range, metrics.horizontalAdvance)
-                width = max(width, spacing.width + chrome)
+                spacing = WaferSpacing(wafer_spans or axis.spans, self.x_range, metrics.horizontalAdvance,
+                                       wafer_width=wafer_width)
+                width = (self._fitted_wafer_plot_width(width) + spacing.width if wafer_width
+                         else max(width, spacing.width + chrome))
             space_wafer_plot(widget, spacing)
             widget.setMinimumWidth(width)
             host.setMinimumWidth(width + COMPARE_CONTROL_WIDTH + 4 if enabled else 0)
@@ -1456,6 +1674,16 @@ class SequencePage(QWidget):
             host.layout().activate()
             if host in self.plot_host.panels:
                 widths.append(host.minimumWidth())
+        self._expand_grid_width(widths)
+
+    def _fitted_wafer_plot_width(self, minimum):
+        columns = self.plot_host.columns
+        viewport_width = self.interactive_scroll.viewport().width()
+        return max(minimum, (viewport_width - (columns - 1) * 6) // columns - COMPARE_CONTROL_WIDTH - 4)
+
+    def _expand_grid_width(self, widths):
+        self._copy_image = self._copy_dpi = None
+        enabled = self.expand_wafer_ids.isChecked()
         columns = getattr(self.plot_host, "columns", 1)
         self.plot_host.setSizePolicy(QSizePolicy.Policy.Expanding, self.plot_host.sizePolicy().verticalPolicy())
         self.plot_host.setMinimumWidth(columns * max(widths, default=0) + (columns - 1) * 6 if enabled else 0)
@@ -1475,9 +1703,12 @@ class SequencePage(QWidget):
         """
         if self.selection.get("mark2") or self.expand_wafer_ids.isChecked() or any(panel.get("comparisons") for panel in panels):
             return None
+        caption_rows = self._classification_spans(
+            self.axis_groups, [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups])
         return (
             int(self.font_size.currentText()), columns, rows, self.x_range,
-            tuple(label_spans),
+            tuple(label_spans), tuple(tuple(spans) for spans in caption_rows),
+            bool(self.selection.get("show_group_labels")),
             tuple(tuple(edges) for edges in self._boundary_positions()),
             tuple((panel["metric"], (panel["source"] or {}).get("name"),
                    (panel["source"] or {}).get("color"),
@@ -1500,7 +1731,9 @@ class SequencePage(QWidget):
             values = self._metric_values(panel["metric"], chosen)
             item, = items
             if not (np.array_equal(item.xData, positions) and np.array_equal(item.yData, values, equal_nan=True)):
-                item.setData(x=positions, y=values)
+                item.setData(x=positions, y=values, data=None)
+            item._point_edit_baseline = None
+            self._attach_curve_points(widget, item, chosen)
             set_plot_statistics(widget, [(item.name() or widget.getAxis("left").labelText, values)], True)
             view = widget.getViewBox()
             view.autoRange(padding=HOME_PADDING)
@@ -1592,11 +1825,16 @@ class SequencePage(QWidget):
         comparisons = panel.get("comparisons", ())
         chosen = self._chosen_groups(panel, groups)
         widget = InteractivePlotWidget(background="w", auto_x_range=self.x_range)
+        widget.point_selection.set_data(
+            getattr(self, 'data_point_edits', None), ('Trend',),
+        )
+        widget.point_double_clicked.connect(lambda row: self._emit_point_double_clicked(widget, row))
         widget.setMinimumSize(360, 280)
         widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        widget.setToolTip("Ctrl+scroll to zoom · Drag a box to zoom · Right-drag to pan · "
+        widget.setToolTip("Ctrl+scroll to zoom · Ctrl+left-drag to zoom · Left-drag to select · Right-drag to pan · "
                           "Ordinary scrolling moves the page · "
-                          "Double-click to fit this curve · Reset views restores all curves")
+                          "Double-click to remove · Shift+double-click to uncheck · "
+                          "Double-click the background to fit this curve · Reset views restores all curves")
         plot = widget.getPlotItem()
         die_ticks = self._coordinate_ticks(chosen)
         plot.setAxisItems({"bottom": DieSequenceAxis(die_ticks, font=widget.font())})
@@ -1633,8 +1871,7 @@ class SequencePage(QWidget):
                 symbolBrush=pg.mkBrush(color), name=label,
             )
             target.addItem(item)
-            attach_point_hover(item, [die if group.get("coordinate_label") != "Row Number" else None
-                                     for group in curve_groups for die in group["frame"]["__die"]])
+            self._attach_curve_points(widget, item, curve_groups)
             item.rendering_changed.connect(widget._render_status_changed)
             if legend is not None and target is not plot:
                 legend.addItem(item, label)
@@ -1658,14 +1895,13 @@ class SequencePage(QWidget):
                 plot, metric, primary_color, legend,
                 self._legend_label(panel_source, metric), chosen,
             )
-            for compare_index, comparison in enumerate(comparisons):
+            for comparison, secondary_color in zip(comparisons, self._comparison_colours(panel)):
                 compare_source, secondary = self._comparison_series(
                     panel, comparison
                 )
                 secondary_groups = self._series_groups(
                     compare_source, secondary, groups
                 )
-                secondary_color = self._compare_color(compare_index)
                 secondary_values = self._metric_values(
                     secondary, secondary_groups
                 )
@@ -1716,19 +1952,18 @@ class SequencePage(QWidget):
         axis.setPen(pg.mkPen("#30343b"))
         axis.setTextPen(pg.mkPen("#30343b"))
         if self.axis_groups and not self.selection.get("mark2"):
-            # A second, linked axis carries the wafer name under each span,
-            # so the curve itself stays one continuous line.
-            wafer_axis = SpanLabelAxis(
-                label_spans, font=widget.font(),
-                optional_fields=not self.selection.get("show_group_labels", self.selection.get("preserve_group_order")),
-            )
-            wafer_axis.setStyle(tickLength=0, tickTextOffset=4, tickFont=widget.font())
-            wafer_axis.setPen(pg.mkPen(QColor(0, 0, 0, 0)))
-            wafer_axis.setTextPen(pg.mkPen("#5f6368"))
-            plot.layout.addItem(wafer_axis, 4, 1)
-            wafer_axis.linkToView(plot.getViewBox())
-            widget._wafer_axis = wafer_axis
-            wafer_axis.refresh()
+            edges = [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups]
+            wafers, combined = self._classification_spans(self.axis_groups, edges)
+            if wafers:
+                widget._group_wafer_axis = self._add_caption_axis(
+                    widget, wafers, 4, optional_fields=True, show_boundaries=True)
+            widget._wafer_axis = self._add_caption_axis(
+                widget, label_spans, 5 if wafers else 4,
+                show_boundaries=bool(self.selection.get("show_group_labels")),
+                optional_fields=not self.selection.get("show_group_labels", self.selection.get("preserve_group_order")))
+            if combined:
+                widget._combined_caption_axis = self._add_caption_axis(
+                    widget, combined, 6, show_boundaries=True)
         if self.selection.get("mark2"):
             from .mark2_plotting import set_hierarchy_axis
             set_hierarchy_axis(widget, self.selection["mark2"]["columns"], self._mark2_values, origin=0)
@@ -1737,7 +1972,7 @@ class SequencePage(QWidget):
             left.setPen(pg.mkPen("#30343b"))
             left.setTextPen(pg.mkPen("#30343b"))
         left.setStyle(tickFont=widget.font())
-        plain_y_axes(widget)
+        plain_y_axes(widget, self.plot_decimals)
         all_curves = widget.listDataItems() + [item for view in widget.secondary_views for item in view.addedItems
                                               if isinstance(item, pg.PlotDataItem)]
         set_plot_statistics(widget, [(item.name() or title, item.yData) for item in all_curves],
@@ -1763,6 +1998,17 @@ class SequencePage(QWidget):
     def restore_page_scroll(self, value):
         """Put the panel list back where the engineer left it."""
         self.interactive_scroll.verticalScrollBar().setValue(int(value))
+
+    @staticmethod
+    def _attach_curve_points(widget, item, groups):
+        attach_point_hover(item, [die if group.get("coordinate_label") != "Row Number" else None
+                                 for group in groups for die in group["frame"]["__die"]])
+        widget.set_point_rows(item.scatter, np.concatenate([group["source_positions"] for group in groups])
+                              if groups else None)
+
+    def _emit_point_double_clicked(self, widget, row):
+        if self.ready and not self.background_render_pending:
+            self.point_double_clicked.emit(widget, row)
 
     def remember_home_views(self):
         """Store the view each curve was drawn with, so Reset views can restore it."""
@@ -1849,6 +2095,7 @@ class SequencePage(QWidget):
                                 "This setting does not change the on-screen curves.")
 
     def export_png(self):
+        self._refresh_point_input()
         if not self.ready:
             return
         self.ensure_export_figure()
@@ -1871,29 +2118,25 @@ class SequencePage(QWidget):
             QApplication.restoreOverrideCursor()
 
     def copy_png(self):
+        self._refresh_point_input()
         if not self.ready:
             return
         _scale, requested = resolution_settings(self.resolution)
-        cache_key = (requested, self.plot_host.width(), self.plot_host.height())
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         self.status.setText("Copying…")
-        repaint = self._copy_image is None or self._copy_dpi != cache_key
-        controls = [host.side_widget for host in self.panel_hosts
-                    if host.side_widget is not None]
-        if repaint:
-            # The clipboard receives the figure, not the window chrome.
-            for control in controls:
-                control.setVisible(False)
         try:
             QApplication.processEvents()
-            if repaint:
+            regions = self.plot_host.copy_regions()
+            views = tuple((tuple(view.viewRange() for view in (widget.view_box, *widget.secondary_views)),
+                           widget.axis_range_editor.manual_y_ticks()) for widget in self.plot_widgets)
+            cache_key = (requested, regions, views)
+            if self._copy_image is None or self._copy_dpi != cache_key:
                 self._copy_image, scale = widget_to_qimage(
-                    self.plot_host, requested / 100, MAX_COPY_PIXELS)
-                self._copy_dpi = (requested, self.plot_host.width(), self.plot_host.height())
-            else:
-                scale = self._copy_image.width() / max(1, self.plot_host.width())
+                    self.plot_host, requested / 100, MAX_COPY_PIXELS, regions=regions)
+                self._copy_dpi = cache_key
+                self._copy_scale = scale
             image = self._copy_image
-            dpi = round(scale * 100)
+            dpi = round(self._copy_scale * 100)
             note = f" · capped from {requested} dpi" if dpi < requested else ""
             QApplication.clipboard().setImage(image)
             self.status.setText(f"Copied Die Seq plots ({dpi} dpi{note}) · "
@@ -1901,8 +2144,6 @@ class SequencePage(QWidget):
         except Exception as error:
             self.status.setText(f"Copy failed: {error}")
         finally:
-            for control in controls:
-                control.setVisible(True)
             QApplication.restoreOverrideCursor()
 
 

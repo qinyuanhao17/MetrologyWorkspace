@@ -3,24 +3,28 @@
 from pathlib import Path
 from copy import deepcopy
 from collections import Counter
+from itertools import chain
 
 import numpy as np
 import pandas as pd
-from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QAction
+from PyQt6.QtCore import QSignalBlocker, QSize, Qt
+from PyQt6.QtGui import QAction, QActionGroup
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSplitter, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter, QTreeWidgetItem,
+    QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from .appearance import help_title_label
 from .correlation_page import CorrelationPage
-from .data import inspect_table, read_table
-from .measurements import default_identity_columns, detect_measurements
+from .data import die_sequence_column, inspect_table, read_table
+from .measurements import compare_wafer_inputs, default_identity_columns, detect_measurements
 from .match_groups import GroupPlan, row_ids, participation_source_keys
 from .sequence_page import SequencePage
+from .wafer_statistics_page import WaferStatisticsPage
 from .sheet import DuplicateHeaderBanner, SheetModel, SheetView, clipboard_rows
+from .trend import DEFAULT_WAFER_STATISTICS_PLOT_TYPE, WAFER_STATISTICS_PLOT_TYPES, ZOOM_BAR_Y_AXIS
+from .widgets import WaferColumnButton
 from .window import (
     CheckMenu, MainWindow as DataWorkspaceWindow, choices, label,
     parameter_checked_by_default,
@@ -34,7 +38,7 @@ IDENTITY_COLUMNS = (
     ("Wafer ID", ("waferid", "wafer", "waferno")),
     ("Lot ID", ("lotid", "lot", "lotno")),
     ("PAD Name", ("padname", "pad")),
-    ("Die Seq", ("dieseq", "diesequence", "diesequenceno", "dieid")),
+    ("Die Seq", ("dieseq", "diesequence", "diesequenceno", "dieid", "seq")),
 )
 
 
@@ -92,6 +96,9 @@ class CorrelationWindow(DataWorkspaceWindow):
     workspace_type = "correlation_trend"
 
     def __init__(self):
+        self._copy_reference_from_wkb = False
+        self._workbook_wafer_check = None
+        self._workbook_reference_rows = ()
         self._workbook_sources = ()
         self._source_mappings = ()
         self._analysis_frame = pd.DataFrame()
@@ -102,8 +109,17 @@ class CorrelationWindow(DataWorkspaceWindow):
         self._match_groups = None
         self._group_plan = None
         self._group_result_cache = None
+        self.display_options = None
+        self._reference_excluded = set()
+        self._reference_selection_view = {}
         super().__init__()
+        self._chart_edits.point_edit = self._apply_point_participation
         self.setWindowTitle("Correlation and Trend")
+        self.wafer_warning = QLabel(objectName="warning")
+        self.wafer_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self.wafer_warning.setWordWrap(True)
+        self.wafer_warning.hide()
+        self.centralWidget().layout().insertWidget(0, self.wafer_warning)
         self.raw_model = self.model
         self.raw_sheet = self.sheet
         self.tabs.removeTab(2)
@@ -111,45 +127,214 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.tabs.setTabText(0, "2. Raw Data")
 
         self.reference_model = SheetModel()
-        self.reference_sheet = SheetView(self.reference_model)
+        derived = getattr(self, "derived_table", False)
+        self.reference_sheet = SheetView(self.reference_model, read_only=derived)
         self.reference_page = self._build_reference_page()
         self.tabs.insertTab(0, self.reference_page, "1. Ref Data")
         self.reference_model.changed.connect(self.refresh_timer.start)
         self.reference_model.changed.connect(self._refresh_table_sizes)
+        self.reference_model.modelReset.connect(self._refresh_table_sizes)
+        self.reference_model.metadata_locks_changed.connect(self.document.identity_timer.start)
         self.correlation_page = CorrelationPage()
+        self.correlation_page.data_point_edits = self._chart_edits
         self.correlation_page.axes_changed.connect(self.document.identity_timer.start)
+        self.correlation_page.point_double_clicked.connect(self._toggle_correlation_point)
         self.tabs.addTab(self.correlation_page, "3. Correlation")
-        self.sequence_page = SequencePage()
+        self.sequence_page = SequencePage(defer_initial_input=True)
+        self.sequence_page.data_point_edits = self._chart_edits
+        self.sequence_page.point_double_clicked.connect(self._toggle_correlation_point)
         self.tabs.addTab(self.sequence_page, "4. Trend")
+        self.wafer_statistics_page = WaferStatisticsPage()
+        self.wafer_statistics_page.data_point_edits = self._chart_edits
+        self.wafer_statistics_page.show_bar_values.toggled.connect(self.document.refresh_identity)
+        self.wafer_statistics_page.point_double_clicked.connect(self._toggle_correlation_point)
+        self.tabs.addTab(self.wafer_statistics_page, "5. Wafer Mean / Sigma")
+        self._build_chart_analysis_menu()
+        from .correlation_options import CorrelationOptions
+        self.display_options = CorrelationOptions(self)
+        self.reference_selection_action = QAction("Ref Data selection…", self)
+        self.reference_selection_action.triggered.connect(self.open_reference_selection)
+        self.data_menu.insertAction(self.copy_wkb_selection_action, self.reference_selection_action)
+        self._refresh_table_sizes()
         self.copy_from_wkb_action.setText("Copy Raw Data from WKB")
         self.copy_from_wkb_action.setToolTip(
             "Copy Raw Data from the owning Match Workbook and follow its changes. "
-            "Ref Data is manual and is never copied, cleared or replaced by this choice.")
+            "The Ref copy is controlled separately.")
+        self.copy_reference_from_wkb_action = QAction("Copy Ref from WKB", self, checkable=True)
+        actions = self.data_menu.actions()
+        self.data_menu.insertAction(actions[actions.index(self.copy_from_wkb_action) + 1],
+                                    self.copy_reference_from_wkb_action)
+        self.copy_reference_from_wkb_action.setVisible(False)
+        self.copy_reference_from_wkb_action.toggled.connect(self._copy_reference_changed)
         self.update_plan()
         self.sequence_page.document_scoped = True
+        self.wafer_statistics_page.document_scoped = True
         self.document.mark_clean()
 
     def workbook_copy_sources(self):
         """Reference measurements belong to this analysis, even with linked Raw."""
         owner = getattr(self, "_managed_owner", None)
         aligned_reference = owner is not None and getattr(owner, "workbook_type", "type1") == "type2"
-        return {"raw_data": self._copy_from_wkb, "reference_data": self._copy_from_wkb and aligned_reference}
+        return {"raw_data": self._copy_from_wkb,
+                "reference_data": self._copy_from_wkb if aligned_reference else self._copy_reference_from_wkb}
 
-    def set_workbook_sources(self, raw, mappings, mode="Preview"):
+    def _build_chart_analysis_menu(self):
+        self.analysis_menu = self.menuBar().addMenu("Analysis")
+        plot_types = self.analysis_menu.addMenu("Wafer Mean / Sigma Plot Type")
+        choices = QActionGroup(plot_types)
+        choices.setExclusive(True)
+        self.wafer_statistics_plot_actions = {}
+        for plot_type, label in WAFER_STATISTICS_PLOT_TYPES.items():
+            action = QAction(label, choices, checkable=True)
+            action.setChecked(plot_type == self.wafer_statistics_page.plot_type)
+            action.triggered.connect(lambda _checked, mode=plot_type: self.set_wafer_statistics_plot_type(mode))
+            plot_types.addAction(action)
+            self.wafer_statistics_plot_actions[plot_type] = action
+        plot_types.addSeparator()
+        self.wafer_statistics_zoom_action = plot_types.addAction(ZOOM_BAR_Y_AXIS)
+        self.wafer_statistics_zoom_action.setCheckable(True)
+        self.wafer_statistics_zoom_action.triggered.connect(self.set_wafer_statistics_zoom_bar_y_axis)
+        self.trend_y_axes_menu = self.analysis_menu.addMenu("Trend Y Axes")
+        statistics_axes_menu = self.analysis_menu.addMenu("Mean/Sigma Y Axes")
+        for menu, page in ((self.trend_y_axes_menu, self.sequence_page),
+                           (statistics_axes_menu, self.wafer_statistics_page)):
+            ratio_in_menu = getattr(self, "derived_table", False) or page is self.wafer_statistics_page
+            if ratio_in_menu:
+                page.set_axis_ratio_control_visible(False)
+            modes = QActionGroup(menu)
+            for index in range(page.axis_mode.count()):
+                if index == 1 and ratio_in_menu:
+                    row = QWidget(menu)
+                    layout = QHBoxLayout(row)
+                    layout.addWidget(QLabel("Median ratio >"))
+                    layout.addWidget(page.axis_ratio)
+                    page.axis_ratio.show()
+                    action = QWidgetAction(menu)
+                    action.setDefaultWidget(row)
+                    menu.addAction(action)
+                    menu.addSeparator()
+                mode = page.axis_mode.itemData(index)
+                action = menu.addAction({"auto": "Auto (median ratio)",
+                                         "dual": "Always two Y axes",
+                                         "single": "Always one Y axis"}[mode])
+                action.setCheckable(True)
+                modes.addAction(action)
+                action.setChecked(mode == page.axis_mode_value())
+                action.triggered.connect(lambda _checked, value=mode, target=page: target.restore_axis_mode(value))
+                page.axis_mode.currentIndexChanged.connect(
+                    lambda _index, choice=action, value=mode, target=page:
+                    choice.setChecked(target.axis_mode_value() == value))
+            page.axis_mode.currentIndexChanged.connect(lambda _index: self.document.identity_timer.start())
+            page.axis_ratio.valueChanged.connect(lambda _value: self.document.identity_timer.start())
+
+        action = QWidgetAction(self.analysis_menu)
+        row = QWidget(self.analysis_menu)
+        layout = QHBoxLayout(row)
+        layout.addWidget(QLabel("Plot decimal places"))
+        self.plot_decimal_places = QSpinBox(row)
+        self.plot_decimal_places.setRange(0, 10)
+        self.plot_decimal_places.setValue(3)
+        self.plot_decimal_places.valueChanged.connect(self._set_plot_decimals)
+        layout.addWidget(self.plot_decimal_places)
+        action.setDefaultWidget(row)
+        self.analysis_menu.addSeparator()
+        self.analysis_menu.addAction(action)
+
+    def set_wafer_statistics_plot_type(self, mode, *, redraw=True):
+        if not isinstance(mode, str) or mode not in WAFER_STATISTICS_PLOT_TYPES:
+            mode = DEFAULT_WAFER_STATISTICS_PLOT_TYPE
+        self.wafer_statistics_plot_actions[mode].setChecked(True)
+        self.wafer_statistics_zoom_action.setEnabled(mode == "bar")
+        self.wafer_statistics_page.set_plot_type(mode, redraw=redraw)
+        if redraw:
+            self.document.identity_timer.start()
+
+    def set_wafer_statistics_zoom_bar_y_axis(self, enabled, *, redraw=True):
+        self.wafer_statistics_zoom_action.setChecked(enabled)
+        self.wafer_statistics_page.set_zoom_bar_y_axis(enabled, redraw=redraw)
+        if redraw:
+            self.document.identity_timer.start()
+
+    def _set_plot_decimals(self, value):
+        for page in (self.sequence_page, self.wafer_statistics_page):
+            page.plot_decimals = value
+            if page.ready:
+                page.draw_plot()
+        self.document.identity_timer.start()
+
+    def configure_workbook_owner(self, owner, scope):
+        super().configure_workbook_owner(owner, scope)
+        self.copy_reference_from_wkb_action.setVisible(getattr(owner, "workbook_type", "type1") == "type1")
+        self.data_menu.removeAction(self.reference_selection_action)
+        self.reference_selection_action.setVisible(False)
+
+    def set_copy_reference_from_wkb(self, checked):
+        self._copy_reference_from_wkb = bool(checked)
+        with QSignalBlocker(self.copy_reference_from_wkb_action):
+            self.copy_reference_from_wkb_action.setChecked(checked)
+        self._update_workbook_selection_actions(self.copy_from_wkb_action.isEnabled())
+        if self.display_options is not None:
+            self.display_options.set_workbook_data_copied(self.display_options.workbook_data_copied())
+        self._refresh_wafer_warning()
+
+    def set_copy_from_wkb(self, checked):
+        changed = bool(checked) != self._copy_from_wkb
+        super().set_copy_from_wkb(checked)
+        if changed and hasattr(self, "reference_model"):
+            self._refresh_wafer_warning()
+
+    def _copy_reference_changed(self, checked):
+        owner = getattr(self, "_managed_owner", None)
+        if owner is None:
+            self.set_copy_reference_from_wkb(False)
+        else:
+            owner.set_child_reference_copy(self, checked)
+
+    def workbook_reference_frame(self, reference, raw):
+        # A paired Ref copy uses Raw identities. Check the original source
+        # identities before projecting them onto the matching row positions.
+        self._workbook_wafer_check = compare_wafer_inputs(reference, raw)
+        if not reference.empty and len(reference) == len(raw):
+            self._workbook_reference_rows = participation_source_keys(raw)
+            reference = _aligned_reference_frame(reference, raw)
+        else:
+            self._workbook_reference_rows = ()
+        if self.reference_model.clipboard_locks and not reference.empty:
+            reference = self.reference_model.merge_clipboard_frame(reference)
+        return reference
+
+    def set_workbook_reference(self, reference):
+        if not self.reference_model.matches_document(reference):
+            if not self.reference_model.update_headers(reference):
+                self.reference_model.load(reference)
+            self._rebuild_source_analysis()
+            self.refresh_timer.stop()
+        else:
+            self._refresh_wafer_warning()
+
+    def set_workbook_sources(self, raw, mappings, mode="Preview", *, reference=None):
+        if self.raw_model.clipboard_locks:
+            raw = self.raw_model.merge_clipboard_frame(raw)
+        existing_reference = self.reference_model._document_view()
+        if reference is not None and not self.reference_model.matches_document(reference):
+            self._prepared_group_result = None
+            prepared = getattr(self.raw_model, '_linked_prepared_load', None)
+            if prepared is not None and 'value_changes' in prepared:
+                self.raw_model._linked_prepared_load = None
         prepared = getattr(self.raw_model, '_linked_prepared_load', None)
         if prepared is not None and 'value_changes' in prepared:
             self.raw_model._linked_prepared_load = None
             if self._set_workbook_values(raw, mappings, mode, prepared):
                 return
-        reference = self.reference_model._document_view()
-        if not reference.empty and len(reference) != len(raw):
+        if reference is None and not existing_reference.empty and len(existing_reference) != len(raw):
             # Keep the manual Reference literally intact. A changed Raw row
             # count cannot establish new cross-table pairs on its behalf.
             self.set_table(raw, f"{mode} Raw Data", keep_local_selection=True)
             self._refresh_table_sizes()
             self._populate_reference_choices()
             return
-        self.set_sources(reference, raw, mappings, mode, align_reference=False)
+        self.set_sources(existing_reference if reference is None else reference, raw, mappings, mode,
+                         align_reference=False)
 
     def _linked_value_context(self):
         numeric = tuple(self.parameter_list.topLevelItem(i).text(0)
@@ -201,11 +386,17 @@ class CorrelationWindow(DataWorkspaceWindow):
         if checked:
             if not owner.reset_child_to_workbook(self, confirm=not self.raw_model.document_frame().empty):
                 self.set_copy_from_wkb(False)
+            else:
+                self.display_options.set_workbook_data_copied(
+                    self.display_options.workbook_data_copied()
+                )
             return
         with self.input_update():
             self.set_table(pd.DataFrame(), "Manual Raw Data")
-        self._workbook_selection_applies = False
+        if not self._copy_reference_from_wkb:
+            self._workbook_selection_applies = False
         self.set_copy_from_wkb(False)
+        self.display_options.set_workbook_data_copied(False)
         self._use_workbook_data = False
         self._independent_data = True
         self.document.refresh_identity()
@@ -215,6 +406,20 @@ class CorrelationWindow(DataWorkspaceWindow):
         from .correlation_groups import prepare_group_context
         raw = self.raw_model._analysis_view()
         applies = getattr(self, "_workbook_selection_applies", True)
+        if (getattr(self, "_managed_owner", None) is not None
+                and self.display_options is not None and not self.display_options.local_applied
+                and not self.display_options.workbook_data_copied()):
+            self.display_options.remember_workbook(prepare_group_context(book, raw, applies))
+            self._match_groups = self._group_plan = self._group_result_cache = None
+            self.update_plan()
+            return
+        if self.display_options is not None and not self.display_options.follow_groups.isChecked():
+            context = prepare_group_context(book,raw,applies)
+            self.display_options.remember_workbook(context)
+            self._match_groups = self.display_options.context(None)
+            self._refresh_group_results()
+            self.update_plan()
+            return
         prepared = getattr(self, "_prepared_group_result", None)
         if (prepared is not None and prepared["book_state"] is book.grouping_state
                 and prepared["applies"] == applies and self.raw_model.matches_analysis(prepared["raw"])
@@ -223,11 +428,20 @@ class CorrelationWindow(DataWorkspaceWindow):
             self._trend_parts_cache = prepared.get("trend_parts")
             self._group_result_cache = ((self.reference_model.revision, self.raw_model.revision),
                                         prepared["comparison"], self._group_plan)
+            if self.display_options is not None:
+                self.display_options.remember_workbook(self._match_groups)
             if prepared["error"]:
                 self.statusBar().showMessage(f"Group analysis unavailable: {prepared['error']}")
             self.update_plan()
             return
         self._match_groups = prepare_group_context(book, raw, applies)
+        if self.display_options is not None:
+            self.display_options.remember_workbook(self._match_groups)
+            if (not self.display_options.follow_groups.isChecked()
+                    and not self.display_options.local_applied):
+                self._match_groups = self._group_plan = self._group_result_cache = None
+                self.update_plan()
+                return
         if self._match_groups is None:
             self._group_plan = self._group_result_cache = None
             self.update_plan()
@@ -236,6 +450,8 @@ class CorrelationWindow(DataWorkspaceWindow):
         self.update_plan()
 
     def _refresh_group_results(self):
+        if self.display_options is not None:
+            self._match_groups = self.display_options.context(self._match_groups)
         context = self._match_groups
         if not context:
             self._group_plan = None
@@ -247,7 +463,7 @@ class CorrelationWindow(DataWorkspaceWindow):
             self._group_plan = cached[2]
             return
         self._group_plan = None
-        raw = self.raw_model.frame()
+        raw = self._measurement_frame(self.raw_model.frame())
         from .wafer_id_mapping import apply
         try:
             raw = apply(raw, context.get("wafer_id_mapping"))
@@ -275,7 +491,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         installed = (prepared is not None and self._match_groups is prepared["context"]
                      and prepared["book_state"] is book.grouping_state
                      and prepared["applies"] == getattr(self, "_workbook_selection_applies", True))
-        if self._match_groups and not installed:
+        if self._match_groups and not installed and (self.display_options is None or self.display_options.follow_groups.isChecked()):
             from .match_groups import applied_state
             selection = applied_state(book.grouping_state)["data_selection"]
             if not getattr(self, "_workbook_selection_applies", True):
@@ -289,9 +505,167 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def workspace_snapshot(self, *, include_drafts=False, readonly=False):
         snapshot = super().workspace_snapshot(include_drafts=include_drafts, readonly=readonly)
+        snapshot.states["ui"]["copy_reference_from_wkb"] = self._copy_reference_from_wkb
+        selection = snapshot.states["data_selection"]
+        if self._reference_excluded:
+            selection["reference_excluded"] = sorted(self._reference_excluded)
+        if self._reference_selection_view:
+            selection["reference_view"] = (self._reference_selection_view if readonly
+                                          else deepcopy(self._reference_selection_view))
         if self._match_groups:
             snapshot.states["match_groups"] = self._match_groups if readonly else deepcopy(self._match_groups)
+        if self.display_options is not None:
+            snapshot.states['correlation_display'] = self.display_options.snapshot()
         return snapshot
+
+    def restore_workspace(self, snapshot):
+        ui = snapshot.states.get("ui", {})
+        self.set_copy_reference_from_wkb(isinstance(ui, dict) and ui.get("copy_reference_from_wkb") is True)
+        selection = snapshot.states.get("data_selection", {})
+        if not isinstance(selection, dict):
+            selection = {}
+        excluded = selection.get("reference_excluded", [])
+        view = selection.get("reference_view", {})
+        if not isinstance(excluded, list) or any(not isinstance(key, str) for key in excluded):
+            raise ValueError("Invalid Ref Data selection.")
+        if not isinstance(view, dict):
+            raise ValueError("Invalid Ref Data selection view.")
+        self._reference_excluded = set(excluded)
+        self._reference_selection_view = deepcopy(view)
+        super().restore_workspace(snapshot)
+
+    def _reference_follows_raw_die(self):
+        return bool(
+            self._copy_reference_from_wkb and self._copy_from_wkb
+            and self._workbook_reference_rows and not self._independent_reference_rows()
+        )
+
+    def _sync_reference_die_picker(self):
+        picker = self.reference_die_picker
+        if self._reference_follows_raw_die():
+            raw_text = self.die_picker.currentText() or "Auto"
+            text = f"Raw · {raw_text}"
+            if picker.currentText() != text:
+                with QSignalBlocker(picker):
+                    picker.clear()
+                    picker.addItem(text, None)
+            picker.setEnabled(False)
+        elif not picker.isEnabled():
+            reference = _available_source_frame(self.reference_model)
+            self._populate_die_picker(picker, reference.columns)
+
+    def _independent_reference_rows(self):
+        if not hasattr(self, "reference_model"):
+            return False
+        reference_rows, _ = self.reference_model.data_shape()
+        raw_rows, _ = self.raw_model.data_shape()
+        return bool(reference_rows and reference_rows != raw_rows)
+
+    def _refresh_table_sizes(self):
+        super()._refresh_table_sizes()
+        if hasattr(self, "reference_selection_action"):
+            self.reference_selection_action.setVisible(
+                getattr(self, "_managed_owner", None) is None and self._independent_reference_rows())
+
+    def _table_selection_hidden(self, name):
+        if name == "reference" and self._independent_reference_rows():
+            return self._reference_selection_view.get("hide_excluded", False)
+        return super()._table_selection_hidden(name)
+
+    def _table_participating_positions(self, name, frame):
+        if name == "reference" and self._copy_reference_from_wkb and (
+                self._workbook_reference_rows and len(frame) == len(self._workbook_reference_rows)):
+            excluded = getattr(self, "_participation_excluded", set()) if self._workbook_selection_applies else set()
+            local = self._reference_excluded
+            keys = participation_source_keys(frame) if local else (None,) * len(frame)
+            return {row for row, (parent_key, key) in enumerate(zip(self._workbook_reference_rows, keys))
+                    if parent_key not in excluded and key not in local}
+        if name == "reference" and self._independent_reference_rows():
+            if not self._reference_excluded:
+                return set(range(len(frame)))
+            return {row for row, key in enumerate(participation_source_keys(frame))
+                    if key not in self._reference_excluded}
+        return super()._table_participating_positions(name, frame)
+
+    def open_reference_selection(self):
+        from .data_selection import FrameSelectionDialog
+        frame = _available_source_frame(self.reference_model)
+        if frame.empty or not self._independent_reference_rows():
+            return
+        view = self._reference_selection_view
+        dialog = FrameSelectionDialog(frame, self._reference_excluded, self,
+                                      filters=view.get("filters"), row_bools=view.get("row_bools"),
+                                      group_bools=view.get("group_bools"), show=view.get("show", "all"),
+                                      search=view.get("search", ""), context=view.get("context"),
+                                      hide_excluded=view.get("hide_excluded", False))
+        dialog.setWindowTitle("Data selection — Ref Data")
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._reference_excluded = set(dialog.excluded)
+            self._reference_selection_view = dialog.view_state()
+            self.update_plan()
+            self.document.refresh_identity()
+        dialog.deleteLater()
+
+    def _chart_records(self):
+        raw = super()._chart_records()
+        if not self._workbook_sources:
+            return raw
+        reference = participation_source_keys(_available_source_frame(self.reference_model))
+        independent = self._independent_reference_rows() or (self._copy_reference_from_wkb and not self._copy_from_wkb)
+        ref = tuple(("Reference", key) for key in reference) if independent else raw[:len(reference)]
+        return (*ref, *raw)
+
+    def _chart_source_rows(self, rows):
+        if not self._workbook_sources:
+            return set(rows), set()
+        reference = _available_source_frame(self.reference_model)
+        split = len(reference)
+        independent = self._independent_reference_rows() or (self._copy_reference_from_wkb and not self._copy_from_wkb)
+        raw = {row - split for row in rows if row >= split}
+        ref = {row for row in rows if row < split}
+        return (raw, ref) if independent else (raw | ref, set())
+
+    def _change_chart_checks(self, rows, checked):
+        if not self._workbook_sources:
+            return super()._change_chart_checks(rows, checked)
+        raw, independent = self._chart_source_rows(rows)
+        reference = _available_source_frame(self.reference_model)
+        keys = participation_source_keys(reference)
+        before = set(self._reference_excluded)
+        changed = {row for row in independent if 0 <= row < len(keys)
+                   and (keys[row] in before) == checked}
+        updated = {keys[row] for row in changed}
+        if changed:
+            self._reference_excluded = before - updated if checked else before | updated
+        changed_raw = super()._change_chart_checks(raw, checked)
+        if changed and not changed_raw:
+            self.update_plan()
+            self.document.refresh_identity()
+        split = len(reference)
+        return changed | {row for row in rows
+                          if (row - split if row >= split else row) in changed_raw and row not in independent}
+
+    def _write_chart_flags(self, rows, value):
+        raw, reference = self._chart_source_rows(rows)
+        if raw:
+            handled = super()._write_chart_flags(raw, value)
+            if handled:
+                self._write_sheet_flags(self.model, raw, value)
+                if (hasattr(self, "reference_model") and not self._independent_reference_rows()
+                        and len(self.reference_model.frame()) == len(self.model.frame())):
+                    self._write_sheet_flags(self.reference_model, raw, value)
+        if reference:
+            if (self._copy_from_wkb and not self._independent_reference_rows()):
+                super()._write_chart_flags(reference, value)
+            self._write_sheet_flags(self.reference_model, reference, value)
+
+    def _toggle_correlation_point(self, widget, row):
+        if self.refresh_timer.isActive() or getattr(self, "_source_refresh_pending", False):
+            return
+        self._chart_edits.uncheck({row}, plot=widget)
+
+    def set_workbook_plot_labels(self, options):
+        self.display_options.set_workbook_labels(options)
 
     def restore_linked_workspace(self, snapshot):
         """Restore plot choices with the already prepared Workbook classification."""
@@ -320,14 +694,15 @@ class CorrelationWindow(DataWorkspaceWindow):
                 (source, replacement, metric)
                 for source, key, metric in draw.get("cells", ())
                 for replacement in keys(source, key)))
-            page = ui.get("pages", {}).get("sequence_page", {})
-            boxes = []
-            for wafer, metric in page.get("boxes", ()):
-                if isinstance(wafer, (tuple, list)) and len(wafer) == 2:
-                    boxes.extend(((wafer[0], key), metric) for key in keys(*wafer))
-                else:
-                    boxes.append((wafer, metric))
-            page["boxes"] = list(dict.fromkeys(boxes))
+            for page_name in ("sequence_page", "wafer_statistics_page"):
+                page = ui.get("pages", {}).get(page_name, {})
+                boxes = []
+                for wafer, metric in page.get("boxes", ()):
+                    if isinstance(wafer, (tuple, list)) and len(wafer) == 2:
+                        boxes.extend(((wafer[0], key), metric) for key in keys(*wafer))
+                    else:
+                        boxes.append((wafer, metric))
+                page["boxes"] = list(dict.fromkeys(boxes))
         self.restore_workspace(snapshot)
 
     def _restore_reference_column_names(self, snapshot):
@@ -337,6 +712,12 @@ class CorrelationWindow(DataWorkspaceWindow):
         if selection.get("reference_column_names"):
             return
         current = self.reference_model.document_frame()
+        owner = getattr(self, "_managed_owner", None)
+        if current.empty and owner is not None:
+            reference = owner.reference_frame
+            raw = self.raw_model.document_frame()
+            if not reference.empty and len(reference) == len(raw):
+                current = _aligned_reference_frame(reference, raw)
         aliases = {mapping.name: mapping.reference_column for mapping in self._source_mappings
                    if mapping.name not in current.columns and mapping.reference_column in current.columns}
         stored = snapshot.frames.get("reference_data")
@@ -363,13 +744,13 @@ class CorrelationWindow(DataWorkspaceWindow):
         reference = selection.get("reference", {})
         if "metrics" in reference:
             reference["metrics"] = list(dict.fromkeys(aliases.get(name, name) for name in reference["metrics"]))
-        for field in ("correlation_draw", "trend_draw"):
+        for field in ("correlation_draw", "trend_draw", "wafer_stats_draw"):
             draw = selection.get(field, {})
             if "cells" in draw:
                 draw["cells"] = list(dict.fromkeys((source, key, metric(source, name))
                                                    for source, key, name in draw["cells"]))
         raw_columns = set(self.raw_model.document_frame().columns)
-        for field in ("correlation_page", "sequence_page"):
+        for field in ("correlation_page", "sequence_page", "wafer_statistics_page"):
             page = ui.get("pages", {}).get(field, {})
             if "boxes" in page:
                 page["boxes"] = [[wafer, metric(wafer[0], name)]
@@ -406,6 +787,8 @@ class CorrelationWindow(DataWorkspaceWindow):
         # between the two table loads is both wasteful and temporarily wrong.
         self._restoring_source_tables = True
         try:
+            if self.display_options is not None:
+                self.display_options.restore(snapshot.states.get('correlation_display',{}))
             super()._restore_workspace_tables(snapshot)
         finally:
             self._restoring_source_tables = False
@@ -438,7 +821,9 @@ class CorrelationWindow(DataWorkspaceWindow):
         return result
 
     def _grouped_trend_selection(self, selection):
-        if not self._match_groups or self._group_plan is None:
+        if self.display_options is not None and not self.display_options.enabled.isChecked():
+            return selection
+        if "available_cells" not in selection or not self._match_groups or self._group_plan is None:
             return selection
         plan = self._group_plan
         if plan.mark2_enabled:
@@ -450,7 +835,13 @@ class CorrelationWindow(DataWorkspaceWindow):
         if not plan.enabled and plan.state["trend_order"] == "groups":
             return selection
         grouped = {**selection, "wafers": [], "groups": {}, "labels": {},
-                   "group_labels": {}, "available_cells": set()}
+                   "group_labels": {}, "combined_labels": {}, "wafer_caption_keys": set(),
+                   "available_cells": set()}
+        combined = {}
+        for spec in plan.state["combined_groups"]:
+            for member in spec["members"]:
+                combined.setdefault(member, []).append(spec["name"])
+        show_wafer = set(plan.state["show_wafer_groups"])
         metrics_by_key = {}
         for old_key, metric in selection["available_cells"]:
             metrics_by_key.setdefault(old_key, []).append(metric)
@@ -471,6 +862,10 @@ class CorrelationWindow(DataWorkspaceWindow):
                     grouped["groups"][key] = rows
                     grouped["labels"][key] = f"{name} · {span['label']}"
                     grouped["group_labels"][key] = group_labels[span["group"]]
+                    if span["group"] in show_wafer:
+                        grouped["wafer_caption_keys"].add(key)
+                    if span["group"] in combined:
+                        grouped["combined_labels"][key] = "\n".join(combined[span["group"]])
                     source_keys[name].append(key)
                     for metric in metrics_by_key.get(old_key, ()):
                         grouped["available_cells"].add((key, metric))
@@ -528,8 +923,8 @@ class CorrelationWindow(DataWorkspaceWindow):
         heading = QHBoxLayout()
         heading.addWidget(help_title_label(
             "Reference table",
-            "Editable Reference values and identities. Value-only imports can "
-            "use identity fields from row-aligned Raw Data.",
+            "Paired Reference data from Wafer Alignment." if self.reference_sheet.read_only else
+            "Editable Reference values and identities. Value-only imports can use identity fields from row-aligned Raw Data.",
         ))
         heading.addStretch()
         for title, callback in (
@@ -538,6 +933,8 @@ class CorrelationWindow(DataWorkspaceWindow):
             ("Paste table", self.paste_reference_table),
             ("Export CSV", self.save_reference_csv),
         ):
+            if self.reference_sheet.read_only and title != "Export CSV":
+                continue
             control = QPushButton(title)
             control.setObjectName("primary" if title == "Open file" else "subtle")
             control.setFixedSize(104, 34)
@@ -545,7 +942,9 @@ class CorrelationWindow(DataWorkspaceWindow):
             heading.addWidget(control)
         card_layout.addLayout(heading)
         card_layout.addWidget(self.reference_sheet, 1)
-        self.reference_footer = QLabel("Ref Data", objectName="hint")
+        self.reference_footer = QLabel("0 rows × 0 columns", objectName="hint")
+        self.reference_footer.setAccessibleName('Reference table dimensions')
+        self.reference_footer.setMinimumHeight(22)
         card_layout.addWidget(self.reference_footer)
         return card
 
@@ -576,7 +975,7 @@ class CorrelationWindow(DataWorkspaceWindow):
             "Checked metadata headers form one Reference measurement identity.",
             self.reference_wafer_list,
         )
-        self.reference_group_picker = QPushButton(
+        self.reference_group_picker = WaferColumnButton(
             "Select grouping columns", objectName="groupPicker"
         )
         self.reference_group_menu = CheckMenu(self.reference_group_picker)
@@ -588,6 +987,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         )
         self.reference_group_checks = {}
         layout.addWidget(self.reference_group_picker)
+        self.reference_die_picker = self._add_die_picker(layout)
         layout.addWidget(self.reference_wafer_list, 1)
         self.reference_wafer_list.itemChanged.connect(self.update_plan)
         self.reference_wafer_count = label("No Wafers detected", "hint")
@@ -702,7 +1102,8 @@ class CorrelationWindow(DataWorkspaceWindow):
     def _populate_reference_choices(self):
         """Recognize Ref Data without borrowing Raw Data's selector widgets."""
         try:
-            frame = self.reference_model.frame()
+            frame = _reference_with_default_identity(
+                self.reference_model.frame(), _available_source_frame(self.raw_model))
         except ValueError:
             self.reference_measurements = []
             self.reference_wafer_list.clear()
@@ -713,11 +1114,15 @@ class CorrelationWindow(DataWorkspaceWindow):
         reset = self._reset_reference_selection
         select_new_identity = reset or not self.reference_measurements
         previous_wafers = set(self.selected(self.reference_wafer_list))
+        previous_selected_rows = {row for measurement in self.reference_measurements
+                                  if measurement.key in previous_wafers for row in measurement.rows}
         previous_metrics = set(self.selected(self.reference_parameter_list))
         previous_numeric = {self.reference_parameter_list.topLevelItem(index).data(0, Qt.ItemDataRole.UserRole)
                             for index in range(self.reference_parameter_list.topLevelItemCount())
                             if self.reference_parameter_list.topLevelItem(index).data(0, Qt.ItemDataRole.UserRole + 1)}
         previous_groups = self._reference_group_columns()
+        if not self._reference_follows_raw_die():
+            self._populate_die_picker(self.reference_die_picker, frame.columns)
         detected_wafer, counts, metrics = inspect_table(frame)
         # A newly pasted Wafer field gets useful defaults. An existing field's
         # explicit grouping choice (including none) remains authoritative even
@@ -774,8 +1179,8 @@ class CorrelationWindow(DataWorkspaceWindow):
             frame, primary, chosen_groups, use_die_seq=False
         ) if primary else []
         chosen_metrics = (
-            set(self.default_parameters(metrics))
-            if reset else previous_metrics | (set(self.default_parameters(metrics)) - previous_numeric)
+            set(self.default_reference_parameters(metrics))
+            if reset else previous_metrics | (set(self.default_reference_parameters(metrics)) - previous_numeric)
         )
         for tree in (self.reference_wafer_list, self.reference_parameter_list):
             tree.blockSignals(True)
@@ -793,7 +1198,8 @@ class CorrelationWindow(DataWorkspaceWindow):
             item.setCheckState(
                 0,
                 Qt.CheckState.Checked
-                if select_new_identity or measurement.key in previous_wafers
+                if (select_new_identity or measurement.key in previous_wafers
+                    or (measurement.rows and set(measurement.rows) <= previous_selected_rows))
                 else Qt.CheckState.Unchecked,
             )
             self.reference_wafer_list.addTopLevelItem(item)
@@ -850,6 +1256,11 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def default_parameters(self, metrics):
         """Correlation starts with all useful numeric columns selected."""
+        workbook_bias = set(self._frame.attrs.get("workbook_bias_columns", ()))
+        return [metric for metric in metrics
+                if metric not in workbook_bias and parameter_checked_by_default(metric)]
+
+    def default_reference_parameters(self, metrics):
         return [metric for metric in metrics if parameter_checked_by_default(metric)]
 
     def set_table(self, frame, source, **kwargs):
@@ -878,7 +1289,7 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def set_sources(self, reference, raw, mappings, mode="Preview", *, align_reference=True):
         """Load row-aligned WKB sources without merging their visible tables."""
-        self._source_mappings = tuple(mappings)
+        self._source_mappings = tuple(mappings) if mappings is not None else ()
         self._match_groups = None
         self._group_plan = None
         if align_reference:
@@ -902,10 +1313,8 @@ class CorrelationWindow(DataWorkspaceWindow):
                 self.source_path = f"{mode} Raw Data"
                 self.file_label.setText(self.source_path)
                 self.file_label.setToolTip(self.source_path)
-            self._set_checked_values(
-                self.parameter_list,
-                [mapping.raw_column for mapping in self._source_mappings],
-            )
+            if mappings is not None:
+                self._set_checked_values(self.parameter_list, [mapping.raw_column for mapping in self._source_mappings])
             if not reference_frame.fillna("").astype(str).equals(self.reference_model.document_frame()):
                 if not self.reference_model.update_headers(reference_frame):
                     self.reference_model.load(reference_frame)
@@ -960,19 +1369,19 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def set_second_axis_ratio(self, ratio, *, show_control=False):
         """Let the Match Workbook's Analysis menu drive the auto threshold."""
-        self.sequence_page.restore_axis_ratio(ratio)
         self.sequence_page.set_axis_ratio_control_visible(show_control)
+        self.sequence_page.restore_axis_ratio(ratio)
 
     def set_trend_axis_mode(self, mode, *, show_control=False):
         """Apply the Match Workbook's auto/dual/single axis policy."""
-        self.sequence_page.restore_axis_mode(mode)
         self.sequence_page.set_axis_ratio_control_visible(show_control)
+        self.sequence_page.restore_axis_mode(mode)
 
     def selection_state(self):
         """Return independent Ref/Raw choices plus both page draw states."""
         if not hasattr(self, "reference_wafer_list"):
             return super().selection_state()
-        return {
+        state = {
             "source_parameter_names": True,
             "reference_column_names": True,
             "reference": {
@@ -987,9 +1396,21 @@ class CorrelationWindow(DataWorkspaceWindow):
                 self.correlation_page
             ),
             "trend_draw": self._encoded_draw_state(self.sequence_page),
-            "trend_axis_ratio": self.sequence_page.axis_ratio_limit(),
-            "trend_axis_mode": self.sequence_page.axis_mode_value(),
+            "wafer_stats_draw": self._encoded_draw_state(self.wafer_statistics_page),
+            "mean_sigma_axis_ratio": self.wafer_statistics_page.axis_ratio_limit(),
+            "mean_sigma_axis_mode": self.wafer_statistics_page.axis_mode_value(),
+            "wafer_statistics_plot_type": self.wafer_statistics_page.plot_type,
+            "wafer_statistics_zoom_bar_y_axis": self.wafer_statistics_page.zoom_bar_y_axis,
+            "wafer_statistics_show_bar_values": self.wafer_statistics_page.show_bar_values.isChecked(),
+            "plot_decimal_places": self.plot_decimal_places.value(),
         }
+        if getattr(self, "_managed_owner", None) is None:
+            state.update(trend_axis_local=True, trend_axis_ratio=self.sequence_page.axis_ratio_limit(),
+                         trend_axis_mode=self.sequence_page.axis_mode_value())
+        for source, picker in (("reference", self.reference_die_picker), ("raw", self.die_picker)):
+            if picker.currentData() is not None:
+                state[source]["die_column"] = picker.currentData()
+        return state
 
     def _apply_selection_state(self, state):
         """Apply source choices without publishing a plan or drawing a page."""
@@ -1001,6 +1422,8 @@ class CorrelationWindow(DataWorkspaceWindow):
             return
         reference = state.get("reference", {})
         raw = state.get("raw", {})
+        self._restore_die_picker(self.reference_die_picker, reference.get("die_column"))
+        self._restore_die_picker(self.die_picker, raw.get("die_column"))
         self._set_checked_values(
             self.reference_wafer_list,
             reference.get("wafers", ()),
@@ -1027,15 +1450,27 @@ class CorrelationWindow(DataWorkspaceWindow):
         if "reference" not in state and "raw" not in state:
             super().restore_selection(state)
             return
+        self.set_wafer_statistics_plot_type(state.get("wafer_statistics_plot_type"), redraw=False)
+        self.set_wafer_statistics_zoom_bar_y_axis(
+            state.get("wafer_statistics_zoom_bar_y_axis") is True, redraw=False,
+        )
+        self.wafer_statistics_page.show_bar_values.setChecked(state.get("wafer_statistics_show_bar_values") is True)
         self._apply_selection_state(state)
         self.update_plan()
-        self.sequence_page.restore_axis_ratio(state.get("trend_axis_ratio"))
-        self.sequence_page.restore_axis_mode(state.get("trend_axis_mode", "auto"))
+        if state.get("trend_axis_local") or "trend_axis_mode" in state or "trend_axis_ratio" in state:
+            self._local_axis_policy_loaded = True
+            self.sequence_page.restore_axis_ratio(state.get("trend_axis_ratio"))
+            self.sequence_page.restore_axis_mode(state.get("trend_axis_mode", "auto"))
+        self.wafer_statistics_page.restore_axis_ratio(state.get("mean_sigma_axis_ratio", state.get("trend_axis_ratio")))
+        self.wafer_statistics_page.restore_axis_mode(state.get("mean_sigma_axis_mode", state.get("trend_axis_mode", "auto")))
+        decimals = state.get("plot_decimal_places", 3)
+        if type(decimals) is int and 0 <= decimals <= 10:
+            self.plot_decimal_places.setValue(decimals)
         # set_input queued automatic redraws of the old page choices. Saved
         # draw state supersedes them: Correlation processes Qt events while
         # fitting, which would otherwise run the Trend timer mid-restoration
         # and draw it again below with the actual saved boxes.
-        for page in (self.correlation_page, self.sequence_page):
+        for page in (self.correlation_page, self.sequence_page, self.wafer_statistics_page):
             page.input_refresh_timer.stop()
         # Earlier WKB draw states used match aliases for Raw parameters.
         legacy_raw_names = {} if state.get("source_parameter_names") else {
@@ -1046,6 +1481,9 @@ class CorrelationWindow(DataWorkspaceWindow):
         )
         self._restore_page_draw(self.sequence_page,
             self._decoded_draw_state(state.get("trend_draw"), legacy_raw_names)
+        )
+        self._restore_page_draw(self.wafer_statistics_page,
+            self._decoded_draw_state(state.get("wafer_stats_draw"), legacy_raw_names)
         )
 
     def closeEvent(self, event):
@@ -1066,15 +1504,43 @@ class CorrelationWindow(DataWorkspaceWindow):
         if hasattr(self, "sequence_page"):
             self.sequence_page.input_refresh_timer.stop()
             self.sequence_page.compare_timer.stop()
+        if hasattr(self, "wafer_statistics_page"):
+            self.wafer_statistics_page.input_refresh_timer.stop()
+            self.wafer_statistics_page.compare_timer.stop()
+
+    def _refresh_wafer_warning(self, reference=None, raw=None):
+        if reference is None:
+            reference = _available_source_frame(self.reference_model)
+        if raw is None:
+            raw = _available_source_frame(self.raw_model)
+        sources = "Ref and Raw"
+        if (self._copy_reference_from_wkb and self._copy_from_wkb
+                and self._workbook_wafer_check is not None and not reference.empty and not raw.empty):
+            sources = "Workbook Ref and Raw"
+            order_mismatch, difference = self._workbook_wafer_check
+        else:
+            order_mismatch, difference = compare_wafer_inputs(reference, raw)
+        warnings = []
+        if order_mismatch:
+            warnings.append(f"{sources} wafer order differs. Check the source tables before comparing.")
+        if difference:
+            warnings.append(f"{sources} wafer information differs. {difference}")
+        self.wafer_warning.setText("\n".join(warnings))
+        self.wafer_warning.setVisible(bool(warnings))
 
     def _rebuild_source_analysis(self):
-        reference = _available_source_frame(self.reference_model)
+        raw_analysis = self._measurement_frame(_available_source_frame(self.raw_model))
+        ref_input = _available_source_frame(self.reference_model)
+        self._refresh_wafer_warning(ref_input, raw_analysis)
+        # A value-only Ref may become row-aligned after ordinary grid edits.
+        # Derive its default identity from the current Raw for analysis only;
+        # recognizing must not reload the literal table or clear its Undo.
+        reference = _reference_with_default_identity(ref_input, raw_analysis)
         # Recognition and selector changes are read-only. Reloading this model
         # here used to overwrite edited identities and clear the undo history.
         if self.reference_model.literal_version is None:
             reference = reference.reset_index(drop=True).copy()
         # Parameter identity comes from its source tab, not the match alias.
-        raw_analysis = _available_source_frame(self.raw_model)
         if self.raw_model.literal_version is None:
             raw_analysis = raw_analysis.reset_index(drop=True).copy()
         source_column = SOURCE_COLUMN
@@ -1096,10 +1562,14 @@ class CorrelationWindow(DataWorkspaceWindow):
         )
         self._workbook_sources = tuple(source for source in (
             {"name": "Reference", "color": REFERENCE_COLOR,
-             "die_column": _first_column(reference, IDENTITY_COLUMNS[-1][1]),
+             "die_column": die_sequence_column(reference.columns),
+             "identity_columns": {aliases[0]: _first_column(reference, aliases)
+                                  for _target, aliases in IDENTITY_COLUMNS[:3]},
              "rows": tuple(range(split)), "keys": reference_keys},
             {"name": "Raw Data", "color": RAW_COLOR,
-             "die_column": _first_column(raw_analysis, IDENTITY_COLUMNS[-1][1]),
+             "die_column": die_sequence_column(raw_analysis.columns),
+             "identity_columns": {aliases[0]: _first_column(raw_analysis, aliases)
+                                  for _target, aliases in IDENTITY_COLUMNS[:3]},
              "rows": tuple(range(split, len(self._analysis_frame))),
              "keys": raw_keys},
         ) if source["rows"])
@@ -1118,6 +1588,7 @@ class CorrelationWindow(DataWorkspaceWindow):
                     len(reference) == len(self._frame) or explicit_identity)):
                 self._rebuild_source_analysis()
             else:
+                self._refresh_wafer_warning()
                 self._populate_reference_choices()
 
     def update_plan(self, *_args):
@@ -1127,12 +1598,10 @@ class CorrelationWindow(DataWorkspaceWindow):
         if self._restoring_source_tables or self._workbook_sources is True:
             return  # No provisional selection/plots between the two table loads.
         self._refresh_table_projection()
+        if hasattr(self, "reference_die_picker"):
+            self._sync_reference_die_picker()
         if not self._workbook_sources:
             super().update_plan()
-            if hasattr(self, "correlation_page"):
-                self.correlation_page.set_input(self._frame, self.selection)
-            if hasattr(self, "sequence_page"):
-                self.sequence_page.set_input(self._frame, self.selection)
             return
         reference_wafers = set(self.selected(self.reference_wafer_list))
         raw_wafers = set(self.selected(self.wafer_list))
@@ -1162,6 +1631,18 @@ class CorrelationWindow(DataWorkspaceWindow):
         ) or (
             source["name"] == "Raw Data" and selected_raw_keys and raw_metrics
         ))
+        chosen_dies = {"Reference": self.reference_die_picker.currentData(), "Raw Data": self.die_picker.currentData()}
+        raw_source = next((source for source in self._workbook_sources if source["name"] == "Raw Data"), None)
+        paired = self._reference_follows_raw_die() and raw_source is not None
+        plot_sources = []
+        for source in sources:
+            die_source = raw_source if paired and source["name"] == "Reference" else source
+            plot_sources.append({
+                **source,
+                "die_column": chosen_dies[die_source["name"]] or die_source["die_column"],
+                "die_rows": die_source["rows"],
+            })
+        sources = tuple(plot_sources)
         labels = {
             ("Reference", measurement.key):
             f"Reference · {measurement.label}"
@@ -1196,26 +1677,52 @@ class CorrelationWindow(DataWorkspaceWindow):
         allowed = self.participating_positions(raw)
         # Shared exclusions are row-aligned only when both tables have the
         # same extent. An empty Raw table must not exclude every Ref row.
-        reference_allowed = (allowed if len(raw) == split else
-                             self.participating_positions(reference))
+        reference_allowed = (allowed if len(raw) == split and
+                             (self._copy_from_wkb or not self._copy_reference_from_wkb) else
+                             self._table_participating_positions("reference", reference))
         self.selection["groups"] = {key: tuple(row for row in rows
             if (row in reference_allowed if key[0] == "Reference" else row - split in allowed))
             for key, rows in self.selection["groups"].items()}
         correlation_selection = self.selection
         owner = getattr(self, "_managed_owner", None)
-        if owner is not None and getattr(owner, "workbook_type", "type1") == "type2" and self._copy_from_wkb:
+        if (owner is not None and getattr(owner, "workbook_type", "type1") == "type2"
+                and self._copy_from_wkb and not owner.matching_keys.get("by_row")):
             from .id_matching import align_by_id
             aligned = align_by_id(owner.reference_frame, raw, owner.matching_keys)
             matched = {i for i, position in enumerate(aligned.reference_rows) if position is not None}
             correlation_selection = {**self.selection, "groups": {
                 key: tuple(row for row in rows if (row if key[0] == "Reference" else row-split) in matched)
                 for key, rows in self.selection["groups"].items()}}
-        self.correlation_page.set_input(self._analysis_frame, correlation_selection)
-        self.sequence_page.set_input(self._analysis_frame, self._grouped_trend_selection(self.selection))
+        self._publish_plot_inputs(self._analysis_frame, self.selection, correlation_selection)
         self.statusBar().showMessage(
             f"{len(wafers)} measurement sets selected    ·    "
             f"{len(metrics)} parameters selected"
         )
+
+    def _publish_plot_inputs(self, frame, selection, correlation_selection=None):
+        if not hasattr(self, "sequence_page"):
+            super()._publish_plot_inputs(frame, selection)
+            return
+        trend_selection = self._grouped_trend_selection(selection)
+        correlation_selection = selection if correlation_selection is None else correlation_selection
+        if self._point_edit_target is not None:
+            widget, _row, removed = self._point_edit_target
+            for page, updated in ((self.correlation_page, correlation_selection), (self.sequence_page, trend_selection)):
+                if widget in page.plot_widgets and page.ready and not page.background_render_pending:
+                    # Aligned Ref/Raw can both change from a single checkbox.
+                    before = set(chain.from_iterable(page.selection.get("groups", {}).values()))
+                    after = set(chain.from_iterable(updated.get("groups", {}).values()))
+                    rows = before - after if removed else after - before
+                    self.correlation_page.set_point_selection(correlation_selection)
+                    self.sequence_page.set_point_selection(trend_selection)
+                    self.wafer_statistics_page.set_point_selection(trend_selection)
+                    if not rows or page.repaint_points(widget, rows, removed):
+                        return
+                    break
+        self.correlation_page.set_input(frame, correlation_selection)
+        self.sequence_page.set_input(frame, trend_selection)
+        self.wafer_statistics_page.set_input(frame, trend_selection)
+        self._refresh_analysis_die_map()
 
 
 __all__ = ["CorrelationWindow", "RAW_COLOR", "REFERENCE_COLOR"]

@@ -9,6 +9,7 @@ from PyQt6.QtCore import QByteArray, QDataStream, QEvent, QIODevice, Qt, pyqtSig
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QMainWindow,
+    QMenu,
     QFrame,
     QScrollArea,
     QSizePolicy,
@@ -19,7 +20,29 @@ from PyQt6.QtWidgets import (
 )
 
 from .sme_spectra import M_COLS, ChannelKey, natural_key
+from .plotting.axis_range import ManualRangeAxis, PlotAxisRangeEditor
 from .plotting.curve import cache_curve_image
+from .plotting.selection import BoxDrag, add_selection_actions
+
+HIGHLIGHT_COLOR = '#FF3D00'
+TEST_FLAG_FALLBACK_COLOR = "#6b7280"
+TEST_FLAG_OTHER_COLORS = (
+    "#7c3aed", "#d97706", "#0891b2", "#db2777",
+    "#4d7c0f", "#2563eb", "#c026d3", "#65a30d",
+)
+
+
+def test_flag_color(value):
+    """Stable semantic colours for built-ins and distinct colours for new flags."""
+    value = int(value)
+    if value == 1:
+        return "#15803d"
+    if value == -1:
+        return "#dc2626"
+    if value == 0:
+        return TEST_FLAG_FALLBACK_COLOR
+    index = (abs(value) - 2 + (len(TEST_FLAG_OTHER_COLORS) // 2 if value < 0 else 0))
+    return TEST_FLAG_OTHER_COLORS[index % len(TEST_FLAG_OTHER_COLORS)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,15 +61,21 @@ class WaferChannelKey:
     pad: str = ""
     spectrum_key: str = ""
     sme_name: str = ""
+    category: str = ""
+    category_value: str = ""
 
     @property
     def sort_key(self):
-        return (natural_key(self.wafer), natural_key(self.lot), natural_key(self.pad),
+        return (natural_key(self.category), natural_key(self.category_value),
+                natural_key(self.wafer), natural_key(self.lot), natural_key(self.pad),
                 natural_key(self.sme_name), self.spectrum_key, *self.channel.sort_key)
 
     @property
     def legend_label(self):
         identity = self.sme_name or " · ".join(part for part in (self.wafer, self.lot, self.pad) if part)
+        if self.category:
+            category = {"folder": "Folder", "testflag": "TestFlag", "group": "Group"}.get(self.category, self.category)
+            identity = f"{category}: {self.category_value}"
         return f"{identity} · {self.channel.legend_label}"
 
 
@@ -55,6 +84,14 @@ class CurveGroup:
     key: ChannelKey | WaferChannelKey
     color: QColor
     segments: tuple[CurveSegment, ...]
+
+
+def highlight_pens(background=None):
+    """Persistent Highlight styling, independent of the channel palette."""
+    dark = background is not None and QColor(background).lightnessF() < .5
+    return (pg.mkPen('#e6edf3' if dark else '#ffffff', width=7.5,
+                     style=Qt.PenStyle.SolidLine),
+            pg.mkPen(HIGHLIGHT_COLOR, width=3.2, style=Qt.PenStyle.SolidLine))
 
 
 def _join_segments(segments, indices=None):
@@ -220,6 +257,42 @@ class _MulticolorViewportCurve(_ViewportCurve):
             self._native_curves = None
 
 
+class _HighlightViewportCurve(_ViewportCurve):
+    """One axis overlay: paint all halos, then all cores over shared geometry."""
+
+    def __init__(self, segments, background):
+        self.halo_pen, self.core_pen = highlight_pens(background)
+        self.preview_while_rendering = True
+        self._native_geometry = None
+        self._native_layers = ()
+        # The widest stroke controls bounds padding and viewport clipping.
+        super().__init__(segments, pen=self.halo_pen)
+
+    def cache_screen_image(self):
+        super().cache_screen_image()
+        self.screen_cache._prepare.start(0)
+
+    def raster_components(self):
+        components = []
+        for pen in (self.halo_pen, self.core_pen):
+            payload = QByteArray()
+            stream = QDataStream(payload, QIODevice.OpenModeFlag.WriteOnly)
+            stream << pen
+            components.append((self.xData, self.yData, bytes(payload)))
+        return components
+
+    def paint(self, painter, option, widget=None):
+        geometry = id(self.xData), id(self.yData)
+        if geometry != self._native_geometry:
+            self._native_geometry = geometry
+            self._native_layers = tuple(pg.PlotCurveItem(
+                x=self.xData, y=self.yData, pen=pen, connect='finite', antialias=True)
+                for pen in (self.halo_pen, self.core_pen))
+        for curve in self._native_layers:
+            curve.setExportMode(isinstance(self._exportOpts, dict), self._exportOpts)
+            curve.paint(painter, option, widget)
+
+
 class _ResetHandle(QSplitterHandle):
     def mouseDoubleClickEvent(self, event):
         splitter = self.splitter()
@@ -260,25 +333,58 @@ class ResizablePlotSplitter(QSplitter):
         return _ResetHandle(self.orientation(), self)
 
 
-class DecimalAxisItem(pg.AxisItem):
+class SpectrumViewMenu(QMenu):
+    """Keep checkable view choices open for successive changes."""
+
+    def mouseReleaseEvent(self, event):
+        action = self.actionAt(event.pos())
+        if (event.button() == Qt.MouseButton.LeftButton and action is not None
+                and action.isEnabled() and action.isCheckable()):
+            action.trigger()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        action = self.activeAction()
+        if (event.key() == Qt.Key.Key_Space and action is not None
+                and action.isEnabled() and action.isCheckable()):
+            action.trigger()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class DecimalAxisItem(ManualRangeAxis):
     """Use plain decimal/scientific labels instead of SI prefixes."""
 
-    def __init__(self, orientation, *, max_labels=None, parent=None):
+    def __init__(self, orientation, *, parent=None):
         super().__init__(orientation, parent=parent)
-        self.max_labels = max_labels
+        if orientation in ("left", "right"):
+            self.setStyle(textFillLimits=[])
 
     def tickStrings(self, values, scale, spacing):
-        labels = [f"{value * scale:.4g}" for value in values]
-        if self.max_labels is None or len(labels) <= self.max_labels:
-            return labels
-        keep = {
-            round(index * (len(labels) - 1) / (self.max_labels - 1))
-            for index in range(self.max_labels)
-        }
-        return [
-            label if index in keep else ""
-            for index, label in enumerate(labels)
-        ]
+        return [f"{value * scale:.4g}" for value in values]
+
+    def generateDrawSpecs(self, painter):
+        specs = super().generateDrawSpecs(painter)
+        if specs is None or self.orientation not in ("left", "right"):
+            return specs
+        axis, ticks, labels = specs
+        line_height = painter.fontMetrics().height() + 1
+        candidates = []
+        for label in labels:
+            rect, _, _ = label
+            margin = max(0, (line_height - rect.height()) / 2)
+            candidates.append((rect.top() - margin, rect.bottom() + margin, label))
+        # Earliest finishing labels leave the most room for later ones.
+        # The stable sort gives major ticks priority when edges coincide.
+        visible, bottom = [], float("-inf")
+        for top, end, label in sorted(candidates, key=lambda candidate: candidate[1]):
+            if top >= bottom:
+                visible.append(label)
+                bottom = end
+        return axis, ticks, visible
 
 
 class SpectrumPlotPanel(QWidget):
@@ -286,6 +392,7 @@ class SpectrumPlotPanel(QWidget):
 
     sigDoubleClicked = pyqtSignal(object)
     spectraSelected = pyqtSignal(object)
+    uncheckRequested = pyqtSignal()
     resizeRequested = pyqtSignal()
 
     def __init__(
@@ -313,27 +420,24 @@ class SpectrumPlotPanel(QWidget):
         self._highlight_items: list[pg.PlotCurveItem] = []
         self._group_items = {}
         self._highlight_groups = {}
+        self._emphasis_groups = {}
+        self._emphasis_items = []
+        self._secondary_emphasis = None
+        self._emphasized_keys = set()
         self._batch_slots = {}
         self._tight_x_range = None
         self._selected_keys: set[str] = set()
+        self._removed_spectra: set[str] = set()
+        self.data_point_edits = None
         self._navigation_click = False
         self._foreground = QColor("#2b2730")
         self._plot_background = QColor("#ffffff")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        max_labels = 4 if compact else None
-        axes = {
-            "left": DecimalAxisItem("left", max_labels=max_labels),
-            "bottom": DecimalAxisItem(
-                "bottom",
-            ),
-        }
+        axes = {"left": DecimalAxisItem("left"), "bottom": DecimalAxisItem("bottom")}
         if dual:
-            axes["right"] = DecimalAxisItem(
-                "right",
-                max_labels=4 if compact else None,
-            )
+            axes["right"] = DecimalAxisItem("right")
         self.plot = pg.PlotWidget(axisItems=axes)
         self.plot.setMinimumSize(0, 0)
         if compact:
@@ -351,13 +455,14 @@ class SpectrumPlotPanel(QWidget):
         )
         self.plot.getPlotItem().showButtons()
         self.plot.getPlotItem().setMenuEnabled(False, True)
-        self.plot.getPlotItem().vb.getMenu(None).viewAll.triggered.connect(self._auto_range_all)
+        self.plot.getPlotItem().vb.getMenu(None).viewAll.triggered.connect(self.view_all)
         self.plot.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.RectMode)
-        self.plot.getPlotItem().autoBtn.clicked.connect(self._auto_range_all)
+        self.plot.getPlotItem().autoBtn.clicked.connect(self.view_all)
         self.plot.showGrid(x=True, y=True, alpha=0.16)
         layout.addWidget(self.plot, 1)
         self.plot.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
         self.plot.viewport().installEventFilter(self)
+        self.plot.installEventFilter(self)
         if dual:
             self.secondary = pg.ViewBox()
             self.plot.scene().addItem(self.secondary)
@@ -368,11 +473,85 @@ class SpectrumPlotPanel(QWidget):
             self.secondary.setMouseEnabled(x=False, y=False)
             self.secondary.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.plot.getPlotItem().vb.sigResized.connect(self._sync_secondary)
+            self.secondary.sigStateChanged.connect(self._sync_secondary_emphasis)
             self._sync_secondary()
         else:
             self.secondary = None
+        BoxDrag(self.plot, self._box_view, self._select_spectra_box, self._zoom_spectra_box, select_click=False)
+        # Tick clicks take priority over the chart's point/floating-window gesture.
+        self.axis_range_editor = PlotAxisRangeEditor(self.plot)
+        menu = self.plot.getViewBox().getMenu(None)
+        actions = []
+
+        def populate():
+            for action in actions:
+                child = action.menu()
+                menu.removeAction(action)
+                (child if child is not None else action).deleteLater()
+            previous = set(menu.actions())
+            add_selection_actions(menu, lambda: self._selected_keys, lambda: self._removed_spectra,
+                                  self._remove_spectra, self._restore_spectra, set, self.data_point_edits,
+                                  include_flags=self.context_menu is None)
+            if self.context_menu is not None:
+                menu.addSeparator()
+                self.context_menu(menu=menu)
+            actions[:] = [action for action in menu.actions() if action not in previous]
+        menu.aboutToShow.connect(populate)
+
+    def _box_view(self, point):
+        view = self.plot.getViewBox()
+        return view if view.sceneBoundingRect().contains(self.plot.mapToScene(point)) else None
+
+    def _select_spectra_box(self, _view, rect, modifiers):
+        scene = self.plot.mapToScene(rect).boundingRect()
+        keys = set()
+        for view, groups in ((self.plot.getViewBox(), self.groups), (self.secondary, self.secondary_groups)):
+            if view is None:
+                continue
+            a, b = view.mapSceneToView(scene.topLeft()), view.mapSceneToView(scene.bottomRight())
+            left, right = sorted((a.x(), b.x()))
+            bottom, top = sorted((a.y(), b.y()))
+            for group in groups:
+                for segment in group.segments:
+                    if np.any((segment.x >= left) & (segment.x <= right) &
+                              (segment.y >= bottom) & (segment.y <= top)):
+                        keys.update(segment.spectrum_keys or (segment.spectrum_key,))
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            keys |= self._selected_keys
+        self.spectraSelected.emit(keys)
+
+    def _zoom_spectra_box(self, _view, rect):
+        from PyQt6.QtCore import QRectF
+
+        scene = self.plot.mapToScene(rect).boundingRect()
+        for view in (self.plot.getViewBox(), self.secondary):
+            if view is not None:
+                a, b = view.mapSceneToView(scene.topLeft()), view.mapSceneToView(scene.bottomRight())
+                view.setRange(rect=QRectF(a, b).normalized(), padding=0)
+
+    def _remove_spectra(self, keys):
+        self._removed_spectra.update(keys)
+        self.set_curves(self._all_groups, secondary=self._all_secondary_groups,
+                        selected_keys=self._selected_keys - keys, hidden_keys=self._hidden_keys)
+
+    def _restore_spectra(self):
+        self._removed_spectra.clear()
+        self.set_curves(self._all_groups, secondary=self._all_secondary_groups,
+                        selected_keys=self._selected_keys, hidden_keys=self._hidden_keys)
+
+    def _without_removed(self, groups):
+        if not self._removed_spectra:
+            return groups
+        return [CurveGroup(group.key, group.color, tuple(
+            segment for segment in group.segments
+            if not self._removed_spectra.intersection(segment.spectrum_keys or (segment.spectrum_key,))))
+                for group in groups]
 
     def eventFilter(self, watched, event):
+        if (watched in (self.plot,self.plot.viewport()) and event.type() == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_U and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            self.uncheckRequested.emit()
+            return True
         if (watched is self.plot.viewport() and event.type() == QEvent.Type.Resize
                 and any(item.xData is not None and len(item.xData) >= 2000
                         for item in (*self._curve_items, *self._highlight_items))):
@@ -392,16 +571,21 @@ class SpectrumPlotPanel(QWidget):
             and event.type() == QEvent.Type.MouseButtonDblClick
             and event.button() == Qt.MouseButton.LeftButton
         ):
-            self.sigDoubleClicked.emit(self)
+            keys = self._pick_spectra(self.plot.mapToScene(event.position().toPoint()))
+            if keys:
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    if self.data_point_edits is not None:
+                        self.data_point_edits.uncheck(keys)
+                else:
+                    self._remove_spectra(keys)
+            else:
+                self.sigDoubleClicked.emit(self)
             event.accept()
             return True
         return super().eventFilter(watched, event)
 
-    def _context_requested(self, position):
-        if self.context_menu is not None:
-            self.context_menu(self.plot.mapToGlobal(position))
-
-    def _auto_range_all(self, *_args):
+    def view_all(self):
+        self.axis_range_editor.clear_y_ticks()
         view = self.plot.getPlotItem().getViewBox()
         view.autoRange()
         view.enableAutoRange(axis="y", enable=True)
@@ -431,10 +615,10 @@ class SpectrumPlotPanel(QWidget):
 
     @property
     def render_pending(self):
-        return any(item.render_pending for item in (*self._curve_items, *self._highlight_items))
+        return any(item.render_pending for item in (*self._curve_items, *self._highlight_items, *self._emphasis_items))
 
     def cancel_rendering(self):
-        for item in (*self._curve_items, *self._highlight_items):
+        for item in (*self._curve_items, *self._highlight_items, *self._emphasis_items):
             if item.screen_cache is not None:
                 item.screen_cache.cancel()
 
@@ -448,10 +632,11 @@ class SpectrumPlotPanel(QWidget):
             axis = self.plot.getAxis(axis_name)
             axis.setPen(self._foreground)
             axis.setTextPen(self._foreground)
-        left_width = 32 if self.compact else 40
-        right_width = 6 if self.compact else 40
-        self.plot.getAxis("left").setWidth(left_width)
-        self.plot.getAxis("right").setWidth(right_width)
+        # Use a common margin within each layout so y tick text fits while
+        # the panel frames stay aligned across the splitter.
+        width = max(48, self.fontMetrics().horizontalAdvance("-0.123") + 8)
+        self.plot.getAxis("left").setWidth(width)
+        self.plot.getAxis("right").setWidth(6 if self.compact and self.secondary is None else width)
         self.plot.getAxis("top").setStyle(showValues=False)
         self.plot.getAxis("right").setStyle(
             showValues=self.secondary is not None,
@@ -464,7 +649,8 @@ class SpectrumPlotPanel(QWidget):
 
     @property
     def display_title(self):
-        suffix = {"original": "", "residual": " · Residual", "3sigma": " · 3σ"}[self._analysis_mode]
+        suffix = {"original": "", "residual": " · Residual",
+                  "average": " · Wafer Average", "3sigma": " · 3σ"}[self._analysis_mode]
         return self.title + suffix
 
     def set_analysis_mode(self, mode):
@@ -484,6 +670,17 @@ class SpectrumPlotPanel(QWidget):
             self.plot.getPlotItem().vb,
             self.secondary.XAxis,
         )
+        self._sync_secondary_emphasis()
+
+    def _sync_secondary_emphasis(self, *_):
+        foreground = self._secondary_emphasis
+        if foreground is None or self.secondary is None:
+            return
+        foreground.setGeometry(self.secondary.mapRectToItem(self.plot.getPlotItem(), self.secondary.rect()))
+        x_range, y_range = self.secondary.viewRange()
+        foreground.setRange(xRange=x_range, yRange=y_range, padding=0)
+        foreground.invertX(self.secondary.state['xInverted'])
+        foreground.invertY(self.secondary.state['yInverted'])
 
     def set_curves(
         self,
@@ -502,12 +699,13 @@ class SpectrumPlotPanel(QWidget):
         self._visible_groups()
         self._curve_items = self._sync_items(self._group_items)
         self._highlight_items = self._sync_items(self._highlight_groups, highlight=True)
+        self._emphasis_items = self._sync_items(self._emphasis_groups, emphasis=True)
         if fit_x:
             self._fit_x_range()
 
     def _visible_groups(self):
-        self.groups = [g for g in self._all_groups if g.key not in self._hidden_keys]
-        self.secondary_groups = [g for g in self._all_secondary_groups if g.key not in self._hidden_keys]
+        self.groups = [g for g in self._without_removed(self._all_groups) if g.key not in self._hidden_keys]
+        self.secondary_groups = [g for g in self._without_removed(self._all_secondary_groups) if g.key not in self._hidden_keys]
 
     def set_hidden_keys(self, keys):
         keys = set(keys)
@@ -519,16 +717,21 @@ class SpectrumPlotPanel(QWidget):
         self._visible_groups()
         self._curve_items = self._sync_items(self._group_items)
         self._highlight_items = self._sync_items(self._highlight_groups, highlight=True)
+        self._emphasis_items = self._sync_items(self._emphasis_groups, emphasis=True)
         if fit_x:
             self._fit_x_range()
 
-    def _sync_items(self, existing, *, highlight=False):
+    def _sync_items(self, existing, *, highlight=False, emphasis=False):
+        if emphasis:
+            return self._sync_emphasis_items(existing)
+        selected_keys = self._selected_keys
         desired = set()
         items = []
         for axis, view, groups in ((0, self.plot.getPlotItem(), self._all_groups),
                                    (1, self.secondary, self._all_secondary_groups)):
             if view is None:
                 continue
+            groups = self._without_removed(groups)
             if groups and (len(groups) > 32 or self._batch_slots.get(axis)):
                 slots = self._batch_slots.get(axis, {})
                 if any(g.key not in slots for g in groups):
@@ -546,7 +749,7 @@ class SpectrumPlotPanel(QWidget):
                         if group.key in self._hidden_keys:
                             continue
                         segments = tuple(s for s in group.segments if not highlight
-                                         or s.spectrum_key in self._selected_keys or s.spectrum_keys & self._selected_keys)
+                                         or s.spectrum_key in selected_keys or s.spectrum_keys & selected_keys)
                         if segments:
                             visible.append(CurveGroup(group.key, group.color, segments))
                     key = axis, ("batch", batch)
@@ -582,8 +785,8 @@ class SpectrumPlotPanel(QWidget):
                 continue
             for index, group in enumerate(groups):
                 segments = tuple(s for s in group.segments
-                                 if not highlight or s.spectrum_key in self._selected_keys
-                                 or s.spectrum_keys & self._selected_keys)
+                                 if not highlight or s.spectrum_key in selected_keys
+                                 or s.spectrum_keys & selected_keys)
                 if not segments:
                     continue
                 key = axis, group.key
@@ -609,6 +812,63 @@ class SpectrumPlotPanel(QWidget):
                 items.append(existing[key][1])
         for key in existing.keys() - desired:
             self._remove_curve(existing.pop(key)[1])
+        return items
+
+    def _sync_emphasis_items(self, existing):
+        items = []
+        desired = set()
+        for axis, view, groups in ((0, self.plot.getPlotItem(), self._all_groups),
+                                   (1, self.secondary, self._all_secondary_groups)):
+            if view is None:
+                continue
+            segments = tuple(segment for group in groups if group.key not in self._hidden_keys
+                             for segment in group.segments
+                             if segment.spectrum_key in self._emphasized_keys
+                             or segment.spectrum_keys & self._emphasized_keys)
+            if not segments:
+                continue
+            if axis == 1:
+                # A secondary ViewBox is behind the primary PlotItem as a
+                # whole: a high local curve z cannot cross that parent order.
+                # One foreground view shares its ranges and keeps all selected
+                # secondary curves above ordinary curves on either axis.
+                if self._secondary_emphasis is None:
+                    self._secondary_emphasis = pg.ViewBox(enableMouse=False, enableMenu=False)
+                    self._secondary_emphasis.setParentItem(self.plot.getPlotItem())
+                    self._secondary_emphasis.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                    self._secondary_emphasis.setAcceptHoverEvents(False)
+                    self._secondary_emphasis.setZValue(30)
+                self._sync_secondary_emphasis()
+                view = self._secondary_emphasis
+            background = self.plot.backgroundBrush().color()
+            signature = (background.rgba(), tuple(
+                (s.spectrum_key, *((a.__array_interface__['data'][0], a.shape, a.strides, a.dtype.str)
+                                   for a in (s.x, s.y))) for s in segments))
+            previous = existing.get(axis)
+            if previous is None or previous[0] != signature:
+                if previous is not None:
+                    self._remove_curve(previous[1])
+                item = _HighlightViewportCurve(segments, background)
+                view.addItem(item, ignoreBounds=True)
+                item.setZValue(30)
+                item.cache_screen_image()
+                item.screen_cache.image_item.setZValue(30)
+                existing[axis] = signature, item
+            desired.add(axis)
+            items.append(existing[axis][1])
+        for axis in existing.keys() - desired:
+            self._remove_curve(existing.pop(axis)[1])
+        if 1 not in desired and self._secondary_emphasis is not None:
+            self._secondary_emphasis.close()
+            self._secondary_emphasis.setParentItem(None)
+            scene = self._secondary_emphasis.scene()
+            if scene is not None:
+                scene.removeItem(self._secondary_emphasis)
+            self._secondary_emphasis.deleteLater()
+            self._secondary_emphasis = None
+        opacity = 128 / 255 if items else 1.0
+        for item in self._curve_items:
+            item.screen_cache.set_opacity(opacity)
         return items
 
     def _add_group(
@@ -637,10 +897,17 @@ class SpectrumPlotPanel(QWidget):
         self._selected_keys = set(keys)
         self._highlight_items = self._sync_items(self._highlight_groups, highlight=True)
 
+    def set_emphasized_keys(self, keys):
+        if set(keys) != self._emphasized_keys:
+            self._emphasized_keys = set(keys)
+            self._emphasis_items = self._sync_items(self._emphasis_groups, emphasis=True)
+
     def _remove_curve(self, item):
         if item.screen_cache is not None:
             item.screen_cache.dispose()
-        if self.secondary is not None and item.getViewBox() is self.secondary:
+        if self._secondary_emphasis is not None and item.getViewBox() is self._secondary_emphasis:
+            self._secondary_emphasis.removeItem(item)
+        elif self.secondary is not None and item.getViewBox() is self.secondary:
             self.secondary.removeItem(item)
         else:
             self.plot.getPlotItem().removeItem(item)
@@ -650,7 +917,14 @@ class SpectrumPlotPanel(QWidget):
         if (event.button() != Qt.MouseButton.LeftButton or event.double()
                 or event.isAccepted() or navigation_click):
             return
-        scene_position = event.scenePos()
+        keys = self._pick_spectra(event.scenePos())
+        if keys and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            keys ^= self._selected_keys
+        elif keys and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            keys |= self._selected_keys
+        self.spectraSelected.emit(keys)
+
+    def _pick_spectra(self, scene_position):
         primary = self.plot.getPlotItem().vb
         best = None
         views = [(primary, self.groups)]
@@ -677,12 +951,7 @@ class SpectrumPlotPanel(QWidget):
                     distance = float(np.min(np.hypot(ax + t * dx, ay + t * dy)))
                     if best is None or distance < best[0]:
                         best = distance, segment.spectrum_keys or frozenset((segment.spectrum_key,))
-        keys = set(best[1]) if best is not None and best[0] <= 7 else set()
-        if keys and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            keys ^= self._selected_keys
-        elif keys and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            keys |= self._selected_keys
-        self.spectraSelected.emit(keys)
+        return set(best[1]) if best is not None and best[0] <= 7 else set()
 
 
 class FloatingPlotWindow(QMainWindow):
@@ -702,6 +971,8 @@ class FloatingPlotWindow(QMainWindow):
             context_menu=source.context_menu,
         )
         self.setCentralWidget(self.panel)
+        self.panel.data_point_edits = source.data_point_edits
+        self.panel.uncheckRequested.connect(source.uncheckRequested.emit)
         self.panel.apply_theme(source.palette())
         self.sync_from(source)
         from .floating_editor import WindowPin
@@ -721,6 +992,7 @@ class FloatingPlotWindow(QMainWindow):
             selected_keys=source.selected_keys,
             hidden_keys=source._hidden_keys,
         )
+        self.panel.set_emphasized_keys(source._emphasized_keys)
 
     def closeEvent(self, event):
         self.panel.cancel_rendering()
@@ -751,8 +1023,8 @@ class MuellerPanel(QWidget):
         self.scroll_area.setWidget(self.plot_splitter)
         layout.addWidget(self.scroll_area)
         self.mij_plots = {
-            name: SpectrumPlotPanel(name, compact=True, context_menu=context_menu)
-            for name in M_COLS
+            name: SpectrumPlotPanel(f"M{index // 4 + 1}{index % 4 + 1}", compact=True, context_menu=context_menu)
+            for index, name in enumerate(M_COLS)
         }
         self.row_splitters = []
         for row in range(4):

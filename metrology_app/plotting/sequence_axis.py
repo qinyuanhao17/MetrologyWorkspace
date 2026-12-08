@@ -4,8 +4,24 @@ from math import ceil
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtGui import QFontMetricsF
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QPointF, QRectF
+from PyQt6.QtGui import QColor, QFontMetricsF, QPalette
+from PyQt6.QtWidgets import QApplication, QSpinBox
+
+
+class WaferWidthSpinBox(QSpinBox):
+    """Extra width per wafer in Qt logical pixels. Zero fits captions."""
+
+    MAXIMUM = 2000
+
+    def __init__(self):
+        super().__init__()
+        self.setRange(0, self.MAXIMUM)
+        self.setSpecialValueText("Auto")
+        self.setSuffix(" px")
+        self.setKeyboardTracking(False)
+        self.setAccessibleName("Extra width per Wafer")
+        self.setToolTip("Extra width per Wafer, added to the chart's fitted width. Auto fits the captions.")
 
 
 def elide_label(text, available, measure):
@@ -94,7 +110,7 @@ class WaferSpacing:
     other wafers. Normalize the display coordinates to the same full extent so
     Auto Range, saved views and linked comparison axes retain their bounds.
     """
-    def __init__(self, spans, limits, measure):
+    def __init__(self, spans, limits, measure, *, wafer_width=0):
         low, high = limits
         spans = [(max(low, start), min(high, end), label)
                  for start, end, label in spans if end > start and end > low and start < high]
@@ -102,13 +118,16 @@ class WaferSpacing:
         pixels = np.diff(self.source) * 2
         widths = {}
         for start, end, label in sorted(spans, key=lambda span: span[1] - span[0]):
-            for line in label.splitlines():
-                if line not in widths:
-                    widths[line] = measure(line)
-            needed = max((widths[line] for line in label.splitlines()), default=0) + 16
+            needed = wafer_width
+            if not needed:
+                lines = label.splitlines()
+                for line in lines:
+                    if line not in widths:
+                        widths[line] = measure(line)
+                needed = max((widths[line] for line in lines), default=0) + 16
             first, last = np.searchsorted(self.source, [start, end])
             allocated = pixels[first:last].sum()
-            if allocated < needed:
+            if wafer_width or allocated < needed:
                 pixels[first:last] *= needed / allocated
         total = pixels.sum()
         self.width = ceil(total)
@@ -163,17 +182,19 @@ def space_wafer_plot(plot, spacing):
             curve.setData(x=positions, y=curve.yData)
         curve._wafer_ordinals = (source, curve.xData)
     plot._wafer_spacing = spacing
-    for axis in (plot.getAxis("bottom"), getattr(plot, "_wafer_axis", None)):
+    for axis in (plot.getAxis("bottom"), getattr(plot, "_wafer_axis", None),
+                 getattr(plot, "_group_wafer_axis", None), getattr(plot, "_combined_caption_axis", None)):
         if isinstance(axis, (SpanLabelAxis, DieSequenceAxis)):
             axis.spacing = spacing
             axis.refresh()
-    boundaries = getattr(plot, "wafer_boundaries", None)
-    if boundaries is not None:
-        if not hasattr(boundaries, "_wafer_ordinals"):
-            boundaries._wafer_ordinals = boundaries.positions
-        boundaries.positions = tuple(spacing.forward(boundaries._wafer_ordinals) if spacing is not None
-                                     else boundaries._wafer_ordinals)
-        boundaries.update()
+    for name in ("group_boundaries", "wafer_boundaries"):
+        boundaries = getattr(plot, name, None)
+        if boundaries is not None:
+            if not hasattr(boundaries, "_wafer_ordinals"):
+                boundaries._wafer_ordinals = boundaries.positions
+            boundaries.positions = tuple(spacing.forward(boundaries._wafer_ordinals) if spacing is not None
+                                         else boundaries._wafer_ordinals)
+            boundaries.update()
     for line in getattr(plot, "_group_boundaries", ()):
         if not hasattr(line, "_wafer_ordinal"):
             line._wafer_ordinal = line.value()
@@ -188,13 +209,51 @@ def space_wafer_plot(plot, spacing):
         plot._refresh_group_axis()
 
 
-class SpanLabelAxis(pg.AxisItem):
+class GroupLabelAxis(pg.AxisItem):
+    """Solid boundaries extend through the separate group-label strip."""
+    def __init__(self, *, boundary_width=2):
+        super().__init__(orientation="bottom")
+        self.boundaries = []
+        self.boundary_width = boundary_width
+
+    def paint(self, painter, *args):
+        super().paint(painter, *args)
+        view = self.linkedView()
+        if view is None:
+            return
+        low, high = view.viewRange()[0]
+        for position in self.boundaries:
+            if low <= position <= high:
+                x = self.mapFromScene(view.mapViewToScene(QPointF(position, 0))).x()
+                if self.boundary_width == 2 and QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128:
+                    painter.setPen(pg.mkPen("#eeeeee", width=4))
+                    painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+                # Align in device pixels too: fractional Windows display scales
+                # otherwise give identical pens alternating one/two-pixel edges.
+                transform = painter.deviceTransform()
+                inverse, invertible = transform.inverted()
+                if not invertible:
+                    continue
+                device_x = transform.map(QPointF(x, 0)).x()
+                left = np.ceil(transform.map(QPointF(self.boundingRect().left(), 0)).x())
+                right = np.floor(transform.map(QPointF(self.boundingRect().right(), 0)).x()) - self.boundary_width
+                device_x = min(max(round(device_x - self.boundary_width / 2), left), right)
+                top = transform.map(QPointF(0, 0)).y()
+                bottom = transform.map(QPointF(0, self.height())).y()
+                painter.fillRect(QRectF(inverse.map(QPointF(device_x, top)),
+                                        inverse.map(QPointF(device_x + self.boundary_width, bottom))),
+                                 QColor("#000000" if self.boundary_width == 2 else "#929292"))
+
+
+class SpanLabelAxis(GroupLabelAxis):
     """Linked axis that restores full labels after resizing, zooming or panning."""
-    def __init__(self, spans, *, optional_fields=True, font=None, reserve_lines=0):
+    def __init__(self, spans, *, optional_fields=True, font=None, reserve_lines=0,
+                 show_boundaries=False):
         self.spans = list(spans)
         self.optional_fields = optional_fields
         self.reserve_lines = reserve_lines
-        super().__init__(orientation="bottom")
+        self.show_boundaries = show_boundaries
+        super().__init__()
         self.setStyle(tickLength=0, tickTextOffset=4,
                       tickFont=font or QApplication.font(), autoExpandTextSpace=False)
         self.setToolTip(" · ".join(label for _, _, label in self.spans))
@@ -221,6 +280,11 @@ class SpanLabelAxis(pg.AxisItem):
         metrics = QFontMetricsF(self.style.get("tickFont") or QApplication.font())
         spacing = getattr(self, "spacing", None)
         spans = spacing.spans(self.spans) if spacing is not None else self.spans
+        if self.show_boundaries:
+            boundaries = sorted({edge for start, end, _ in spans for edge in (start, end)})
+            if self.boundaries != boundaries:
+                self.boundaries = boundaries
+                self.update()
         ticks = span_label_ticks(spans, view.viewRange()[0],
                                  width, metrics.horizontalAdvance,
                                  optional_fields=self.optional_fields)

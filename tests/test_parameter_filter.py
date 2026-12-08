@@ -190,8 +190,10 @@ class ParameterFilterTests(unittest.TestCase):
         fits, errors = source_pairwise_linear_fits(frame, ["DP"], sources, groups, cells)
         self.assertEqual(fits, [])
         self.assertIn("fewer than 3", errors[0][-1])
-        with self.assertRaisesRegex(ValueError, "row-aligned"):
-            source_pairwise_linear_fits(frame, ["DP"], (sources[0], {**sources[1], "rows": (6, 7, 8)}), groups, cells)
+        fits, errors = source_pairwise_linear_fits(
+            frame, ["DP"], (sources[0], {**sources[1], "rows": (6, 7, 8)}), groups, cells)
+        self.assertEqual(fits, [])
+        self.assertEqual(errors, [])
 
     def test_pair_count_is_unordered_but_reference_and_raw_fits_remain_separate(self):
         window = CorrelationWindow()

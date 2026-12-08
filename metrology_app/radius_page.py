@@ -1,4 +1,5 @@
 """Signed-radius scatter plots using the selections from the Data tab."""
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
@@ -15,14 +16,16 @@ from PyQt6.QtWidgets import (
 
 from .appearance import configure_resolution_combo, resolution_settings, screen_render_scale
 from .array_plot import drawn_axes
-from .data import number
+from .data import combined_xy_unit, coordinate_columns, coordinates, number
 from .map_selector import MapSelector
 from .plot import infer_wafer_geometry, set_panel_title
 from .radius_graphics import RadiusGrid
+from .plotting.axis_range import edit_axis_range
 from .wafer_graphics import PAGE_ZOOM_PERCENTAGES, StaticMapView
 from .settings import get_settings
 from .plotting.identity_labels import measurement_caption
 
+RADIUS_PLOTS_PER_PAGE = 120
 
 def signed_radius(x, y):
     """R = sqrt(X² + Y²), mirrored to the negative side when X < 0."""
@@ -110,7 +113,7 @@ class RadiusPage(QWidget):
         self.page_size.setFixedWidth(58)
         self.page_size.setKeyboardTracking(False)
         self.page_size.setToolTip(
-            "Draw one page at a time; every metric of a wafer stays on its page.")
+            "Maximum wafers per page. Wide selections use fewer wafers per page to keep each wafer together.")
         self.page_size.valueChanged.connect(self._page_size_changed)
         appearance.addWidget(self.page_size)
         self.page_back = QPushButton("◀", objectName="subtle")
@@ -136,6 +139,7 @@ class RadiusPage(QWidget):
         self._figure = Figure(figsize=(8, 6), dpi=100, facecolor="white")
         self._canvas = None
         self.scroll = StaticMapView()
+        self.scroll.point_removal_handler = self.refresh_point_removal
         self.scene = self.scroll.scene()
         self.radius_grid = RadiusGrid()
         self.scene.addItem(self.radius_grid)
@@ -200,7 +204,7 @@ class RadiusPage(QWidget):
         rows, columns = self._shape
         axes = self._figure.subplots(rows, columns, squeeze=False)
         base = int(self.font_size.currentText())
-        for ax, source in zip(axes.flat, self.plot_sources):
+        for ax, source, panel in zip(axes.flat, self.plot_sources, self.radius_grid.panels):
             if source.get("skip"):
                 ax.set_axis_off()
                 continue
@@ -211,11 +215,13 @@ class RadiusPage(QWidget):
             ax.scatter(source["radius"], source["value"], s=16, alpha=.78,
                        color=source["color"], edgecolors="white", linewidths=.25)
             ax.axvline(0, color="#707070", linewidth=.7, zorder=0)
-            ax.set_xlim(-source["limit"], source["limit"])
+            ax.set_xlim(*panel.axis_limits("X"))
+            if "Y" in panel.manual_limits:
+                ax.set_ylim(*panel.axis_limits("Y"))
             set_panel_title(ax, source["metric"], source["label"].replace("\n", " · "), source["stats"], base)
             ax._identity_classification = source["label"]
             ax._wafer_title_details[0].set_text(
-                measurement_caption(source["label"], self.identity_labels).replace("\n", " · "))
+                measurement_caption(source["label"], self.identity_labels, source.get("caption_fields")).replace("\n", " · "))
             ax.set_xlabel(f'Signed radius ({source["unit"]})', fontsize=max(6, base-1))
             ax.set_ylabel(source["metric"], fontsize=max(6, base-1))
             ax.tick_params(direction="out", top=True, right=True, labelsize=max(5, base-2))
@@ -266,10 +272,27 @@ class RadiusPage(QWidget):
         combo.blockSignals(False)
 
     def set_input(self, frame, selection):
+        cells = selection.get("available_cells")
         signature = (id(frame), tuple(selection["wafers"]), tuple(selection["metrics"]), selection["wafer_column"],
                      tuple((key, tuple(selection["groups"].get(key, ()))) for key in selection["wafers"])
-                     if "groups" in selection else None)
+                     if "groups" in selection else None, cells)
         if signature == self.signature:
+            if (selection.get('labels') != self.selection.get('labels')
+                    or selection.get('caption_fields',{}) != self.selection.get('caption_fields',{})):
+                labels = selection.get('labels',{})
+                self.selection['labels'] = dict(labels)
+                self.selection['caption_fields'] = dict(selection.get('caption_fields',{}))
+                self.selector.set_labels(labels)
+                for source in self.plot_sources:
+                    if not source.get('skip'):
+                        source['label'] = labels.get(source.get('wafer'),source['label'])
+                        source['caption_fields'] = self.selection.get('caption_fields',{}).get(source.get('wafer'))
+                for panel in self.radius_grid.panels:
+                    if not panel.source.get('skip'):
+                        panel.source['label'] = labels.get(panel.source.get('wafer'),panel.source['label'])
+                        panel.source['caption_fields'] = self.selection.get('caption_fields',{}).get(panel.source.get('wafer'))
+                    panel.update()
+                self._export_dirty = True
             return
         # Only a data change may redraw by itself. Adding or removing wafers or
         # parameters rebuilds the box grid, so the engineer picks the boxes again
@@ -278,32 +301,33 @@ class RadiusPage(QWidget):
             tuple(selection["wafers"]) != tuple(self.selection.get("wafers", ()))
             or tuple(selection["metrics"]) != tuple(self.selection.get("metrics", ()))
             or selection["wafer_column"] != self.selection.get("wafer_column")
+            or cells != self.selection.get("available_cells")
         )
         changed_table = self.frame is not frame
         self.signature, self.frame, self.selection = signature, frame, selection.copy()
         if changed_table:
-            names = {"".join(c.lower() for c in name if c.isalnum()): name for name in frame}
             entries = [(name, name) for name in frame]
-            for combo, aliases in ((self.x_column, ("xmm", "fieldx", "x", "diex")),
-                                   (self.y_column, ("ymm", "fieldy", "y", "diey"))):
-                selected = next((names[a] for a in aliases if a in names), None)
+            for combo, selected in zip((self.x_column, self.y_column), coordinate_columns(frame.columns)):
                 self.populate(combo, entries, selected)
-        self.selector.set_array(selection["wafers"], selection["metrics"], selection.get("labels"))
-        self.invalidate()
-        if (self.has_drawn_once and not grid_changed
-                and not self.selector.pending_draw
-                and set(self.selector.selected_cells()) == set(self.drawn_cells)):
+        self.selector.set_array(selection["wafers"], selection["metrics"], selection.get("labels"), cells)
+        replay = (self.has_drawn_once and not grid_changed
+                  and not self.selector.pending_draw
+                  and set(self.selector.selected_cells()) == set(self.drawn_cells))
+        self.invalidate(preserve_plot=replay)
+        if replay:
             # Auto redraw only replays the last successful draw; a pending box
             # selection waits for the engineer to press Draw selected.
             self.queue_input_refresh()
 
-    def invalidate(self, *_):
-        self.ready = False
+    def invalidate(self, *_args, preserve_plot=False):
+        if not preserve_plot:
+            self.ready = False
         self.export_button.setEnabled(False)
         self.copy_button.setEnabled(False)
         self._export_dirty = True
         available = bool(self.selector.rowCount() and self.selector.columnCount())
-        self.stack.setCurrentWidget(self.selector_panel if available else self.empty)
+        if not preserve_plot:
+            self.stack.setCurrentWidget(self.selector_panel if available else self.empty)
         rows, columns = len(self.selection.get("wafers", [])), len(self.selection.get("metrics", []))
         count = len(self.selector.selected_cells())
         self.status.setText(
@@ -317,10 +341,11 @@ class RadiusPage(QWidget):
         self.page_index = 0
         self.invalidate()
 
-    def paginate_wafers(self, wafers):
+    def paginate_wafers(self, wafers, metrics=()):
         """One page at a time; a wafer always brings all its metrics along."""
         wafers = list(wafers)
-        size = max(1, self.page_size.value())
+        size = max(1, min(self.page_size.value(), RADIUS_PLOTS_PER_PAGE // max(1, len(metrics))))
+        self.page_label.setToolTip(f"Up to {size} wafers per page for this selection.")
         pages = max(1, (len(wafers) + size - 1) // size)
         self.page_index = min(max(0, self.page_index), pages - 1)
         start = self.page_index * size
@@ -360,9 +385,9 @@ class RadiusPage(QWidget):
     def _parts(self):
         wafers = self.selection.get("wafers", [])
         if "groups" in self.selection:
-            return {key: self.frame.iloc[list(self.selection["groups"][key])] for key in wafers}
+            return {key: np.asarray(self.selection["groups"][key], dtype=int) for key in wafers}
         ids = self.frame[self.selection["wafer_column"]].astype(str).str.strip()
-        return {key: self.frame[ids == key] for key in wafers}
+        return {key: np.flatnonzero(ids == key) for key in wafers}
 
     def draw_plot(self):
         self.pending_input_refresh = False
@@ -374,7 +399,7 @@ class RadiusPage(QWidget):
             if not wafers or not metrics:
                 raise ValueError("Select at least one measurement set and one parameter in Data.")
             x_name, y_name = self.x_column.currentData(), self.y_column.currentData()
-            if x_name == y_name:
+            if x_name == y_name and combined_xy_unit(x_name) is None:
                 raise ValueError("Choose different X and Y coordinate columns.")
             cells = self.selector.selected_cells()
             if not cells:
@@ -383,10 +408,8 @@ class RadiusPage(QWidget):
             # Only the rows and columns that hold a drawn box end up on the
             # canvas, so its size follows the number of drawn plots.
             wafers, metrics = drawn_axes(wafers, metrics, cells)
-            wafers, page_index, pages = self.paginate_wafers(wafers)
+            wafers, page_index, pages = self.paginate_wafers(wafers, metrics)
             self._update_page_controls(page_index, pages)
-            if len(wafers) * len(metrics) > 120:
-                raise ValueError("Select up to 120 radius plots per page.")
             columns, rows = len(metrics), len(wafers)
             base = int(self.font_size.currentText())
             colors = [f"C{index % 10}" for index in range(len(wafers))]
@@ -396,16 +419,15 @@ class RadiusPage(QWidget):
             names = {"".join(character.lower() for character in str(column) if character.isalnum()): column
                      for column in self.frame}
             die_column = next((names[name] for name in
-                               ("dieseq", "dieid", "diesequence", "diesequenceno") if name in names), None)
+                               ("dieseq", "dieid", "diesequence", "diesequenceno", "seq") if name in names), None)
             for color, wafer in zip(colors, wafers):
                 for metric in metrics:
                     if (wafer, metric) not in cells:
                         sources.append({"skip": True})
                         continue
                     drawn += 1
-                    part = parts[wafer]
-                    frame = pd.DataFrame({"x": number(part[x_name]), "y": number(part[y_name]),
-                                          "value": number(part[metric])})
+                    part = self.frame.iloc[parts[wafer]]
+                    frame = coordinates(part, x_name, y_name).assign(value=number(part[metric]), source_row=parts[wafer])
                     if die_column is not None:
                         frame["die"] = part[die_column].fillna("").astype(str).to_numpy()
                     data = frame.dropna(subset=["x", "y", "value"])
@@ -416,13 +438,16 @@ class RadiusPage(QWidget):
                     else:
                         limit = 1
                     stats = f"Min {data.value.min():.5g}   Max {data.value.max():.5g}   Mean {data.value.mean():.5g}"
-                    sources.append({"metric": metric, "label": labels.get(wafer, wafer),
+                    sources.append({"wafer":wafer,"metric": metric, "label": labels.get(wafer, wafer),
+                                    "caption_fields": self.selection.get("caption_fields",{}).get(wafer),
                                     "radius": radius, "value": data.value.to_numpy(float),
+                                    "source_rows": data.source_row.to_numpy(int),
                                     "die": data["die"].tolist() if "die" in data else [""] * len(data),
                                     "limit": limit, "unit": unit, "color": color, "stats": stats})
             width, height = columns * 460, rows * 420 + 30
             self.base_size = width, height
             self.plot_sources, self._shape = sources, (rows, columns)
+            self._source_baselines = deepcopy(sources)
             self._export_dirty = True
             self.radius_grid.set_result(sources, self._shape, base, self.identity_labels)
             self.ready = True
@@ -442,6 +467,34 @@ class RadiusPage(QWidget):
             self.export_button.setEnabled(False)
             self.copy_button.setEnabled(False)
             self.status.setText(str(error))
+
+    def refresh_point_removal(self, panel, removed_rows):
+        try:
+            index = self.radius_grid.panels.index(panel)
+        except ValueError:
+            return
+        if index >= len(self._source_baselines):
+            return
+        baseline = self._source_baselines[index]
+        if baseline.get("skip"):
+            return
+        removed = np.asarray(tuple(removed_rows), dtype=int)
+        keep = ~np.isin(np.asarray(baseline["source_rows"], dtype=int), removed)
+        updated = dict(baseline)
+        for key in ("radius", "value", "source_rows"):
+            updated[key] = np.asarray(baseline[key])[keep]
+        if "die" in baseline:
+            updated["die"] = [value for value, visible in zip(baseline["die"], keep) if visible]
+        values = updated["value"]
+        updated["stats"] = (
+            f"Min {values.min():.5g}   Max {values.max():.5g}   Mean {values.mean():.5g}"
+            if len(values) else "No valid samples"
+        )
+        if panel.update_source(updated):
+            panel.set_geometry(panel.box, panel.base, panel.identity_labels)
+            self.plot_sources[index] = updated
+            panel.refresh_point_visibility()
+            self._export_dirty = True
 
     def set_identity_labels(self, options):
         """Caption updates do not rebuild scatter points or alter box choices."""
@@ -541,6 +594,19 @@ class RadiusPage(QWidget):
         self.status.setText(f"Resolution: {self.resolution.currentText()} · PNG output {dpi} dpi.")
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.MouseButtonDblClick and self.ready
+                and event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            position = self.scroll.mapToScene(event.position().toPoint())
+            for panel in self.radius_grid.panels:
+                axis = panel.axis_at(panel.mapFromScene(position))
+                if axis is not None:
+                    limits = edit_axis_range(self, axis, panel.axis_limits(axis))
+                    if limits is not None:
+                        panel.set_axis_limits(axis, limits)
+                        self._export_dirty = True
+                    event.accept()
+                    return True
         if event.type() == QEvent.Type.Wheel and self.ready:
             delta = event.angleDelta()
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -587,9 +653,13 @@ class RadiusPage(QWidget):
         QApplication.clipboard().setImage(image)
         self.status.setText(f"Copied radius plot ({dpi} dpi) · {image.width()} × {image.height()} px")
 
-    def png_bytes(self):
+    def png_bytes(self, *, dpi=None):
         """Use the exact current Copy PNG figure and resolution for reports."""
         buffer = BytesIO()
-        dpi = resolution_settings(self.resolution)[1]
+        if dpi is None:
+            dpi = resolution_settings(self.resolution)[1]
+        else:
+            from .appearance import export_dpi, MAX_EXPORT_PIXELS
+            dpi = export_dpi(self.figure, dpi, MAX_EXPORT_PIXELS)
         self.figure.savefig(buffer, format="png", dpi=dpi, facecolor="white")
         return buffer.getvalue()

@@ -16,8 +16,9 @@ from PyQt6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, 
 
 from .metadata_locks import is_metadata_column
 from .map_style import MAP_STYLE_FIELDS
+from .workspace_frames import StoredFrame, frames_equal
 from .workspace_store import (EXTENSIONS, REQUIRED_FRAMES, WORKSPACE_LABELS, WorkspaceSnapshot, file_revision,
-                              json_text, load_workspace, same_file, save_workspace, workspace_path)
+                              json_text, load_workspace, same_file, save_workspace, validate_workspace, workspace_path)
 
 DOCUMENTS = weakref.WeakSet()
 
@@ -25,9 +26,14 @@ DOCUMENTS = weakref.WeakSet()
 def large_spectra_payload(snapshot=None, path=None):
     if path is not None and Path(path).is_file() and Path(path).stat().st_size > 8_000_000:
         return True
-    return snapshot is not None and any(
-        "samples" in frame and frame["samples"].map(lambda value: len(value) if isinstance(value, str) else 0).sum() > 8_000_000
-        for frame in snapshot.frames.values())
+    size = 0
+    for frame in snapshot.frames.values() if snapshot is not None else ():
+        if isinstance(frame, StoredFrame):
+            return True
+        size += int(frame.memory_usage(index=False, deep=True).sum())
+        if size > 8_000_000:
+            return True
+    return False
 
 
 def document_io(parent, action, label):
@@ -121,7 +127,7 @@ def pack_snapshot(container, name, snapshot):
     references = {}
     for key, frame in snapshot.frames.items():
         stored = next((existing for existing, saved in container.frames.items()
-                       if saved.equals(frame)), None)
+                       if frames_equal(saved, frame)), None)
         if stored is None:
             stored = f"__recovery__.{name}.{key}"
             container.frames[stored] = frame.copy(deep=True)
@@ -191,7 +197,8 @@ def legacy_match_recovery(live, baseline):
     return accepted, children
 
 
-PAGE_NAMES = ("plot_page", "radius_page", "correlation_page", "sequence_page", "dynamic_page", "dynamic_trend")
+PAGE_NAMES = ("plot_page", "radius_page", "correlation_page", "sequence_page",
+              "wafer_statistics_page", "dynamic_page", "dynamic_trend")
 CONTROL_NAMES = ("x_column", "y_column", "diameter", "color_map", "opacity", "labels", "points",
                  "contour", "point_outline", "fill_edge", "shared", "scale_bar", "font_size",
                  "resolution", "columns", "min_rsq", "page_size", "axis_ratio", "axis_mode", "zoom", "expand_wafer_ids",
@@ -358,7 +365,10 @@ def restore_analysis_state(window, state):
             page.refresh()
         if name == "plot_page":
             page.apply_overlay_visibility()
-    window.tabs.setCurrentIndex(min(max(0, int(state.get("tab", 0))), window.tabs.count() - 1))
+    tab = min(max(0, int(state.get("tab", 0))), window.tabs.count() - 1)
+    if tab == 4 and ("group_plots" in state or "group_plots" in selection):
+        tab = 3
+    window.tabs.setCurrentIndex(tab)
 
 
 def _comparison_json(state):
@@ -430,7 +440,7 @@ def _same_state(first, second):
 def same_snapshot(first, second):
     return (first.workspace_type == second.workspace_type
             and first.frames.keys() == second.frames.keys()
-            and all(frame.equals(second.frames[name]) for name, frame in first.frames.items())
+            and all(frames_equal(frame, second.frames[name]) for name, frame in first.frames.items())
             and _same_state(first.states, second.states))
 
 
@@ -587,7 +597,7 @@ class WkbDocument:
             path = chosen
         target = workspace_path(path, kind)
         if target.exists() and not same_file(target, self.path):
-            load_workspace(target, expected_type=kind)
+            validate_workspace(target, expected_type=kind)
             if QMessageBox.question(self.window, "Replace workspace", f"Replace {target}?",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -666,7 +676,7 @@ class WkbDocument:
         target = workspace_path(path, self.window.workspace_type)
         self.protect_target(target, copy=True)
         if target.exists():
-            load_workspace(target, expected_type=self.window.workspace_type)
+            validate_workspace(target, expected_type=self.window.workspace_type)
             if QMessageBox.question(self.window, "Replace standalone copy", f"Replace {target}?",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -933,7 +943,8 @@ class WkbDocument:
     @recovery_decision
     def recover(self, path, snapshot=None):
         self._cancel_recovery()
-        snapshot = snapshot or load_workspace(path, expected_type=self.window.workspace_type)
+        kind = self.window.workspace_type
+        snapshot = snapshot or load_workspace(path, expected_type=kind, defer_spectra=kind == "match_workbook")
         if "recovery" not in snapshot.states:
             raise ValueError("Select a recovery draft, or use Open to load a saved WKB.")
         info = snapshot.states.get("recovery", {})

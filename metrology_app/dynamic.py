@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from itertools import groupby
 import re
 
 import numpy as np
 import pandas as pd
 
+from .data import die_sequence_column
 
 _DYNAMIC_RUN = re.compile(r"(?:^|[\\/])dynamic[\\/]([^\\/]+)", re.IGNORECASE)
 
@@ -32,11 +34,25 @@ def _cycle_from_run_paths(frame, path_column):
 def _cycle_from_die_order(frame, die_column):
     if die_column not in frame:
         raise ValueError(f"Dynamic data requires a {die_column!r} column.")
+    die_keys = [
+        str(value).strip() if not pd.isna(value) else f"<missing:{position}>"
+        for position, value in enumerate(frame[die_column])
+    ]
+    block_cycles = []
+    completed_dies = set()
+    for die, block in groupby(die_keys):
+        if die in completed_dies:
+            break
+        completed_dies.add(die)
+        block_cycles.extend(number for number, _ in enumerate(block, start=1))
+    else:
+        # Each die occupies one block: align its nth observation with cycle n.
+        return pd.Series(block_cycles, index=frame.index, dtype=int)
+
     cycle = 1
     seen = set()
     result = []
-    for position, value in enumerate(frame[die_column]):
-        key = str(value).strip() if not pd.isna(value) else f"<missing:{position}>"
+    for key in die_keys:
         if key in seen:
             cycle += 1
             seen.clear()
@@ -67,6 +83,10 @@ def prepare_dynamic_frame(
         len(prepared.columns),
     )
     prepared = prepared.iloc[:, :separator].copy()
+    if die_column == "Die Seq" and die_column not in prepared:
+        die_column = die_sequence_column(prepared.columns) or die_column
+    if die_column not in prepared:
+        raise ValueError("Select a Die column in Wafers.")
     if cycle_column in prepared:
         prepared = prepared.drop(columns=[cycle_column])
     cycles = _cycle_from_run_paths(prepared, path_column)
@@ -94,6 +114,8 @@ def dynamic_pivot(
     cycle_column="Cycle",
 ):
     """Build Cycle × Die values and append per-die sample 3σ as the last row."""
+    if die_column == "Die Seq" and die_column not in frame:
+        die_column = die_sequence_column(frame.columns) or die_column
     required = (cycle_column, die_column, parameter)
     missing = [column for column in required if column not in frame]
     if missing:
@@ -165,7 +187,8 @@ def changed_dynamic_parameters(before, after, old_selection, selection):
             or not before.columns.equals(after.columns)
             or not before.index.equals(after.index)):
         return None
-    structural = [column for column in ("Cur SME File Path", "Die Seq", "Cycle")
+    die_column = selection.get("die_column") or die_sequence_column(after.columns)
+    structural = [column for column in ("Cur SME File Path", die_column, "Cycle")
                   if column in after]
     if not before[structural].equals(after[structural]):
         return None

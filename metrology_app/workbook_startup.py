@@ -11,10 +11,10 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .matching import MatchWorkbook
+from .matching import MATCH_TYPES, MatchWorkbook
 from .matching.analysis import _normalized_trend_axis_settings
 from .settings import apply_theme, recent_wkb_paths
-from .workspace_store import MATCH_FILTER, load_workspace
+from .workspace_store import MATCH_FILTER, load_workspace, workspace_kind
 from .workbook_type import WORKBOOK_TYPES, normalize_workbook_type
 
 
@@ -85,7 +85,7 @@ def analysis_settings(state=None, *, allow_empty_bias=False):
     primary = state.get("bias_mode", "absolute")
     if primary not in views and views:
         primary = views[0]
-    if (workbook_type == "type1" and match_type not in ("KLA", "NOVA", "TEM")) or result_mode not in ("preview", "final"):
+    if (workbook_type == "type1" and match_type not in MATCH_TYPES) or result_mode not in ("preview", "final"):
         raise ValueError("Choose a valid Match Type and Preview or Final.")
     if (not views and not allow_empty_bias) or len(set(views)) != len(views) or any(view not in ("absolute", "percent") for view in views):
         raise ValueError("Select Bias, Bias %, or both.")
@@ -156,8 +156,7 @@ class WorkbookStartupDialog(QDialog):
             if path.suffix.lower() not in (".mwkb", ".wkb", ".bak") or not path.is_file():
                 continue
             try:
-                snapshot = load_workspace(path)
-                if snapshot.workspace_type != "match_workbook" or "recovery" in snapshot.states:
+                if workspace_kind(path, allow_recovery=False) != "match_workbook":
                     continue
             except (OSError, ValueError):
                 continue
@@ -194,7 +193,7 @@ class WorkbookStartupDialog(QDialog):
             self.workbook_type.addItem(label, value)
         form.addRow("Workbook Type", self.workbook_type)
         self.match_type = QComboBox()
-        self.match_type.addItems(["KLA", "NOVA", "TEM"])
+        self.match_type.addItems(MATCH_TYPES)
         form.addRow("Match Type", self.match_type)
         self.match_type_label = form.labelForField(self.match_type)
         bias_row = QWidget()
@@ -259,7 +258,12 @@ class WorkbookStartupDialog(QDialog):
 
     def _read_workbook(self, path):
         try:
-            snapshot = load_workspace(path, expected_type="match_workbook")
+            from .workspace_document import document_io, large_spectra_payload
+
+            def read():
+                return load_workspace(path, expected_type="match_workbook", defer_spectra=True)
+
+            snapshot = document_io(self, read, "Opening Workbook…") if large_spectra_payload(path=path) else read()
             if "recovery" in snapshot.states:
                 raise ValueError("Use File > Recover Workbook Draft to open a recovery file.")
             if not snapshot.states["match"].get("draft"):

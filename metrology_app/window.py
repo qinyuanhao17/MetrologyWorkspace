@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import contextmanager
 from pathlib import Path
+from math import isfinite
 
 import pandas as pd
 from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, QSize, pyqtSignal
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtWidgets import QApplication
 
 from .data import inspect_table, read_table
+from .widgets import DieColumnComboBox, WaferColumnButton
 from .diagnostics import get_logger
 from .sheet import (
     DuplicateHeaderBanner, SheetModel, SheetView, clipboard_rows, column_letter, table_size_text,
@@ -67,9 +69,13 @@ class ChoiceTree(QTreeWidget):
             item.setSizeHint(0, QSize(0, metrics.lineSpacing() * lines + 12))
 
     def mousePressEvent(self, event):
-        self._pressed_item = self.itemAt(event.position().toPoint()) if event.button() == Qt.MouseButton.LeftButton else None
+        left = event.button() == Qt.MouseButton.LeftButton
+        self._pressed_item = self.itemAt(event.position().toPoint()) if left else None
         self._pressed_state = self._pressed_item.checkState(0) if self._pressed_item else None
         super().mousePressEvent(event)
+        if left and self._pressed_item is None:
+            self.clearSelection()
+            self.setCurrentItem(None)
 
     def mouseReleaseEvent(self, event):
         item = self.itemAt(event.position().toPoint())
@@ -109,6 +115,47 @@ class CheckMenu(QMenu):
             super().mouseReleaseEvent(event)
 
 
+class WaferSelectionPanel(QFrame):
+    def __init__(self, *, include_die=False):
+        super().__init__(objectName="panel")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        heading = QHBoxLayout()
+        heading.addWidget(help_title_label("Wafers", "Checked metadata headers form one measurement identity."))
+        heading.addStretch()
+        self.all_button = QPushButton("All", objectName="link")
+        self.none_button = QPushButton("None", objectName="link")
+        heading.addWidget(self.all_button)
+        heading.addWidget(self.none_button)
+        layout.addLayout(heading)
+        self.group_picker = WaferColumnButton("Select grouping columns", objectName="groupPicker")
+        self.group_menu = CheckMenu(self.group_picker)
+        self.group_picker.setMenu(self.group_menu)
+        self.group_menu.aboutToShow.connect(lambda: self.group_menu.setMinimumWidth(self.group_picker.width()))
+        layout.addWidget(self.group_picker)
+        if include_die:
+            self.die_picker = DieColumnComboBox()
+            layout.addWidget(self.die_picker)
+        record_row = QHBoxLayout()
+        record_row.addWidget(label("Records >", "muted"))
+        self.min_records = QSpinBox()
+        self.min_records.setRange(0, 1_000_000)
+        self.min_records.setToolTip(
+            "Measurement sets at or below this count are hidden and unchecked. 0 disables the filter."
+        )
+        record_row.addWidget(self.min_records)
+        record_row.addStretch(1)
+        layout.addLayout(record_row)
+        self.wafer_list = choices(["Wafer ID", "Records"])
+        self.wafer_list.setUniformRowHeights(False)
+        self.wafer_list.setHeaderHidden(True)
+        self.wafer_list.setMinimumHeight(170)
+        layout.addWidget(self.wafer_list, 1)
+        self.wafer_count = label("No Wafers detected", "hint")
+        layout.addWidget(self.wafer_count)
+
+
 class MainWindow(QMainWindow):
     selection_changed = pyqtSignal(dict)
     include_fit_quality = True
@@ -132,6 +179,10 @@ class MainWindow(QMainWindow):
         self._input_draw_pending = {}
         self._managed_close_handler = None
         self._local_selection_excluded = set()
+        from .plotting.selection import DataPointEdits
+        self._chart_edits = DataPointEdits(self._change_chart_checks, self._set_chart_flags,
+                                           self._chart_records, flag_values=self._test_flag_values)
+        self._point_edit_target = None
         self._local_view = {"filters": [], "row_bools": [], "group_bools": [], "show": "all",
                             "search": "", "hide_excluded": False}
         self._workbook_selection_applies = True
@@ -147,19 +198,34 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.build_data_page(), "1. Data")
         self.plot_page = PlotPage()
         self.plot_page.document_scoped = True
+        self.plot_page.scroll.data_point_edits = self._chart_edits
+        self._chart_edits.add_preview_listener(self.plot_page.scroll)
+        self.plot_page.scroll.add_point_edit_menu()
+        self.plot_page.scroll.point_removal_handler = self._refresh_map_after_point_removal
         self.plot_page.draw_state_changed.connect(
             lambda _state: self.selection_changed.emit(self.selection_state())
         )
         self.tabs.addTab(self.plot_page, "2. Wafer Maps")
         self.radius_page = RadiusPage()
+        self.radius_page.scroll.data_point_edits = self._chart_edits
+        self._chart_edits.add_preview_listener(self.radius_page.scroll)
+        self.radius_page.scroll.add_point_edit_menu()
         self.radius_page.draw_state_changed.connect(
             lambda _state: self.selection_changed.emit(self.selection_state())
         )
         self.tabs.addTab(self.radius_page, "3. Radius Plot")
         self.tabs.currentChanged.connect(self.change_tab)
+        self._analysis_die_map = None
+        if self.workspace_type in ("wafer_map", "correlation_trend") and not getattr(self, "derived_table", False):
+            self.tabs.tabBar().setObjectName("analysisToolTabBar")
+            self.die_map_button = QPushButton("Die Map")
+            self.die_map_button.clicked.connect(self.open_analysis_die_map)
+            self.tabs.setCornerWidget(self.die_map_button, Qt.Corner.TopRightCorner)
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
         self.model.changed.connect(self.refresh_timer.start)
+        self.model.changed.connect(self.plot_page.scroll.clear_point_edits)
+        self.model.changed.connect(self.radius_page.scroll.clear_point_edits)
         self.model.changed.connect(self._refresh_table_sizes)
         self.model.undo.cleanChanged.connect(self.update_dirty)
         self.sheet.selectionModel().currentChanged.connect(self.current_cell)
@@ -217,6 +283,10 @@ class MainWindow(QMainWindow):
         self.export_matplotlib_action.triggered.connect(self.export_matplotlib_dialog)
         self.ownership_label = QLabel()
         self.statusBar().addPermanentWidget(self.ownership_label)
+        if self.workspace_type == 'wafer_map':
+            from .correlation_options import CorrelationOptions
+            self.display_options = CorrelationOptions(self)
+            self.document.mark_clean()
         self.document.refresh_identity()
 
     @property
@@ -237,22 +307,24 @@ class MainWindow(QMainWindow):
         return self.export_excel(target, native=False)
 
     def export_excel_dialog(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Excel", "analysis.xlsx", "Excel Workbook (*.xlsx)")
+        from .export_job import default_export_path, start_export
+        default = default_export_path(self, 'analysis.xlsx')
+        path, _ = QFileDialog.getSaveFileName(self, "Export Excel", default, "Excel Workbook (*.xlsx)")
         if path:
             try:
                 from .analysis_export import capture_window
-                from .export_job import start_export
-                start_export(self, path, lambda: capture_window(self))
+                start_export(self, path, lambda **options: capture_window(self, **options))
             except Exception as error:
                 QMessageBox.warning(self, "Cannot export Excel", str(error))
 
     def export_matplotlib_dialog(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", "analysis-matplotlib.xlsx", "Excel Workbook (*.xlsx)")
+        from .export_job import default_export_path, start_export
+        default = default_export_path(self, 'analysis-matplotlib.xlsx')
+        path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)")
         if path:
             try:
                 from .analysis_export import capture_window
-                from .export_job import start_export
-                start_export(self, path, lambda: capture_window(self), native=False)
+                start_export(self, path, lambda **options: capture_window(self, **options), native=False)
             except Exception as error:
                 QMessageBox.warning(self, "Cannot export Matplotlib", str(error))
 
@@ -270,8 +342,10 @@ class MainWindow(QMainWindow):
         """Consume or detach read-only state views immediately on the GUI thread."""
         frames = self._workspace_source_frames(readonly=readonly)
         states = {"ui": analysis_state(self)}
+        if self.workspace_type == 'wafer_map' and getattr(self,'display_options',None) is not None:
+            states['wafer_groups'] = self.display_options.snapshot(readonly=readonly)
         if getattr(self, "_participation_excluded", None):
-            states["workbook_participation"] = sorted(self._participation_excluded)
+            states["workbook_participation"] = {"excluded": sorted(self._participation_excluded)}
         states["data_selection"] = {
             "excluded": sorted(getattr(self, "_local_selection_excluded", set())),
             "follow_workbook": bool(getattr(self, "_workbook_selection_applies", True)),
@@ -284,7 +358,10 @@ class MainWindow(QMainWindow):
     def restore_workspace(self, snapshot):
         if snapshot.workspace_type != self.workspace_type:
             raise ValueError("This WKB belongs to a different tool.")
+        self._chart_edits.reset()
         excluded = snapshot.states.get("workbook_participation", [])
+        if isinstance(excluded, dict):
+            excluded = excluded.get("excluded", [])
         if not isinstance(excluded, list) or any(not isinstance(key, str) for key in excluded):
             raise ValueError("Invalid Workbook participation state.")
         self._participation_excluded = set(excluded)
@@ -326,6 +403,8 @@ class MainWindow(QMainWindow):
             # WKB already contains the editable sheet, including invalid drafts.
             # Do not run import-time Dynamic inference over saved measurements.
             MainWindow.set_table(self, frame, "WKB workspace")
+            if self.workspace_type == 'wafer_map' and getattr(self,'display_options',None) is not None:
+                self.display_options.restore(snapshot.states.get('wafer_groups',{}))
 
     @recovery_decision
     def load_workspace(self, path):
@@ -450,6 +529,10 @@ class MainWindow(QMainWindow):
             # Full data scope. Binding ownership must not replace that choice.
             self._workbook_selection_applies = copy_default and selection_applies
             self.set_copy_from_wkb(copy_default)
+            if hasattr(self, "display_options"):
+                self.display_options.set_workbook_data_copied(
+                    self.display_options.workbook_data_copied()
+                )
         self.document.refresh_identity()
 
     def _update_workbook_data_action(self, *_):
@@ -468,7 +551,8 @@ class MainWindow(QMainWindow):
 
     def _update_workbook_selection_actions(self, available):
         has_copy = hasattr(self, "copy_from_wkb_action")
-        enabled = available and (self.workspace_type == "wafer_map" or not has_copy or self._copy_from_wkb)
+        enabled = available and (self.workspace_type == "wafer_map" or not has_copy or self._copy_from_wkb
+                                 or getattr(self, "_copy_reference_from_wkb", False))
         for action in (self.workbook_selection_action, self.full_data_action):
             action.setVisible(bool(getattr(self, "_managed_owner", None)) if has_copy else available)
             action.setEnabled(enabled)
@@ -496,6 +580,10 @@ class MainWindow(QMainWindow):
             populated = any(not frame.empty for frame in self.workspace_snapshot().frames.values())
             if not owner.reset_child_to_workbook(self, confirm=populated):
                 self.set_copy_from_wkb(False)
+            elif hasattr(self, "display_options"):
+                self.display_options.set_workbook_data_copied(
+                    self.display_options.workbook_data_copied()
+                )
             return
         with self.input_update():
             if hasattr(self, "reference_model"):
@@ -509,6 +597,8 @@ class MainWindow(QMainWindow):
                 self.set_table(pd.DataFrame(), "Manual input")
         self._workbook_selection_applies = False
         self.set_copy_from_wkb(False)
+        if hasattr(self, "display_options"):
+            self.display_options.set_workbook_data_copied(False)
         self._use_workbook_data = False
         self._independent_data = True
         self.document.refresh_identity()
@@ -570,7 +660,10 @@ class MainWindow(QMainWindow):
 
     def set_parameter_cards(self, cards):
         """Offer the Match Workbook's parameter Cards as a Data-tab option."""
-        self.parameter_cards = dict(cards or {})
+        # An insufficient selected subset has no fitted Card. Keep its source
+        # measurements available without applying or persisting NaN coefficients.
+        self.parameter_cards = {name: card for name, card in (cards or {}).items()
+                                if all(isfinite(value) for value in card)}
         check = getattr(self, "card_check", None)
         if check is None:
             return
@@ -601,6 +694,7 @@ class MainWindow(QMainWindow):
         self.recognize()
 
     def build_sheet_card(self):
+        derived = getattr(self, "derived_table", False)
         card = QFrame(objectName="sheetCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(16, 15, 16, 12)
@@ -608,7 +702,7 @@ class MainWindow(QMainWindow):
         heading = QHBoxLayout()
         heading.addWidget(help_title_label(
             "Measurement table",
-            "Row 1 = headers · Ctrl+V pastes cells.",
+            "Row 1 = headers." if derived else "Row 1 = headers · Ctrl+V pastes cells.",
         ))
         heading.addStretch()
         for title, handler, shortcut in (
@@ -617,10 +711,11 @@ class MainWindow(QMainWindow):
             ("Paste table", self.paste_table, "Ctrl+Shift+V"),
             ("Export CSV", self.save_table, ""),
         ):
-            control = button(title, handler, "primary" if title == "Open file" else "subtle")
-            control.setFixedSize(104, 34)
-            control.setToolTip(shortcut)
-            heading.addWidget(control)
+            if not derived or title == "Export CSV":
+                control = button(title, handler, "primary" if title == "Open file" else "subtle")
+                control.setFixedSize(104, 34)
+                control.setToolTip(shortcut)
+                heading.addWidget(control)
             action = QAction(title, self)
             action.setShortcut(QKeySequence(shortcut))
             if title == "Open file":
@@ -638,6 +733,7 @@ class MainWindow(QMainWindow):
         self.address.setFixedWidth(62)
         self.address.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.formula = QLineEdit()
+        self.formula.setReadOnly(derived)
         self.formula.setPlaceholderText("")
         self.formula.editingFinished.connect(self.edit_formula)
         formula.addWidget(self.address)
@@ -650,8 +746,11 @@ class MainWindow(QMainWindow):
         self.redo_button.setEnabled(False)
         formula.addWidget(self.undo_button)
         formula.addWidget(self.redo_button)
+        self.undo_button.setHidden(derived)
+        self.redo_button.setHidden(derived)
         layout.addLayout(formula)
-        self.sheet = SheetView(self.model, metadata_locks=self.workspace_type == "wafer_map")
+        self.sheet = SheetView(self.model, read_only=derived,
+                               metadata_locks=not derived and self.workspace_type == "wafer_map")
         self.sheet.table_pasted.connect(self.mark_table_pasted)
         layout.addWidget(self.sheet, 1)
         footer = QHBoxLayout()
@@ -678,37 +777,40 @@ class MainWindow(QMainWindow):
         layout.addLayout(heading)
 
     def build_wafer_card(self):
-        card = QFrame(objectName="panel")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 16, 18, 14)
-        layout.setSpacing(10)
-        self.wafer_list = choices(["Wafer ID", "Records"])
-        self.wafer_list.setUniformRowHeights(False)
-        self.wafer_list.setHeaderHidden(True)
-        self.wafer_list.setMinimumHeight(170)
-        self.card_header(layout, "Wafers", "Checked metadata headers form one measurement identity.", self.wafer_list)
-        self.group_picker = QPushButton("Select grouping columns", objectName="groupPicker")
-        self.group_menu = CheckMenu(self.group_picker)
-        self.group_picker.setMenu(self.group_menu)
-        self.group_menu.aboutToShow.connect(lambda: self.group_menu.setMinimumWidth(self.group_picker.width()))
+        include_die = self.workspace_type in ("dynamic", "correlation_trend")
+        card = WaferSelectionPanel(include_die=include_die)
+        self.group_picker, self.group_menu = card.group_picker, card.group_menu
+        self.wafer_list, self.wafer_count = card.wafer_list, card.wafer_count
+        self.min_records = card.min_records
         self.group_checks = {}
-        layout.addWidget(self.group_picker)
-        record_row = QHBoxLayout()
-        record_row.addWidget(label("Records >", "muted"))
-        self.min_records = QSpinBox()
-        self.min_records.setRange(0, 1_000_000)
-        self.min_records.setToolTip(
-            "Only measurement sets with more records than this stay usable; "
-            "smaller sets are hidden and unchecked. 0 disables the filter.")
+        card.all_button.clicked.connect(lambda: self.check_all(self.wafer_list, True))
+        card.none_button.clicked.connect(lambda: self.check_all(self.wafer_list, False))
         self.min_records.valueChanged.connect(self.apply_record_filter)
-        record_row.addWidget(self.min_records)
-        record_row.addStretch(1)
-        layout.addLayout(record_row)
-        layout.addWidget(self.wafer_list, 1)
         self.wafer_list.itemChanged.connect(self.update_plan)
-        self.wafer_count = label("No Wafers detected", "hint")
-        layout.addWidget(self.wafer_count)
+        if include_die:
+            self.die_picker = card.die_picker
+            self.die_picker.currentIndexChanged.connect(self._die_picker_changed)
         return card
+
+    def _add_die_picker(self, layout):
+        picker = DieColumnComboBox()
+        layout.addWidget(picker)
+        picker.currentIndexChanged.connect(self._die_picker_changed)
+        return picker
+
+    def _die_picker_changed(self):
+        self.update_plan()
+        if hasattr(self, "document"):
+            self.document.identity_timer.start()
+
+    @staticmethod
+    def _populate_die_picker(picker, columns):
+        picker.set_columns(columns)
+
+    @staticmethod
+    def _restore_die_picker(picker, column):
+        with QSignalBlocker(picker):
+            picker.setCurrentIndex(max(0, picker.findData(column)))
 
     def build_parameter_card(self):
         card = QFrame(objectName="panel")
@@ -764,13 +866,16 @@ class MainWindow(QMainWindow):
 
     def selection_state(self):
         """Return the user choices that remain meaningful across table reloads."""
-        return {
+        state = {
             "wafers": tuple(self.selected(self.wafer_list)),
             "metrics": tuple(self.selected(self.parameter_list)),
             "map_draw": self.plot_page.draw_state(),
             "radius_draw": self.radius_page.draw_state(),
             "min_records": int(self.min_records.value()) if hasattr(self, "min_records") else 0,
         }
+        if hasattr(self, "die_picker") and self.die_picker.currentData() is not None:
+            state["die_column"] = self.die_picker.currentData()
+        return state
 
     @staticmethod
     def _set_checked_values(tree, values, *, keep_current_if_missing=False):
@@ -806,6 +911,8 @@ class MainWindow(QMainWindow):
             self.parameter_list,
             state.get("metrics", ()),
         )
+        if hasattr(self, "die_picker"):
+            self._restore_die_picker(self.die_picker, state.get("die_column"))
 
     def restore_selection(self, state):
         """Restore surviving wafer/parameter choices and refresh every plot page."""
@@ -887,6 +994,9 @@ class MainWindow(QMainWindow):
         self.update_group_picker()
         self.group_picker.setEnabled(bool(columns))
 
+    def _measurement_frame(self, frame):
+        return frame
+
     def recognize(self):
         self.refresh_timer.stop()
         reset = self._reset_selection
@@ -897,7 +1007,7 @@ class MainWindow(QMainWindow):
             frame = self.model._analysis_view()
             # The table keeps the loaded values; the Card option only changes
             # what the plots and their statistics are computed from.
-            frame = self.carded_frame(frame)
+            frame = self.carded_frame(self._measurement_frame(frame))
             from .input_planning import prepare_measurement_choices
             prepared = getattr(self, "_prepared_recognition", None)
             if (reset and prepared is not None
@@ -962,6 +1072,8 @@ class MainWindow(QMainWindow):
         finally:
             self.wafer_list.blockSignals(False)
             self.parameter_list.blockSignals(False)
+        if hasattr(self, "die_picker"):
+            self._populate_die_picker(self.die_picker, self._frame.columns)
         pending_selection = self._pending_selection_state
         self._pending_selection_state = None
         if pending_selection is not None:
@@ -1013,27 +1125,35 @@ class MainWindow(QMainWindow):
         prepared = getattr(self, "_prepared_participation", None)
         if prepared is None or prepared["book"] is not book:
             prepared = prepare_workbook_participation(book)
-        self._hide_workbook_excluded = prepared["hide_excluded"]
-        self._workbook_wafer_mapping = book.wafer_id_mapping
-        self._workbook_selection_view = deepcopy(prepared["view"])
         source = book.final_match_raw if book.result_mode == "final" and book.final_match_raw is not None else book.raw
+        self._install_workbook_participation(prepared, source)
+
+    def _install_workbook_participation(self, prepared, source):
+        self._hide_workbook_excluded = prepared["hide_excluded"]
+        book = prepared["book"]
+        self._workbook_wafer_mapping = book.wafer_id_mapping if book is not None else None
+        self._workbook_selection_view = deepcopy(prepared["view"])
         self._participation_excluded = set(prepared["excluded"])
         if self.workspace_type != "correlation_trend" and not any(
                 "".join(c.lower() for c in str(column) if c.isalnum()) in ("waferid", "cursmefilepath") for column in source):
             self._participation_excluded = set()
-        if (book.match_type == "TEM" and self.workspace_type != "correlation_trend"
+        if (prepared["book"] is not None and prepared["book"].match_type == "TEM" and self.workspace_type != "correlation_trend"
                 and not (self.workspace_type == "wafer_map" and self._workbook_selection_applies)):
             self._participation_excluded = set()  # TEM Map/Dynamic inputs have no paired-source provenance.
         self._refresh_selection_badge()
         self.update_plan()
 
-    def participating_positions(self, frame):
-        """Rows of this window's table that its plots may use."""
-        from .match_groups import participation_source_keys
+    def _effective_selection_exclusions(self):
         excluded = set(getattr(self, "_local_selection_excluded", set()))
         if getattr(self, "_workbook_selection_applies", True):
             inherited = getattr(self, "_participation_excluded", set())
             excluded = set(inherited) if hasattr(self, "_workbook_selection_view") else excluded | inherited
+        return excluded
+
+    def participating_positions(self, frame):
+        """Rows of this window's table that its plots may use."""
+        from .match_groups import participation_source_keys
+        excluded = self._effective_selection_exclusions()
         if not excluded:
             return set(range(len(frame)))
         from .wafer_id_mapping import processing_keys
@@ -1042,6 +1162,108 @@ class MainWindow(QMainWindow):
         except ValueError:
             keys = participation_source_keys(frame)  # Independently edited child records.
         return set(i for i, key in enumerate(keys) if key not in excluded)
+
+    def open_analysis_die_map(self):
+        from .analysis_die_map import AnalysisDieMapWindow
+
+        if self._analysis_die_map is None:
+            self._analysis_die_map = AnalysisDieMapWindow(self)
+            self._analysis_die_map.destroyed.connect(self._analysis_die_map_destroyed)
+        self._analysis_die_map.refresh_source()
+        mapping = self._analysis_die_map
+        mapping.show_selection()
+        return mapping
+
+    def _analysis_die_map_destroyed(self):
+        self._analysis_die_map = None
+
+    def _refresh_analysis_die_map(self):
+        if self._analysis_die_map is not None and self._analysis_die_map.isVisible():
+            self._analysis_die_map.refresh_source()
+
+    def _chart_records(self):
+        from .match_groups import participation_source_keys
+
+        return participation_source_keys(self.model._analysis_view())
+
+    def _change_chart_checks(self, rows, checked):
+        from .match_groups import participation_source_keys
+
+        if self.refresh_timer.isActive() or getattr(self, "_source_refresh_pending", False):
+            return set()
+        keys = participation_source_keys(self.model._analysis_view())
+        rows = {int(row) for row in rows if 0 <= row < len(keys)}
+        excluded = self._effective_selection_exclusions()
+        changed = {row for row in rows if (keys[row] in excluded) == checked}
+        if changed:
+            changed_keys = {keys[row] for row in changed}
+            view = self._workbook_selection_view if (self._workbook_selection_applies and
+                    hasattr(self, "_workbook_selection_view")) else self._local_view
+            self._apply_local_data_selection(excluded - changed_keys if checked else excluded | changed_keys,
+                                             deepcopy(view))
+        return changed
+
+    def _set_chart_flags(self, rows, value):
+        if self.refresh_timer.isActive() or getattr(self, "_source_refresh_pending", False):
+            return
+        self._write_chart_flags(rows, value)
+
+    def _test_flag_values(self):
+        from .match_groups import DEFAULT_FLAGS, flag_order, flag_value, normalized
+
+        frame = self.model._analysis_view()
+        column = next((name for name in frame.columns if normalized(name) == "testflag"), None)
+        values = list(DEFAULT_FLAGS)
+        if column is not None:
+            for value in frame[column].tolist():
+                try:
+                    values.append(flag_value(value))
+                except ValueError:
+                    continue
+        return [value for value in flag_order(values) if value]
+
+    def _write_chart_flags(self, rows, value):
+        owner = getattr(self, "_managed_owner", None)
+        if owner is not None and hasattr(owner, "set_child_chart_flags"):
+            if owner.set_child_chart_flags(self, rows, value):
+                return True
+        self._write_sheet_flags(self.model, rows, value)
+        if hasattr(self, "display_options"):
+            self.display_options.set_source_test_flags(rows, value)
+        return False
+
+    @staticmethod
+    def _write_sheet_flags(model, rows, value):
+        headers = tuple(model.source_headers())
+        column = next((i for i, name in enumerate(headers)
+                       if "".join(c for c in name.lower() if c.isalnum()) == "testflag"), len(headers))
+        count = len(model._analysis_view())
+        changes = {(int(row) + 1, column): value for row in rows if 0 <= row < count}
+        if changes and column == len(headers):
+            changes[0, column] = "TestFlag"
+        if changes:
+            model.edit(changes)
+
+    def _refresh_map_after_point_removal(self, panel, removed_rows):
+        if self.plot_page.result is None or self.plot_page.frame is None:
+            return
+        wafer = panel.source.get("wafer")
+        metric = panel.source.get("metric")
+        if wafer is None or metric is None:
+            return
+        self.plot_page.refresh_edited_map(
+            self.plot_page.frame,
+            self.plot_page.selection,
+            (wafer, metric),
+            excluded_rows=removed_rows,
+        )
+
+    def _apply_point_participation(self, widget, row, removed, refresh):
+        self._point_edit_target = (widget, row, removed) if widget is not None else None
+        try:
+            return refresh()
+        finally:
+            self._point_edit_target = None
 
     def _refresh_selection_badge(self):
         self._refresh_table_projection()
@@ -1057,14 +1279,14 @@ class MainWindow(QMainWindow):
 
     def _refresh_table_sizes(self):
         """Keep source and visible dimensions current, even before plot recognition."""
-        raw_rows, _ = self.model.document_shape()
+        raw_rows, _ = self.model.data_shape()
         for name, view, model, caption in (
                 ("raw", getattr(self, "sheet", None), self.model, getattr(self, "data_badge", None)),
                 ("reference", getattr(self, "reference_sheet", None), getattr(self, "reference_model", None),
                  getattr(self, "reference_footer", None))):
             if view is None or model is None or caption is None:
                 continue
-            rows, columns = model.document_shape()
+            rows, columns = model.data_shape()
             projected = getattr(view.model(), "rows", None)
             visible = sum(0 < row <= rows for row in projected) if projected is not None else None
             text = table_size_text(rows, columns, visible_rows=visible)
@@ -1077,14 +1299,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_table_projection(self):
         """A reversible editor view; the complete document remains authoritative."""
-        hidden = bool(getattr(self, "_hide_workbook_excluded", False)
-                      if getattr(self, "_workbook_selection_applies", True)
-                      else getattr(self, "_local_view", {}).get("hide_excluded", False))
         for name, view, model in (("raw", getattr(self, "sheet", None), self.model),
                                   ("reference", getattr(self, "reference_sheet", None), getattr(self, "reference_model", None))):
             if view is None or model is None:
                 continue
-            if hidden:
+            if self._table_selection_hidden(name):
                 from .match_group_ui import ProjectedSheetModel
                 attribute = f"_{name}_participation_proxy"
                 proxy = getattr(self, attribute, None)
@@ -1093,14 +1312,21 @@ class MainWindow(QMainWindow):
                     setattr(self, attribute, proxy)
                 if model.duplicate_header_count():
                     continue  # Keep the previous safe row map while headers are repaired.
-                frame = model.document_frame()
-                raw = self.model.document_frame() if name == "reference" else frame
-                positions = self.participating_positions(raw if len(raw) == len(frame) else frame)
+                frame = model.document_frame().iloc[:model.data_shape()[0]]
+                positions = self._table_participating_positions(name, frame)
                 proxy.set_rows(sorted(positions))
                 view.setModel(proxy) if view.model() is not proxy else None
             elif view.model() is not model:
                 view.setModel(model)
         self._refresh_table_sizes()
+
+    def _table_selection_hidden(self, _name):
+        return (getattr(self, "_hide_workbook_excluded", False)
+                if self._workbook_selection_applies else self._local_view.get("hide_excluded", False))
+
+    def _table_participating_positions(self, name, frame):
+        raw = self.model.document_frame().iloc[:self.model.data_shape()[0]] if name == "reference" else frame
+        return self.participating_positions(raw if len(raw) == len(frame) else frame)
 
     def _selection_scope_changed(self, *_args):
         applies = self.workbook_selection_action.isChecked()
@@ -1138,10 +1364,24 @@ class MainWindow(QMainWindow):
                                       context=saved_view.get("context"))
 
     def _apply_data_selection_dialog(self, dialog):
-        self._local_selection_excluded = set(dialog.excluded)
-        self._local_view = dialog.view_state()
+        self._apply_local_data_selection(set(dialog.excluded), dialog.view_state())
+
+    def _apply_local_data_selection(self, excluded, view):
+        already_local = not self._workbook_selection_applies
+        self._local_selection_excluded = excluded
+        self._local_view = view
         self._workbook_selection_applies = False
         self.full_data_action.setChecked(True)
+        if self._point_edit_target is not None and already_local:
+            # A point edit does not change the installed Workbook scope or
+            # its grouping. Apply only the new local checkbox state.
+            self._refresh_selection_badge()
+            self.update_plan()
+            self.document.identity_timer.start()
+        else:
+            self._refresh_selection_scope()
+
+    def _refresh_selection_scope(self):
         owner = getattr(self, "_managed_owner", None)
         apply_scope = getattr(owner, "apply_child_selection_scope", None) if owner else None
         if callable(apply_scope):
@@ -1149,6 +1389,7 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_selection_badge()
             self.update_plan()
+            self.document.refresh_identity()
 
     def copy_wkb_selection(self):
         owner = getattr(self, "_managed_owner", None)
@@ -1191,14 +1432,39 @@ class MainWindow(QMainWindow):
         self.selection = {"wafers": wafers, "metrics": metrics, "wafer_column": primary,
                           "groups": {m.key: m.rows for m in self.measurements},
                           "labels": {m.key: m.label for m in self.measurements}}
+        if hasattr(self, "die_picker"):
+            self.selection["die_column"] = self.die_picker.currentData()
         allowed = self.participating_positions(self._frame)
         self.selection["groups"] = {key: tuple(row for row in rows if row in allowed)
                                     for key, rows in self.selection["groups"].items()}
         self.selection["wafers"] = [key for key in wafers if self.selection["groups"].get(key)]
-        self.plot_page.set_input(self._frame, self.selection)
-        self.radius_page.set_input(self._frame, self.selection)
+        if self.workspace_type == 'wafer_map' and getattr(self,'display_options',None) is not None:
+            self.display_options.decorate_wafer_selection(self.selection)
+        self._publish_plot_inputs(self._frame, self.selection)
         self.statusBar().showMessage(f"{len(wafers)} measurement sets selected    ·    {len(metrics)} parameters selected")
         self.selection_changed.emit(self.selection_state())
+
+    def _publish_plot_inputs(self, frame, selection):
+        if self._point_edit_target is not None:
+            target = self._point_edit_target[0]
+            if isinstance(target, tuple):
+                if self.plot_page.refresh_edited_map(frame, selection, target):
+                    self.radius_page.selection = selection.copy()
+                    return
+        self.plot_page.set_input(frame, selection)
+        self.radius_page.set_input(frame, selection)
+        self._refresh_analysis_die_map()
+
+    def set_workbook_groups(self, book):
+        if self.workspace_type != 'wafer_map':
+            return
+        if self.model.duplicate_header_count():
+            return
+        from .correlation_groups import prepare_group_context
+        # Participation is carried separately by set_workbook_participation().
+        context = prepare_group_context(book,self.model._analysis_view(),False,classification_only=True)
+        self.display_options.remember_workbook(context)
+        self.display_options.refresh()
 
     def current_cell(self, index, *_args):
         if index.isValid():
@@ -1276,13 +1542,13 @@ class MainWindow(QMainWindow):
                     keys = list(participation_source_keys(frame.reset_index(drop=True)))
                 except ValueError:
                     keys = []
-                exclusions = set()
-                for position, key in enumerate(keys):
-                    if key in previous_excluded:
-                        exclusions.add(key)
-                    elif position < len(previous_keys) and previous_keys[position] in previous_excluded:
-                        exclusions.add(key)
-                self._local_selection_excluded = exclusions
+                surviving_keys = set(keys)
+                old_keys = set(previous_keys)
+                replacements = {
+                    old: new for old, new in zip(previous_keys, keys)
+                    if new not in old_keys and old not in surviving_keys and old in previous_excluded
+                }
+                self._local_selection_excluded = (previous_excluded - replacements.keys()) | set(replacements.values())
                 self._refresh_selection_badge()
                 self.update_plan()
             if had_table:
@@ -1358,6 +1624,8 @@ class MainWindow(QMainWindow):
         if finish_export_before_close(self, event):
             return
         if self.document.confirm_close():
+            if self._analysis_die_map is not None:
+                self._analysis_die_map.close()
             self.measurement_floating_editor.dock()
             self.document.closed()
             self.refresh_timer.stop()

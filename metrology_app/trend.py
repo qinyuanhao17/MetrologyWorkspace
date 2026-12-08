@@ -16,9 +16,30 @@ SIDEWALL_ANGLE_NAME = re.compile(r"swa", re.IGNORECASE)
 LENGTH_UNIT = "nm"
 RATIO_UNIT = "1"
 ANGLE_UNIT = "degree"
-# Two curves whose median magnitudes differ by more than this are unreadable on
-# one axis even when they share a unit, so they get a linked second axis.
-MAGNITUDE_RATIO_LIMIT = 10
+# Auto uses a second axis when the median magnitude ratio exceeds this limit.
+MAGNITUDE_RATIO_LIMIT = 10.0
+REFERENCE_TREND_AXIS_RATIO = 1.0
+WAFER_STATISTICS_PLOT_TYPES = {"bar": "Bar", "line": "Line with Markers"}
+DEFAULT_WAFER_STATISTICS_PLOT_TYPE = "bar"
+ZOOM_BAR_Y_AXIS = "Zoom Bar Y Axis"
+ZOOMED_Y_AXIS_SUFFIX = " · Zoomed Y Axis"
+
+
+def wafer_bar_zoom_range(series):
+    """Fit all finite values on a shared axis, without extending past zero."""
+    values = np.asarray(series, dtype=float).ravel()
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return None
+    low, high = float(finite.min()), float(finite.max())
+    if low == high:
+        return None
+    padding = (high - low) * .08
+    bottom, top = low - padding, high + padding
+    if not np.isfinite([bottom, top]).all():
+        return None
+    return (max(0., bottom) if low >= 0 else bottom,
+            min(0., top) if high <= 0 else top)
 
 
 def parse_unit(column_name):

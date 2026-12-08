@@ -5,15 +5,22 @@ from .measurements import default_identity_columns, detect_measurements
 
 def prepare_workbook_participation(book):
     """Detach the shared source exclusions before publishing any child widgets."""
-    from .match_groups import participation_rows
-    from .selection_script import selection_view
     selection = book.grouping_state.get("applied", book.grouping_state)["data_selection"]
     source = book.final_match_raw if book.result_mode == "final" and book.final_match_raw is not None else book.raw
+    return prepare_source_participation(source, selection, book=book,
+                                        wafer_excluded=book.wafer_excluded_rows(source) if hasattr(book, "wafer_excluded_rows") else ())
+
+
+def prepare_source_participation(source, selection, *, book=None, wafer_excluded=()):
+    from .match_groups import participation_rows, participation_source_keys
+    from .selection_script import selection_view
     allowed = set(participation_rows(source, selection)) if selection is not None else set(range(len(source)))
+    allowed.difference_update(wafer_excluded)
     from .wafer_id_mapping import processing_keys
+    keys = processing_keys(source, book.wafer_id_mapping) if book is not None else participation_source_keys(source)
     return {"book": book, "hide_excluded": bool((selection or {}).get("hide_excluded", False)),
             "view": selection_view(selection),
-            "excluded": frozenset(key for row, key in enumerate(processing_keys(source, book.wafer_id_mapping))
+            "excluded": frozenset(key for row, key in enumerate(keys)
                                   if row not in allowed)}
 
 
@@ -22,8 +29,8 @@ def prepare_measurement_choices(frame, reset=True, previous_groups=(), *, includ
         frame, include_fit_quality=include_fit_quality
     )
     normalize = lambda name: "".join(ch.lower() for ch in str(name) if ch.isalnum())
-    excluded = {"fieldx", "fieldy", "x", "y", "xmm", "ymm", "diex", "diey",
-                "dieseq", "diesequence", "diesequenceno"}
+    excluded = {"fieldx", "fieldy", "x", "y", "xmm", "ymm", "xymm", "diex", "diey",
+                "dieseq", "diesequence", "diesequenceno", "seq"}
     hints = ("wafer", "lot", "pad", "sample", "id", "name", "tool", "recipe", "group", "run", "batch")
     candidates = [c for c in frame if (c not in metrics or any(h in normalize(c) for h in hints))
                   and normalize(c) not in excluded and "path" not in c.lower()]
@@ -50,3 +57,17 @@ def prepare_measurement_choices(frame, reset=True, previous_groups=(), *, includ
         _, counts, _ = inspect_table(frame, primary)
     measurements = detect_measurements(frame, primary, chosen_groups, use_die_seq=False)
     return counts, metrics, candidates, chosen_groups, primary, measurements
+
+
+def wafer_excluded_rows(frame, choices, *, measurements=None):
+    """Resolve disabled measurement identities and the record limit on this source."""
+    disabled = set(choices.get("disabled_wafers", ()))
+    threshold = choices.get("min_records", 0)
+    if not disabled and not threshold:
+        return frozenset()
+    if measurements is None:
+        groups = choices.get("group_columns")
+        *_, measurements = prepare_measurement_choices(frame, groups is None, groups or ())
+    return frozenset(row for measurement in measurements
+                     if measurement.key in disabled or len(measurement.rows) <= threshold
+                     for row in measurement.rows)

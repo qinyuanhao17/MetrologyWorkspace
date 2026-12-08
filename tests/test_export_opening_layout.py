@@ -11,10 +11,11 @@ from openpyxl import Workbook, load_workbook
 from PIL import Image
 from PyQt6.QtCore import QThread
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox, QProgressDialog
 
 from metrology_app import export_job
 from metrology_app.excel_export import style_workbook, write_fullmap
+from metrology_app.export_sheet_dialog import ExportSheetDialog
 from metrology_app.match_groups import group_state
 from metrology_app.settings import recent_wkb_paths, remember_recent_wkb
 from tests import test_excel_export as fixtures
@@ -54,17 +55,59 @@ class ExportOpeningLayoutTests(unittest.TestCase):
                 target = Path(folder) / 'existing.xlsx'
                 target.write_bytes(b'preserve previous export')
                 with patch.object(export_job, 'QProgressDialog', PaintedProgress), \
-                        patch.object(export_job, 'choose_export_sheets', side_effect=lambda owner, names: names), \
+                        patch.object(export_job, 'choose_export_sheets',
+                                     side_effect=lambda owner, names, **preview: (names, None, None, None, False)) as choose, \
                         patch.object(self.window, 'excel_export_snapshot', side_effect=prepare), \
                         patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
                         patch.object(QMessageBox, 'warning') as warning:
                     action.trigger()
                     self.wait_finished()
                     self.assertEqual(observed, [(True, True, True)])
+                    self.assertEqual(choose.call_args.kwargs['show_excel_axis_option'],
+                                     action is self.window.export_action)
                     self.assertIn('Owned preparation failure', warning.call_args.args[2])
                 self.assertTrue(self.window.export_action.isEnabled())
                 self.assertTrue(self.window.images_action.isEnabled())
                 self.assertEqual(target.read_bytes(), b'preserve previous export')
+
+    def test_excel_axis_option_controls_exported_value_axes(self):
+        from xml.etree import ElementTree as ET
+        from zipfile import ZipFile
+
+        ns = {'c': 'http://schemas.openxmlformats.org/drawingml/2006/chart'}
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic), TemporaryDirectory() as folder:
+                target = Path(folder) / 'axes.xlsx'
+
+                def accept(dialog):
+                    self.assertEqual(dialog.excel_axis_option.text(), 'Use Excel automatic axis scaling')
+                    self.assertFalse(dialog.use_excel_auto_axes())
+                    dialog.excel_axis_option.setChecked(automatic)
+                    return QDialog.DialogCode.Accepted
+
+                with patch.object(ExportSheetDialog, 'exec', accept), \
+                        patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
+                        patch.object(QMessageBox, 'warning') as warning:
+                    self.window.export_action.trigger()
+                    self.wait_finished()
+                    warning.assert_not_called()
+                with ZipFile(target) as workbook:
+                    match = next(root for name in workbook.namelist()
+                                 if name.startswith('xl/charts/chart') and name.endswith('.xml')
+                                 and (root := ET.fromstring(workbook.read(name))).find('.//c:scatterChart', ns) is not None)
+                axes = match.findall('.//c:valAx', ns)
+                self.assertEqual(len(axes), 2)
+                for axis in axes:
+                    for setting in ('c:scaling/c:min', 'c:scaling/c:max', 'c:majorUnit'):
+                        self.assertEqual(axis.find(setting, ns) is None, automatic)
+                    self.assertIsNone(axis.find('c:minorUnit', ns))
+                    number_format = axis.find('c:numFmt', ns)
+                    if automatic:
+                        self.assertEqual(number_format.attrib, {'formatCode': '@', 'sourceLinked': '0'})
+                    else:
+                        self.assertNotEqual(number_format.get('formatCode'), '@')
+                self.assertIsNotNone(match.find('.//c:ser/c:xVal/c:numRef', ns))
+                self.assertIsNotNone(match.find('.//c:ser/c:yVal/c:numRef', ns))
 
     def test_cancel_before_preparation_does_not_capture_or_replace_target(self):
         with TemporaryDirectory() as folder:

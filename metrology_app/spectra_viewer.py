@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from math import isfinite
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from ntpath import commonpath
+import os
 from time import monotonic
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QItemSelectionModel, QSize, QTimer, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPixmapCache
+from PyQt6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, QSize, QTimer, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap, QPixmapCache, QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QComboBox,
@@ -38,7 +40,9 @@ from PyQt6.QtWidgets import (
 )
 
 from .appearance import fit_window_to_screen, style_titlebar
-from .settings import apply_theme as apply_window_theme, get_settings, theme_stylesheet
+from .file_dialogs import choose_folders
+from .settings import apply_theme as apply_window_theme, get_settings, save_settings, theme_stylesheet
+from .widgets import ScrollSafeComboBox
 from .sme_spectra import (
     M_COLS,
     ChannelKey,
@@ -48,10 +52,11 @@ from .sme_spectra import (
     SPECTRUM_GROUP_FIELDS,
     load_folder,
     LoadIssue,
+    load_folders,
     natural_key,
 )
 from .spectra_map import SpectraMapWindow
-from .spectra_analysis import SpectralSeries, residual_series, three_sigma_series
+from .spectra_analysis import SpectralSeries, average_series, residual_series, three_sigma_series
 from .spectra_export_dialog import SpectraExportDialog, SpectraExportThread
 from .spectra_plots import (
     CurveGroup,
@@ -60,7 +65,9 @@ from .spectra_plots import (
     MuellerPanel,
     ResizablePlotSplitter,
     SpectrumPlotPanel,
+    SpectrumViewMenu,
     WaferChannelKey,
+    highlight_pens,
 )
 
 
@@ -68,8 +75,12 @@ ROLE_KIND = Qt.ItemDataRole.UserRole
 ROLE_KEY = Qt.ItemDataRole.UserRole + 1
 ROLE_SPECTRA = Qt.ItemDataRole.UserRole + 2
 ROLE_LEAF_GROUP = Qt.ItemDataRole.UserRole + 3
-GROUP_KINDS = {"wafer", "lot", "pad", "die"}
-GROUP_LABELS = (("wafer", "Wafer ID"), ("lot", "Lot"), ("pad", "PAD Name"), ("die", "Die"))
+ROLE_SORT_TEXT = Qt.ItemDataRole.UserRole + 4
+ROLE_BASE_TEXT = Qt.ItemDataRole.UserRole + 5
+ROLE_HIGHLIGHT = Qt.ItemDataRole.UserRole + 6
+GROUP_LABELS = (("wafer", "Wafer ID"), ("lot", "Lot"), ("pad", "PAD Name"), ("die", "Die"), ("folder", "Folder"))
+GROUP_KINDS = {key for key, _ in GROUP_LABELS}
+WAFER_AGGREGATES = {"average": average_series, "3sigma": three_sigma_series}
 TREE_COORDINATE_COLUMNS = ("X (mm)", "Y (mm)")
 TREE_COLUMNS = (
     "Wafer / Spectrum",
@@ -91,7 +102,7 @@ TREE_COLUMNS = (
     "Channel Count",
     "Channel ID",
 )
-TREE_GROUP_COLUMNS = {"wafer": "Wafer ID", "lot": "Lot ID", "pad": "PAD Name", "die": "Die Seq"}
+TREE_GROUP_COLUMNS = {"wafer": "Wafer ID", "lot": "Lot ID", "pad": "PAD Name", "die": "Die Seq", "folder": "Folder"}
 TREE_NUMERIC_COLUMNS = {"Die Seq", "FIELD X", "FIELD Y", "Channel Count"}
 
 
@@ -126,47 +137,36 @@ CHANNEL_COLORS = (
 )
 
 
-def _line_icon(color: QColor, *, selected=False) -> QIcon:
+def _line_icon(color: QColor, *, selected=False, highlighted=False) -> QIcon:
     pixmap = QPixmap(24, 14)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(color, 4.4 if selected else 2.2))
-    painter.drawLine(2, 7, 22, 7)
+    pens = highlight_pens() if highlighted else (QPen(color, 4.4 if selected else 2.2),)
+    for pen in pens:
+        painter.setPen(pen)
+        painter.drawLine(2, 7, 22, 7)
     painter.end()
     return QIcon(pixmap)
 
 
-class _ViewMenu(QMenu):
-    """Keep checkable view choices open for successive changes."""
-
-    def mouseReleaseEvent(self, event):
-        action = self.actionAt(event.pos())
-        if (event.button() == Qt.MouseButton.LeftButton and action is not None
-                and action.isEnabled() and action.isCheckable()):
-            action.trigger()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self, event):
-        action = self.activeAction()
-        if (event.key() == Qt.Key.Key_Space and action is not None
-                and action.isEnabled() and action.isCheckable()):
-            action.trigger()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-
 class SpectraLoadThread(QThread):
     progress = pyqtSignal(int, int, str)
+    preparation_progress = pyqtSignal(int, int)
     completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, parent=None):
+    def __init__(self, folders, parent=None):
         super().__init__(parent)
-        self.folder = Path(folder)
-        self.pack_workbook = bool(getattr(parent, "_workbook_embedded", False))
+        self.folders = (Path(folders),) if isinstance(folders, (str, Path)) else tuple(map(Path, folders))
+        self.pack_workbook = bool(getattr(parent, "_workbook_embedded", False)
+                                  and getattr(parent, "spec_save_type", "embedded") == "embedded")
+        from .spectra_workbook import import_compression_threads
+        logical_cpus = os.cpu_count()
+        self.compression_threads = import_compression_threads(
+            logical_cpus, get_settings()["spectra_import_compression_threads"])[1]
+        self.read_threads = min(4, logical_cpus or 1)
+        self.active_compression_threads = 0
         self.workbook_samples = {}
 
     def run(self):
@@ -179,24 +179,45 @@ class SpectraLoadThread(QThread):
                 self.progress.emit(done, total, message)
                 last_progress = now
 
+        def preparation_progress(done, total):
+            nonlocal last_progress
+            now = monotonic()
+            if done == 0 or done == total or now - last_progress >= 0.05:
+                self.preparation_progress.emit(done, total)
+                last_progress = now
+
         try:
-            result = load_folder(
-                self.folder,
+            result = load_folders(
+                self.folders,
                 progress=progress,
                 cancelled=self.isInterruptionRequested,
+                workers=self.read_threads,
             )
-            if self.pack_workbook and not result.cancelled:
-                from .spectra_workbook import encode_sources
-                self.progress.emit(0, 0, "Preparing embedded Workbook spectra…")
-                self.workbook_samples = encode_sources(result.spectra, cancelled=self.isInterruptionRequested)
-                if self.isInterruptionRequested():
-                    result = LoadResult(result.spectra, result.issues, True)
+            if self.pack_workbook and result.spectra and not result.cancelled:
+                from .spectra_workbook import compression_workers, encode_sources
+                self.active_compression_threads = compression_workers(self.compression_threads, len(result.spectra))
+                self.workbook_samples = encode_sources(
+                    result.spectra, cancelled=self.isInterruptionRequested, workers=self.active_compression_threads,
+                    progress=preparation_progress)
+            if result.cancelled or self.isInterruptionRequested():
+                self.workbook_samples = {}
+                result = LoadResult((), (), True)
         except Exception as error:
-            result = LoadResult(
-                (),
-                (LoadIssue(self.folder, "error", str(error)),),
-            )
+            self.failed.emit(str(error))
+            return
         self.completed.emit(result)
+
+
+class _SpectraEdit(QUndoCommand):
+    def __init__(self, text, undo, redo):
+        super().__init__(text)
+        self._undo, self._redo = undo, redo
+
+    def undo(self):
+        self._undo()
+
+    def redo(self):
+        self._redo()
 
 
 class SpectraViewerWindow(QMainWindow):
@@ -223,29 +244,43 @@ class SpectraViewerWindow(QMainWindow):
         QPixmapCache.setCacheLimit(max(QPixmapCache.cacheLimit(), 64 * 1024))
         self._checked_keys: set[str] = set()
         self._hidden_channel_keys: set[WaferChannelKey] = set()
+        self._hidden_wafers = {}
         self.test_flags = {}
+        self.edit_history = QUndoStack(self)
+        self.info_deleted_columns = [set(), set(), set()]
+        self.info_included_columns = set()
+        self.info_columns_configured = False
         self.spec_save_type = "embedded"
         self._unavailable_paths = {}
         self._unavailable_checked = set()
         self.test_flag_values = [0, 1, -1]
         self.test_flag_grouping = ["wafer", "lot", "pad"]
         self._spectra_info_source = None
+        self._spectra_info_reference_columns = None
         self.info_window = None
         self._info_refresh_timer = QTimer(self, singleShot=True, interval=0)
         self._info_refresh_timer.timeout.connect(self._refresh_spectra_info)
         self.stateChanged.connect(self.schedule_spectra_info_refresh)
         self._channel_colors: dict[WaferChannelKey, QColor] = {}
         self._color_mode = "wafer"
+        self._group_color_level = 0
+        self._group_color_labels = {}
+        self._folder_level = 0
+        self._folder_path = None
+        self._import_folders = ()
+        self._folder_catalog = None
+        self._folder_default = None
         self._legend_angles = {}
         self._color_key_revision = -1
         self._color_keys = {}
         self._color_order = {}
         self._selected_keys: set[str] = set()
+        self.highlighted_keys: set[str] = set()
         self._baseline_key: str | None = None
         self._analysis_mode = "original"
         self._analysis_cache_revision = None
         self._residual_cache = {}
-        self._sigma_cache = {}
+        self._aggregate_cache = {}
         self._analysis_segments = {}
         self._analysis_notes = {}
         self.floating_plot_windows: dict[SpectrumPlotPanel, FloatingPlotWindow] = {}
@@ -256,6 +291,7 @@ class SpectraViewerWindow(QMainWindow):
         self._exporter: SpectraExportThread | None = None
         self.export_dialog = None
         self._load_replace = True
+        self._load_cancel_requested = False
         self._expanded_paths: set[tuple[str, ...]] = set()
         self._tree_group_sort: dict[str, bool] = {}
         self._tree_leaf_sort: tuple[str, bool] | None = None
@@ -275,13 +311,17 @@ class SpectraViewerWindow(QMainWindow):
         self._build_view_actions()
         self._build_ui()
         self._build_menus()
+        self.add_edit_history_actions(self)
         self.apply_theme(self.palette())
         from .workspace_document import WkbDocument
         self._workbook_embedded = True
         self.document = WkbDocument(self)
+        from .spectra_groups import SpectraGroupOptions
+        self.group_options = SpectraGroupOptions(self)
         self.stateChanged.connect(self.document.identity_timer.start)
         self.tree.itemSelectionChanged.connect(self.document.identity_timer.start)
         for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
+            panel.uncheckRequested.connect(self.uncheck_selected_spectra)
             panel.plot.getViewBox().sigRangeChanged.connect(lambda *_: self.document.identity_timer.start())
             if panel.secondary is not None:
                 panel.secondary.sigRangeChanged.connect(lambda *_: self.document.identity_timer.start())
@@ -331,6 +371,8 @@ class SpectraViewerWindow(QMainWindow):
 
     def load_workspace(self, path):
         from .workspace_store import load_workspace, file_revision
+        if self._loader is not None:
+            raise ValueError("Wait for the current spectrum import to finish.")
         draft = load_workspace(path, expected_type=self.workspace_type)
         if not self.document.confirm_close():
             return None
@@ -405,6 +447,10 @@ class SpectraViewerWindow(QMainWindow):
         self.test_flag_action.triggered.connect(self.open_test_flags)
 
         self.options_menu = self.menuBar().addMenu("Options")
+        self.view_all_action = self.options_menu.addAction("Fit All Spectrum Plots")
+        self.view_all_action.setEnabled(False)
+        self.view_all_action.triggered.connect(self._view_all_plots)
+        self._build_compression_option()
         self.spec_save_menu = self.options_menu.addMenu("Spec Save Type")
         self.spec_save_group = QActionGroup(self)
         self.spec_save_group.setExclusive(True)
@@ -416,7 +462,7 @@ class SpectraViewerWindow(QMainWindow):
             self.spec_save_group.addAction(action)
             action.triggered.connect(lambda _checked, mode=mode: self.set_spec_save_type(mode))
             self.spec_save_actions[mode] = action
-        self.views_menu = _ViewMenu("Views", self.options_menu)
+        self.views_menu = SpectrumViewMenu("Views", self.options_menu)
         self.options_menu.addMenu(self.views_menu)
         for key, _label in VIEW_LABELS:
             self.views_menu.addAction(self.view_actions[key])
@@ -428,7 +474,8 @@ class SpectraViewerWindow(QMainWindow):
         self.analysis_menu = self.options_menu.addMenu("Plot Mode")
         self.analysis_action_group = QActionGroup(self)
         self.analysis_actions = {}
-        for key, label in (("original", "Original"), ("residual", "Residual"), ("3sigma", "3-Sigma")):
+        for key, label in (("original", "Original"), ("residual", "Residual"),
+                           ("average", "Wafer Average"), ("3sigma", "3-Sigma")):
             action = self.analysis_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(key == "original")
@@ -437,7 +484,46 @@ class SpectraViewerWindow(QMainWindow):
             self.analysis_actions[key] = action
         self.analysis_actions["residual"].setEnabled(False)
         self.analysis_actions["residual"].setToolTip("Measured − BSL at exactly matching wavelengths; no interpolation.")
+        self.analysis_actions["average"].setToolTip("Mean of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength.")
         self.analysis_actions["3sigma"].setToolTip("3 × sample SD (n−1) per Wafer/channel; at least two finite observations per exact wavelength.")
+
+    def _build_compression_option(self):
+        from .spectra_workbook import import_compression_threads
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(10, 4, 10, 4)
+        label = QLabel("Import Compression Threads")
+        self.compression_threads_combo = combo = ScrollSafeComboBox()
+        label.setBuddy(combo)
+        combo.setAccessibleName(label.text())
+        combo.setToolTip("Used for embedded spectra on the next import. Paths Only skips compression.")
+        combo.setMaxVisibleItems(10)
+        combo.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        _, automatic, manual = import_compression_threads(os.cpu_count())
+        combo.addItem(f"Auto ({automatic} {'thread' if automatic == 1 else 'threads'})", "auto")
+        for count in manual:
+            combo.addItem(str(count), count)
+        layout.addWidget(label)
+        layout.addWidget(combo, 1)
+        action = QWidgetAction(self.options_menu)
+        action.setDefaultWidget(row)
+        self.options_menu.addAction(action)
+        self.options_menu.aboutToShow.connect(self._restore_compression_option)
+        self._restore_compression_option()
+        combo.activated.connect(self._save_compression_option)
+
+    def _restore_compression_option(self):
+        from .spectra_workbook import import_compression_threads
+        preference, _, _ = import_compression_threads(
+            os.cpu_count(), get_settings()["spectra_import_compression_threads"])
+        self.compression_threads_combo.setCurrentIndex(self.compression_threads_combo.findData(preference))
+
+    def _save_compression_option(self, index):
+        try:
+            save_settings({"spectra_import_compression_threads": self.compression_threads_combo.itemData(index)})
+        except OSError as error:
+            self._restore_compression_option()
+            QMessageBox.warning(self, "Cannot save import preference", str(error))
 
     def _build_ui(self):
         root = QWidget(objectName="spectraRoot")
@@ -462,10 +548,29 @@ class SpectraViewerWindow(QMainWindow):
         self.color_by_combo = QComboBox()
         self.color_by_combo.addItem("Wafer", "wafer")
         self.color_by_combo.addItem("SME Name", "sme")
+        self.color_by_combo.addItem("Folder", "folder")
+        self.color_by_combo.addItem("TestFlag", "testflag")
+        self.color_by_combo.addItem("Group", "group")
         self.color_by_combo.setMinimumWidth(125)
         self.color_by_combo.currentIndexChanged.connect(
             lambda index: self.set_color_mode(self.color_by_combo.itemData(index)))
         filters.addWidget(self.color_by_combo)
+        self.group_color_level_combo = QComboBox()
+        self.group_color_level_combo.setAccessibleName("Group color level")
+        self.group_color_level_combo.setToolTip(
+            "Choose how many levels of the Mark path determine the color. Enabled Head groups stay distinct.")
+        self.group_color_level_combo.setVisible(False)
+        self.group_color_level_combo.currentIndexChanged.connect(self._group_color_level_changed)
+        filters.addWidget(self.group_color_level_combo)
+        self.folder_level_combo = QComboBox()
+        self.folder_level_combo.setAccessibleName("Absolute folder path")
+        self.folder_level_combo.setPlaceholderText("Choose folder path…")
+        self.folder_level_combo.setMinimumWidth(145)
+        self.folder_level_combo.setMaximumWidth(265)
+        self.folder_level_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.folder_level_combo.currentIndexChanged.connect(self._folder_level_changed)
+        filters.addWidget(self.folder_level_combo)
+        self._refresh_folder_levels()
         heading.addLayout(filters, 0, 0)
         self.baseline_label = QLabel("BSL: —", objectName="hint")
         self.baseline_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -624,6 +729,11 @@ class SpectraViewerWindow(QMainWindow):
         self.tree.setColumnCount(len(TREE_COLUMNS))
         self.tree.setHeaderLabels(TREE_COLUMNS)
         self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionsClickable(True)
+        self.tree.header().setSortIndicatorShown(False)
+        self.tree.header().sectionClicked.connect(self._sort_tree)
+        self.tree.header().sectionDoubleClicked.connect(self._reset_tree_sort)
+        self._tree_sort = None
         self.tree.header().setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive
         )
@@ -666,7 +776,7 @@ class SpectraViewerWindow(QMainWindow):
         legend_row = ResizablePlotSplitter(Qt.Orientation.Horizontal)
         self.legend_splitter = legend_row
         legend_row.setObjectName("spectraLegendSplitter")
-        legend_row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        legend_row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.legends: dict[str, QListWidget] = {}
         self.legend_sections: dict[str, QWidget] = {}
         for name in LEGEND_METRICS:
@@ -675,13 +785,15 @@ class SpectraViewerWindow(QMainWindow):
             section = QVBoxLayout(section_widget)
             section.setContentsMargins(0, 0, 0, 0)
             section.setSpacing(4)
-            section.addWidget(QLabel(name, objectName="navigationLabel"))
+            title = QLabel(name, objectName="navigationLabel")
+            title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            section.addWidget(title)
             section_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             section_widget.customContextMenuRequested.connect(
                 lambda pos, section=name, widget=section_widget:
                 self.build_legend_menu(section).exec(widget.mapToGlobal(pos)))
             legend = QListWidget(objectName="spectrumLegend")
-            legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
             legend.setAccessibleName(f"{name} channel legend")
             legend.setFlow(QListWidget.Flow.TopToBottom)
             legend.setWrapping(False)
@@ -698,42 +810,50 @@ class SpectraViewerWindow(QMainWindow):
             legend.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             legend.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             legend.setSpacing(1)
-            legend.setFixedHeight(92)
-            legend.setToolTip("Scroll to browse channels. Double-click to hide or restore a channel. Right-click for Select Channel, Show All or Hide All.")
+            legend.setMinimumHeight(32)
+            legend.setToolTip("Click to select spectra. Double-click to hide or restore curves. "
+                              "Right-click for Select Wafer, Select Channel, Show All or Hide All.")
+            legend.itemClicked.connect(self._legend_clicked)
             legend.itemDoubleClicked.connect(self._legend_double_clicked)
-            section.addWidget(legend)
+            section.addWidget(legend, 1)
             legend_row.addWidget(section_widget)
             self.legends[name] = legend
             self.legend_sections[name] = section_widget
-        legend_row.setFixedHeight(max(section.sizeHint().height() for section in self.legend_sections.values()))
-        layout.addWidget(legend_row)
+        from .widgets import LinkedVerticalScroll
+        self._legend_scroll_link = LinkedVerticalScroll(legend_row, self.legends.values())
+        legend_row.setMinimumHeight(60)
+        self.legend_plot_splitter = ResizablePlotSplitter(Qt.Orientation.Vertical, default_sizes=(1,5))
+        self.legend_plot_splitter.addWidget(legend_row)
 
         self.plot_panels = {
             "N": SpectrumPlotPanel(
-                "N", context_menu=self._show_view_menu
+                "N", context_menu=self.build_tree_menu
             ),
             "C": SpectrumPlotPanel(
-                "C", context_menu=self._show_view_menu
+                "C", context_menu=self.build_tree_menu
             ),
             "S": SpectrumPlotPanel(
-                "S", context_menu=self._show_view_menu
+                "S", context_menu=self.build_tree_menu
             ),
             "psi_delta": SpectrumPlotPanel(
                 "Psi Delta",
                 dual=True,
-                context_menu=self._show_view_menu,
+                context_menu=self.build_tree_menu,
             ),
             "reflectance": SpectrumPlotPanel(
                 "Reflectance",
-                context_menu=self._show_view_menu,
+                context_menu=self.build_tree_menu,
             ),
         }
-        self.mueller_panel = MuellerPanel(context_menu=self._show_view_menu)
+        self.mueller_panel = MuellerPanel(context_menu=self.build_tree_menu)
         self.all_plot_panels = {
             **self.plot_panels,
             "mueller": self.mueller_panel,
         }
+        from .plotting.selection import DataPointEdits
+        self._chart_edits = DataPointEdits(self._change_chart_checks, self._set_chart_flags)
         for plot_widget in self.all_plot_panels.values():
+            plot_widget.data_point_edits = self._chart_edits
             if isinstance(plot_widget, SpectrumPlotPanel):
                 plot_widget.sigDoubleClicked.connect(self.open_plot_window)
                 plot_widget.spectraSelected.connect(self.select_spectrum_keys)
@@ -752,38 +872,45 @@ class SpectraViewerWindow(QMainWindow):
             objectName="subtitle",
         )
         self.plot_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.plot_placeholder, 1)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0,0,0,0)
+        body_layout.addWidget(self.plot_placeholder, 1)
         self.plot_splitter.hide()
-        layout.addWidget(self.plot_splitter, 1)
+        body_layout.addWidget(self.plot_splitter, 1)
+        self.legend_plot_splitter.addWidget(body)
+        layout.addWidget(self.legend_plot_splitter,1)
         self._refresh_plot_layout()
         return frame
 
     def choose_folder(self, *, replace: bool):
         if self._loader is not None:
             return
-        folder = QFileDialog.getExistingDirectory(
-            self,
-            "Load spectra folder",
-            str(Path.home()),
-        )
-        if folder:
-            self.start_loading(Path(folder), replace=replace)
+        folders = choose_folders(self, "Load spectra folders")
+        if folders:
+            self.start_loading(folders, replace=replace)
 
-    def start_loading(self, folder: Path, *, replace: bool):
+    def start_loading(self, folder, *, replace: bool):
         if self._loader is not None or self._exporter is not None:
+            return
+        folders = (folder,) if isinstance(folder, (str, Path)) else tuple(folder)
+        if not folders:
             return
         if replace and self.catalog.spectra:
             answer = QMessageBox.question(
                 self,
                 "Replace loaded spectra",
-                "Replace the current spectrum batch with this folder?",
+                "Replace the current spectrum batch with the selected folders?",
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._load_replace = replace
-        self._loader = SpectraLoadThread(folder, self)
+        self._load_cancel_requested = False
+        self._loader = SpectraLoadThread(folders, self)
         self._loader.progress.connect(self._show_progress)
+        self._loader.preparation_progress.connect(self._show_preparation_progress)
         self._loader.completed.connect(self._loading_completed)
+        self._loader.failed.connect(self._loading_failed)
         self._loader.finished.connect(self._loading_finished)
         self.load_spectra_action.setEnabled(False)
         self.add_spectra_action.setEnabled(False)
@@ -797,10 +924,13 @@ class SpectraViewerWindow(QMainWindow):
         if self._exporter is not None:
             self._exporter.requestInterruption()
         if self._loader is not None:
+            self._load_cancel_requested = True
             self._loader.requestInterruption()
-            self.status.setText("Cancelling after the current file…")
+            self.status.setText("Cancelling import…")
 
     def _show_progress(self, done: int, total: int, message: str):
+        if self._load_cancel_requested:
+            return
         self.status.setToolTip(message)
         if total:
             self.progress.setRange(0, total)
@@ -809,13 +939,37 @@ class SpectraViewerWindow(QMainWindow):
         else:
             self.status.setText(message)
 
+    def _show_preparation_progress(self, done, total):
+        if self._load_cancel_requested:
+            return
+        message = f"Preparing embedded spectra {done} / {total}"
+        workers = self._loader.active_compression_threads if self._loader else 0
+        self.status.setToolTip(f"{message} · {workers} compression threads" if workers else message)
+        self.status.setText(message)
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+
+    def _loading_failed(self, message):
+        if self._load_cancel_requested:
+            self.status.setText("Spectrum loading cancelled; existing data was kept.")
+        else:
+            self.status.setText(f"Spectrum import failed: {message}")
+            self.status.setToolTip(message)
+
     def _loading_completed(self, result: LoadResult):
-        if result.cancelled:
+        if result.cancelled or self._load_cancel_requested:
             self.status.setText("Spectrum loading cancelled; existing data was kept.")
             return
-        if self._loader is not None and self._loader.workbook_samples:
-            self._workbook_samples = {**getattr(self, "_workbook_samples", {}), **self._loader.workbook_samples}
-        self.apply_load_result(result, replace=self._load_replace)
+        if not result.spectra:
+            self.status.setText(f"No readable spectra found{self._issue_summary(result.issues)}. Existing data was kept.")
+            return
+        if self._loader is not None:
+            if self._load_replace:
+                self._workbook_samples = self._loader.workbook_samples
+            elif self._loader.workbook_samples:
+                self._workbook_samples = {**getattr(self, "_workbook_samples", {}), **self._loader.workbook_samples}
+        folders = self._loader.folders if self._loader is not None else ()
+        self.apply_load_result(result, replace=self._load_replace, folders=folders)
 
     def _loading_finished(self):
         loader, self._loader = self._loader, None
@@ -826,7 +980,7 @@ class SpectraViewerWindow(QMainWindow):
         self.cancel_load.setVisible(False)
         self.progress.setVisible(False)
 
-    def apply_load_result(self, result: LoadResult, *, replace: bool, allow_empty_replace=False):
+    def apply_load_result(self, result: LoadResult, *, replace: bool, allow_empty_replace=False, folders=()):
         if result.cancelled:
             return
         if replace and not result.spectra and not allow_empty_replace:
@@ -837,7 +991,13 @@ class SpectraViewerWindow(QMainWindow):
                 "existing spectra were kept."
             )
             return
+        imported = tuple(str(Path(folder).resolve()) for folder in folders)
         if replace:
+            self.edit_history.clear()
+            self._import_folders = tuple(dict.fromkeys(imported))
+            self._folder_path = None
+            self._folder_level = 0
+            self.group_options.reset()
             self.catalog.replace(result)
             self._unavailable_paths.clear()
             self._unavailable_checked.clear()
@@ -846,10 +1006,16 @@ class SpectraViewerWindow(QMainWindow):
             self._plot_revision += 1
             self._checked_keys.clear()
             self._selected_keys.clear()
+            self._apply_highlights(set())
             self._hidden_channel_keys.clear()
+            self._hidden_wafers.clear()
             self.test_flags.clear()
             self._channel_colors.clear()
         else:
+            if result.spectra and imported:
+                previous = self._import_folders or tuple(map(str, dict.fromkeys(
+                    self._source_folder(spectrum) for spectrum in self.catalog.spectra)))
+                self._import_folders = tuple(dict.fromkeys((*previous, *imported)))
             report = self.catalog.merge(result)
             recovered = {source.key for source in result.spectra} & self._unavailable_paths.keys()
             self._checked_keys.update(recovered & self._unavailable_checked)
@@ -871,7 +1037,10 @@ class SpectraViewerWindow(QMainWindow):
 
     def _refresh_placeholder(self):
         spectra = self.catalog.spectra
-        self.spectra_info_button.setEnabled(self._spectra_info_source is not None and bool(spectra))
+        if hasattr(self, 'group_options'):
+            self.group_options.refresh_enabled()
+        self.spectra_info_button.setEnabled(bool(spectra))
+        self.view_all_action.setEnabled(bool(self._checked_keys))
         self.test_flag_action.setEnabled(bool(spectra))
         self.copy_wkb_selection_action.setEnabled(self._workbook_selection_source is not None and bool(spectra))
         if not spectra:
@@ -976,7 +1145,7 @@ class SpectraViewerWindow(QMainWindow):
     def _item_path(cls, item: QTreeWidgetItem) -> tuple[str, ...]:
         parts = []
         while item is not None:
-            parts.append(item.text(0))
+            parts.append(item.data(0, ROLE_BASE_TEXT) or item.text(0))
             item = item.parent()
         return tuple(reversed(parts))
 
@@ -985,6 +1154,7 @@ class SpectraViewerWindow(QMainWindow):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(0, Qt.CheckState.Unchecked)
         item.setData(0, ROLE_KIND, kind)
+        item.setData(0, ROLE_BASE_TEXT, text)
         item.setData(0, ROLE_LEAF_GROUP, leaf)
         if leaf:
             item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
@@ -996,12 +1166,12 @@ class SpectraViewerWindow(QMainWindow):
         group_by = self.group_by_combo.currentData()
         if column == 0:
             return group_by
-        return next((field for field in SPECTRUM_GROUP_FIELDS[group_by]
+        return next((field for field in (("folder",) if group_by == "folder" else SPECTRUM_GROUP_FIELDS[group_by])
                      if TREE_GROUP_COLUMNS[field] == TREE_COLUMNS[column]), None)
 
     def _update_tree_sort_headers(self):
         group_by = self.group_by_combo.currentData()
-        primary = {"wafer": "Wafer", "lot": "Lot", "pad": "PAD", "die": "Die"}[group_by]
+        primary = {"wafer": "Wafer", "lot": "Lot", "pad": "PAD", "die": "Die", "folder": "Folder"}[group_by]
         header = self.tree.headerItem()
         for column, label in enumerate((f"{primary} / Spectrum", *TREE_COLUMNS[1:])):
             field = self._group_sort_field(column)
@@ -1089,6 +1259,84 @@ class SpectraViewerWindow(QMainWindow):
     def _grouping_changed(self):
         self._expanded_paths.clear()
         self._rebuild_tree(remember_expansion=False)
+        self.stateChanged.emit()
+
+    @staticmethod
+    def _source_folder(spectrum):
+        path = PureWindowsPath(str(spectrum.path))
+        if not path.is_absolute() and not spectrum.path.is_absolute():
+            path = PureWindowsPath(str(spectrum.path.absolute()))
+        return path.parent
+
+    @staticmethod
+    def _folder_at_level(folder, level):
+        parents = folder.parents
+        return parents[min(level, len(parents)) - 1] if level and parents else folder
+
+    def _folder_key(self, spectrum):
+        folder = self._source_folder(spectrum)
+        path = self._folder_path or (self._folder_default if self._import_folders else None)
+        if path:
+            depth = len(PureWindowsPath(path).parts)
+            return str(PureWindowsPath(*folder.parts[:depth]))
+        # Earlier snapshots stored a parent offset instead of an absolute path.
+        return str(self._folder_at_level(folder, self._folder_level))
+
+    def _refresh_folder_levels(self):
+        spectra = self.catalog.spectra
+        combo = self.folder_level_combo
+        if spectra is not self._folder_catalog or self._import_folders != getattr(self, "_shown_import_folders", None):
+            self._folder_catalog = spectra
+            self._shown_import_folders = self._import_folders
+            folders = (tuple(map(PureWindowsPath, self._import_folders))
+                       or tuple(dict.fromkeys(self._source_folder(spectrum) for spectrum in spectra)))
+            volumes = {}
+            for folder in folders:
+                volumes.setdefault(folder.anchor.casefold(), []).append(str(folder))
+            anchors = tuple(PureWindowsPath(commonpath(paths)) for paths in volumes.values())
+            paths = sorted({path for folder in anchors for path in (folder, *folder.parents)},
+                           key=lambda path: (-len(path.parts), natural_key(str(path))))
+            # Old workbooks did not store the actual roots selected in the import dialog.
+            self._folder_default = paths[0] if paths and (self._import_folders or len(folders) == 1) else None
+            with QSignalBlocker(combo):
+                combo.clear()
+                for path in map(str, paths):
+                    combo.addItem(path, path)
+                    combo.setItemData(combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
+            if folders and self._folder_path and combo.findData(self._folder_path) < 0:
+                self._folder_path = None
+                self._folder_level = 0
+        current = self._folder_path
+        if current is None and self._folder_default is not None:
+            current = str(self._folder_at_level(self._folder_default, self._folder_level))
+        with QSignalBlocker(combo):
+            combo.setCurrentIndex(combo.findData(current))
+        combo.setToolTip((current + "\n" if current else "") +
+                         "Choose an absolute path to set the folder depth for Filter By.")
+        combo.setVisible(self.group_by_combo.currentData() == "folder")
+        combo.setEnabled(bool(spectra))
+
+    def _folder_level_changed(self, index):
+        self._folder_path = self.folder_level_combo.itemData(index)
+        self._folder_level = 0
+        if self.group_by_combo.currentData() == "folder":
+            self._grouping_changed()
+        else:
+            self._refresh_folder_levels()
+
+    def _sort_tree(self, column):
+        order = (Qt.SortOrder.DescendingOrder if self._tree_sort == (column, Qt.SortOrder.AscendingOrder)
+                 else Qt.SortOrder.AscendingOrder)
+        self._tree_sort = column, order
+        self.tree.setSortingEnabled(True)
+        self.tree.sortItems(column, order)
+        self.tree.header().setSortIndicatorShown(True)
+
+    def _reset_tree_sort(self, _column):
+        self._tree_sort = None
+        self.tree.setSortingEnabled(False)
+        self.tree.header().setSortIndicatorShown(False)
+        self._rebuild_tree()
 
     def _rebuild_tree(self, *, remember_expansion=True):
         self._unfold_timer.stop()
@@ -1096,12 +1344,14 @@ class SpectraViewerWindow(QMainWindow):
         if remember_expansion:
             self._remember_all_expanded(self.tree.invisibleRootItem())
         self.tree.blockSignals(True)
+        self.tree.setSortingEnabled(False)
         self.tree.clear()
         self.spectrum_items = {}
         self._spectrum_groups_by_key = {}
         self._all_group_items = []
         group_by = self.group_by_combo.currentData()
-        fields = SPECTRUM_GROUP_FIELDS[group_by]
+        self._refresh_folder_levels()
+        fields = ("folder",) if group_by == "folder" else SPECTRUM_GROUP_FIELDS[group_by]
         has_poi = any(spectrum.identity.poi_seq is not None for spectrum in self.catalog.spectra)
         for label in TREE_COORDINATE_COLUMNS:
             self.tree.setColumnHidden(TREE_COLUMNS.index(label), not has_poi)
@@ -1114,7 +1364,7 @@ class SpectraViewerWindow(QMainWindow):
                 if kind == "die":
                     text = f"Die {value}" if isinstance(value, int) else value or "Unknown die"
                 else:
-                    text = value or {"wafer": "Unknown wafer", "lot": "Unknown lot", "pad": "(No PAD)"}[kind]
+                    text = value or {"wafer": "Unknown wafer", "lot": "Unknown lot", "pad": "(No PAD)", "folder": "(No Folder)"}[kind]
                 item = self._new_group_item(text, kind, leaf=leaf)
                 item.setText(TREE_COLUMNS.index(TREE_GROUP_COLUMNS[kind]), "" if value is None else str(value))
                 parent.addChild(item)
@@ -1128,7 +1378,7 @@ class SpectraViewerWindow(QMainWindow):
                     add_groups(item, members, depth + 1)
                 self._set_aggregate_state(item)
 
-        add_groups(self.tree.invisibleRootItem(), self.catalog.grouped(group_by))
+        add_groups(self.tree.invisibleRootItem(), self.catalog.grouped(group_by, folder_key=self._folder_key))
         if self.catalog.issues:
             errors = self._new_group_item("Load errors", "errors")
             errors.setFlags(errors.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
@@ -1147,47 +1397,108 @@ class SpectraViewerWindow(QMainWindow):
             if field in fields:
                 self._sort_group_level(field, descending)
         self._restore_expanded(self.tree.invisibleRootItem())
+        if self._tree_sort is not None:
+            self.tree.setSortingEnabled(True)
+            self.tree.sortItems(*self._tree_sort)
         self.tree.blockSignals(False)
         self._select_tree_keys()
         self._update_baseline_marker()
         self._refresh_placeholder()
 
-    def build_tree_menu(self):
-        menu = QMenu(self)
-        menu.setObjectName("spectrumTreeMenu")
-        menu.setStyleSheet("QMenu#spectrumTreeMenu::separator { height: 1px; background: palette(mid); margin: 5px 8px; }")
+        self.refresh_group_labels(emit_state=False)
+
+    def build_tree_menu(self, wafer=None, *, menu=None):
+        tree_context = menu is None
+        if tree_context:
+            menu = QMenu(self)
+            menu.setObjectName("spectrumTreeMenu")
+            menu.setStyleSheet("QMenu#spectrumTreeMenu::separator { height: 1px; background: palette(mid); margin: 5px 8px; }")
         menu.addAction("Check All Spectra", self.check_all_spectra)
         menu.addAction("Uncheck All Spectra", self.uncheck_all_spectra)
         menu.addSeparator()
         menu.addAction("Check Selected", self.check_selected_spectra).setEnabled(bool(self._selected_keys))
         menu.addAction("Uncheck Selected", self.uncheck_selected_spectra).setEnabled(bool(self._selected_keys))
+        highlight = menu.addAction("Highlight")
+        highlight.setCheckable(True)
+        highlight.setChecked(bool(self._selected_keys) and self._selected_keys <= self.highlighted_keys)
+        highlight.setEnabled(bool(self._selected_keys))
+        highlight.triggered.connect(self.highlight_selected_spectra)
+        menu.addAction('Clear Highlight', self.clear_highlights).setEnabled(bool(self.highlighted_keys))
+        self.group_options.mark_menu(menu)
+        flags = menu.addMenu("Set Test Flag")
+        flags.setEnabled(bool(self._selected_keys))
+        for value in self.test_flag_values:
+            flags.addAction("0 (Fallback)" if value == 0 else str(value),
+                            lambda _=False, value=value: self.set_test_flags(
+                                {key: value for key in self._selected_keys}))
+        unselected = {s.key for s in self.catalog.spectra
+                      if (wafer is None or (s.identity.wafer,s.identity.lot,s.identity.pad) == wafer)
+                      and (wafer is None or s.has_map_point)
+                      and s.key not in self._selected_keys}
+        for label, checked in (("Check Unselected",True),("Uncheck Unselected",False)):
+            menu.addAction(label, lambda _=False, checked=checked:self.set_spectrum_checks(
+                {key:checked for key in unselected})).setEnabled(bool(unselected))
+        identities = {(s.identity.wafer,s.identity.lot,s.identity.pad) for s in self.catalog.spectra
+                      if s.key in self._selected_keys}
+        identity = wafer if wafer is not None else next(iter(identities)) if len(identities) == 1 else None
+        for label, flags_only in (("Apply Check To Similar Wafer",False),("Apply Flag to Similar Wafer",True)):
+            menu.addAction(label, lambda _=False, flags_only=flags_only:
+                           self.apply_to_similar_wafer(identity,flags_only=flags_only)).setEnabled(identity is not None)
         menu.addSeparator()
         menu.addAction("Set as BSL", self.set_selected_as_baseline).setEnabled(len(self._selected_keys) == 1)
         menu.addAction("Clear BSL", self.clear_baseline).setEnabled(self.baseline_spectrum is not None)
+        if tree_context:
+            menu.addSeparator()
+            menu.addAction("Fold Tree", self.fold_tree)
+            menu.addAction("Unfold Tree", self.unfold_tree)
+            menu.addAction("Delete Tree", self.delete_selected_tree).setEnabled(
+                bool(self._selected_keys) and self._loader is None)
         menu.addSeparator()
-        menu.addAction("Fold Tree", self.fold_tree)
-        menu.addAction("Unfold Tree", self.unfold_tree)
-        menu.addAction("Delete Tree", self.delete_selected_tree).setEnabled(
-            bool(self._selected_keys) and self._loader is None)
-        menu.addSeparator()
-        menu.addAction("Export Checked Spectra…", self.choose_spectra_export).setEnabled(
-            bool(self._checked_keys) and self._loader is None and self._exporter is None)
+        export = menu.addMenu("Export Checked Spectra…")
+        for mode, label in (("original", "Original Folder"), ("wafer", "Wafer Folder"), ("group", "Group Folder")):
+            export.addAction(label, lambda _checked=False, mode=mode: self.choose_spectra_export(mode))
+        export.setEnabled(bool(self._checked_keys) and self._loader is None and self._exporter is None)
         return menu
 
-    def choose_spectra_export(self):
+    def apply_to_similar_wafer(self, wafer, *, flags_only=False):
+        from .die_selection import similar_wafer_flags, similar_wafer_selection
+        try:
+            updates, matched, skipped = (similar_wafer_flags(self.catalog.spectra,wafer,self.test_flags)
+                if flags_only else similar_wafer_selection(self.catalog.spectra,wafer,self._checked_keys))
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        if updates:
+            (self.set_test_flags if flags_only else self.set_spectrum_checks)(updates)
+        message = f"Applied {'flags to' if flags_only else 'to'} {len(matched)} similar wafers; skipped {len(skipped)}. X/Y tolerance: < 0.4 mm."
+        self.status.setText(message)
+        self.status.setToolTip('\n'.join(f"{' / '.join(identity)}: {reason}" for identity,reason in skipped))
+        if self.map_window is not None:
+            self.map_window.statusBar().showMessage(message)
+            self.map_window.statusBar().setToolTip(self.status.toolTip())
+
+    def choose_spectra_export(self, layout="original"):
         if self._exporter is not None or not self._checked_keys:
             return
         folder = QFileDialog.getExistingDirectory(self, "Export checked spectra")
         if folder:
-            self.export_checked_spectra(folder)
+            self.export_checked_spectra(folder, layout=layout)
 
-    def export_checked_spectra(self, folder):
+    def export_checked_spectra(self, folder, *, layout="original"):
         if self._exporter is not None or self._loader is not None:
             return
         if self.export_dialog is not None:
             self.export_dialog.close()
             self.export_dialog.deleteLater()
-        self.export_dialog = SpectraExportDialog([s.path for s in self.checked_spectra()], folder, self)
+        spectra = self.checked_spectra()
+        folders = None
+        if layout == "wafer":
+            folders = {s.path: (s.identity.wafer,) for s in spectra}
+        elif layout == "group":
+            groups = self.group_options.labels()
+            folders = {s.path: (self._group_caption(groups.get(s.key, {})) or "Unassigned", s.identity.wafer)
+                       for s in spectra}
+        self.export_dialog = SpectraExportDialog([s.path for s in spectra], folder, self, folders=folders)
         self._exporter = self.export_dialog.worker
         self._exporter.progress.connect(self._export_progress)
         self._exporter.completed.connect(self._export_completed)
@@ -1265,15 +1576,18 @@ class SpectraViewerWindow(QMainWindow):
         ids = participation_source_keys(frame)
         excluded = [key for key, source in zip(ids, spectra) if source.key not in self._checked_keys]
         view = self._data_selection_view
+        flags = frame.iloc[:, :0].assign(TestFlag=[self.test_flags.get(source.key, 0) for source in spectra])
         return FrameSelectionDialog(frame, excluded, self, prefix_raw=True,
+                                      extra_frames=[("Order", flags)],
                                       filters=view.get("filters"), row_bools=view.get("row_bools"),
                                       group_bools=view.get("group_bools"), show=view.get("show", "all"),
                                       search=view.get("search", ""), hide_excluded=view.get("hide_excluded", False),
                                       context=view.get("context"))
 
-    def set_spectra_info_source(self, source):
+    def set_spectra_info_source(self, source, *, reference_columns=None):
         """Bind current original-order Raw Data and row-aligned Reference frames."""
         self._spectra_info_source = source
+        self._spectra_info_reference_columns = reference_columns
         self._refresh_placeholder()
         self.schedule_spectra_info_refresh()
 
@@ -1281,15 +1595,30 @@ class SpectraViewerWindow(QMainWindow):
         if self.info_window is not None and not sip.isdeleted(self.info_window) and self.info_window.isVisible():
             self._info_refresh_timer.start()
 
+    def schedule_spectra_info_mapping_refresh(self, first, last):
+        if first.column() == 0 or first.column() <= 2 <= last.column():
+            self.schedule_spectra_info_refresh()
+
     def spectra_info(self):
         from .spectra_info import build_spectra_info
-        if self._spectra_info_source is None:
-            raise ValueError("Spectra Info requires the source Match Workbook's Raw Data and Reference.")
         sources = self.catalog.spectra
-        raw, reference = self._spectra_info_source()
+        raw, reference = self._spectra_info_source() if self._spectra_info_source is not None else (None, None)
+        defaults = self._spectra_info_reference_columns
+        columns = defaults() if defaults is not None else None
+        if columns is not None:
+            columns = set(columns) | self.info_included_columns
         return build_spectra_info(raw, reference, sources, checked_keys=self._checked_keys,
                                   visible_keys=self._checked_keys, verify_timestamp=self.verify_spectra_time_action.isChecked(),
-                                  flags=self.test_flags)
+                                  flags=self.test_flags, reference_columns=columns)
+
+    def spectra_group_rows(self):
+        from .spectra_info import group_rows_in_raw_order
+
+        if self._spectra_info_source is None:
+            return None
+        raw, _reference = self._spectra_info_source()
+        return group_rows_in_raw_order(raw, self.catalog.spectra,
+                                       verify_timestamp=self.verify_spectra_time_action.isChecked())
 
     def open_spectra_info(self):
         from .spectra_info_ui import SpectraInfoWindow
@@ -1303,15 +1632,92 @@ class SpectraViewerWindow(QMainWindow):
         if self.info_window.problems:
             QMessageBox.warning(self.info_window, "Spectra Info matching issues",
                                 "\n".join(self.info_window.problems[:8]) + "\nResolve these issues before exporting or copying.")
+        elif not self.info_columns_configured:
+            self.info_window.open_column_picker()
         return self.info_window
 
     def _refresh_spectra_info(self):
+        self.group_options.refresh_order()
         if self.info_window is not None and not sip.isdeleted(self.info_window) and self.info_window.isVisible():
             self.info_window.refresh()
+
+    def add_edit_history_actions(self, window):
+        """Window-local shortcuts share report/flag history without reaching parent WKB edits."""
+        for name, shortcut, create in (("undo", "Ctrl+Z", self.edit_history.createUndoAction),
+                                       ("redo", "Ctrl+Shift+Z", self.edit_history.createRedoAction)):
+            action = create(window, name.title())
+            action.setShortcut(QKeySequence(shortcut))
+            action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            window.addAction(action)
+            setattr(window, name + "_action", action)
+
+    def record_edit(self, title, undo, redo):
+        self.edit_history.push(_SpectraEdit(title,undo,redo))
+
+    def refresh_group_labels(self, *, emit_state=True):
+        if not hasattr(self, 'group_options'):
+            return
+        blocked = self.tree.blockSignals(True)
+        for item in self._all_group_items:
+            if item.data(0, ROLE_KIND) == 'wafer':
+                keys = set()
+                self._spectrum_descendants(item,keys)
+                mark = self.group_options.mark_caption(keys)
+                base = item.data(0, ROLE_BASE_TEXT) or item.text(0)
+                item.setText(0, f'{base} | {mark}' if mark else base)
+                item.setToolTip(0,item.text(0))
+        self.tree.blockSignals(blocked)
+        if self.color_mode in ("testflag", "group"):
+            self._refresh_plots()
+        for legend in self.legends.values():
+            self._refresh_legend(legend,[legend.item(i).data(Qt.ItemDataRole.UserRole) for i in range(legend.count())])
+        self._sync_map()
+        if emit_state:
+            self.stateChanged.emit()
+
+    def delete_info_columns(self, tab, columns):
+        hidden = [set(names) for names in self.info_deleted_columns]
+        hidden[0 if tab == 1 else tab].update(columns)
+        self.set_info_columns(hidden, "Delete report columns")
+
+    def restore_info_columns(self, tab, columns):
+        hidden = [set(names) for names in self.info_deleted_columns]
+        columns = set(columns)
+        hidden[0 if tab == 1 else tab].difference_update(columns)
+        included = self.info_included_columns | columns if tab != 2 else self.info_included_columns
+        self.set_info_columns(hidden, "Restore report columns", included=included)
+
+    def set_info_columns(self, hidden, title="Choose report columns", *, included=None):
+        from .spectra_info import normalize_info_column_choices
+
+        previous = ([set(names) for names in self.info_deleted_columns], set(self.info_included_columns))
+        updated = normalize_info_column_choices(hidden, previous[1] if included is None else included)
+        if updated != previous:
+            self.record_edit(title, lambda: self._apply_info_columns(*previous),
+                             lambda: self._apply_info_columns(*updated))
+
+    def _apply_info_columns(self, hidden, included):
+        self.info_deleted_columns = [set(names) for names in hidden]
+        self.info_included_columns = set(included)
+        self.stateChanged.emit()
+        self._info_refresh_timer.stop()
+        self._refresh_spectra_info()
 
     def set_test_flags(self, updates):
         if any(type(value) is not int for value in updates.values()):
             raise ValueError("Test Flags must be integers.")
+        valid = {source.key for source in self.catalog.spectra}
+        changes = {key: value for key, value in updates.items()
+                   if key in valid and value != self.test_flags.get(key, 0)}
+        if changes:
+            before = {key: self.test_flags.get(key, 0) for key in changes}
+            self.edit_history.push(_SpectraEdit("Set Test Flag",
+                lambda: self._apply_test_flags(before), lambda: self._apply_test_flags(changes)))
+        else:
+            self._sync_map()
+            self.stateChanged.emit()
+
+    def _apply_test_flags(self, updates):
         valid = {source.key for source in self.catalog.spectra}
         for key, value in updates.items():
             if key in valid:
@@ -1321,8 +1727,7 @@ class SpectraViewerWindow(QMainWindow):
                     self.test_flags[key] = value
                 else:
                     self.test_flags.pop(key, None)
-        self._sync_map()
-        self.stateChanged.emit()
+        self.group_options.flags_changed()
 
     def open_test_flags(self):
         from .spectra_info_ui import TestFlagDialog
@@ -1412,6 +1817,7 @@ class SpectraViewerWindow(QMainWindow):
             return
         remaining = {source.key for source in self.catalog.spectra}
         self._checked_keys.intersection_update(remaining)
+        self._apply_highlights(self.highlighted_keys & remaining)
         self.test_flags = {key: value for key, value in self.test_flags.items()
                            if key in remaining}
         self._selected_keys.clear()
@@ -1434,10 +1840,47 @@ class SpectraViewerWindow(QMainWindow):
     def uncheck_selected_spectra(self):
         self._set_selected_spectra_checked(False)
 
+    def highlight_selected_spectra(self, enabled=True):
+        before = set(self.highlighted_keys)
+        after = before | self._selected_keys if enabled else before - self._selected_keys
+        if before != after:
+            self.record_edit('Highlight spectra', lambda:self._apply_highlights(before),
+                             lambda:self._apply_highlights(after))
+
+    def _apply_highlights(self, keys):
+        self.highlighted_keys = set(keys) & {s.key for s in self.catalog.spectra}
+        for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
+            panel.set_emphasized_keys(self.highlighted_keys)
+        for window in self.floating_plot_windows.values():
+            window.panel.set_emphasized_keys(self.highlighted_keys)
+        self._sync_legend_selection()
+        self._sync_map()
+        self.stateChanged.emit()
+
+    def clear_highlights(self):
+        before = set(self.highlighted_keys)
+        if before:
+            self.record_edit('Clear Highlight', lambda: self._apply_highlights(before),
+                             lambda: self._apply_highlights(set()))
+
     def _set_selected_spectra_checked(self, checked):
         if not self._selected_keys:
             return
         self.set_spectrum_checks({key: checked for key in self._selected_keys})
+
+    def _change_chart_checks(self, keys, checked):
+        valid = {source.key for source in self.catalog.spectra}
+        changed = {key for key in keys & valid if (key in self._checked_keys) != checked}
+        if changed:
+            self.set_spectrum_checks({key: checked for key in changed})
+        return changed
+
+    def _set_chart_flags(self, keys):
+        from .plotting.selection import ask_test_flag
+
+        value = ask_test_flag(self)
+        if value is not None:
+            self.set_test_flags({key: int(value or 0) for key in keys})
 
     def set_spectrum_checks(self, updates):
         valid = {s.key for s in self.catalog.spectra}
@@ -1515,6 +1958,8 @@ class SpectraViewerWindow(QMainWindow):
             return
         spectra = group_item.data(0, ROLE_SPECTRA) or ()
         blocked = self.tree.blockSignals(True)
+        sorting = self.tree.isSortingEnabled()
+        self.tree.setSortingEnabled(False)
         try:
             for spectrum in spectra:
                 identity = spectrum.identity
@@ -1566,6 +2011,7 @@ class SpectraViewerWindow(QMainWindow):
                 self.spectrum_items[spectrum.key] = leaf
             self._sort_spectrum_group(group_item)
         finally:
+            self.tree.setSortingEnabled(sorting)
             self.tree.blockSignals(blocked)
 
     @staticmethod
@@ -1684,27 +2130,79 @@ class SpectraViewerWindow(QMainWindow):
     @property
     def color_mode(self):
         # A 3σ curve represents multiple files, so retain one wafer/channel key.
-        return "wafer" if self._analysis_mode == "3sigma" else self._color_mode
+        return "wafer" if self._analysis_mode in WAFER_AGGREGATES else self._color_mode
 
     def set_color_mode(self, mode):
-        if mode not in ("wafer", "sme"):
+        if mode not in ("wafer", "sme", "folder", "testflag", "group"):
             raise ValueError("Unknown spectrum color mode")
         self._color_mode = mode
         self._refresh_plots()
+
+    def _group_color_level_changed(self, index):
+        self._group_color_level = self.group_color_level_combo.itemData(index)
+        self._refresh_plots()
+
+    def _group_caption(self, labels):
+        parts = labels.get("mark", "").split("/")
+        mark = "/".join(parts[:self._group_color_level or None])
+        return " ".join(part for part in (mark, labels.get("head")) if part)
+
+    def _refresh_group_color_levels(self):
+        combo = self.group_color_level_combo
+        active = self.color_mode == "group"
+        combo.setVisible(active)
+        if not active:
+            return
+
+        depth = 1
+        colors = {}
+        for key, labels in self.group_options.labels().items():
+            depth = max(depth, labels["mark"].count("/") + 1)
+            group = self._group_caption(labels)
+            if group:
+                colors[key] = group
+        self._group_color_labels = colors
+
+        levels = [0, *range(1, depth + 1)]
+        if self._group_color_level > depth:
+            levels.append(self._group_color_level)
+        with QSignalBlocker(combo):
+            if [combo.itemData(i) for i in range(combo.count())] != levels:
+                combo.clear()
+                combo.addItem("Deepest", 0)
+                for level in levels[1:]:
+                    combo.addItem(f"Level {level}", level)
+            combo.setCurrentIndex(combo.findData(self._group_color_level))
+
+    def _color_assignments(self):
+        if self.color_mode == "group":
+            return self._group_color_labels
+        return frozenset(self.test_flags.items()) if self.color_mode == 'testflag' else None
 
     def _color_key(self, spectrum, channel):
         if self._color_key_revision != self._plot_revision:
             self._color_key_revision = self._plot_revision
             self._color_keys.clear()
             self._color_order.clear()
-        cache_key = id(spectrum), id(channel), self.color_mode
+        mode = self.color_mode
+        value = None
+        if mode == "testflag":
+            value = str(self.test_flags.get(spectrum.key, 0))
+        elif mode == "group":
+            value = self._group_color_labels.get(spectrum.key, "Unassigned")
+        cache_key = (id(spectrum), id(channel), mode, value)
         cached = self._color_keys.get(cache_key)
         if cached is not None:
             return cached
-        identity = spectrum.identity
-        individual = self.color_mode == "sme"
-        key = WaferChannelKey(identity.wafer, channel.key, identity.lot, identity.pad,
-                              spectrum.key if individual else "", spectrum.path.name if individual else "")
+        if mode == "folder":
+            value = str(self._source_folder(spectrum))
+        if value is not None:
+            key = WaferChannelKey("", channel.key, category=mode, category_value=value)
+        else:
+            identity = spectrum.identity
+            individual = mode == "sme"
+            key = WaferChannelKey(identity.wafer, channel.key, identity.lot, identity.pad,
+                                  spectrum.key if individual else "", spectrum.path.name if individual else "")
         self._color_keys[cache_key] = key
         if key not in self._color_order:
             self._color_order[key] = key.sort_key
@@ -1715,9 +2213,9 @@ class SpectraViewerWindow(QMainWindow):
         if revision != self._analysis_cache_revision:
             self._analysis_cache_revision = revision
             self._residual_cache.clear()
-            self._sigma_cache.clear()
+            self._aggregate_cache.clear()
             self._analysis_segments.clear()
-        signature = revision, self._analysis_mode, self.color_mode, frozenset(self._checked_keys)
+        signature = revision, self._analysis_mode, self.color_mode, self._color_assignments(), frozenset(self._checked_keys)
         cached = self._analysis_segments.get(metric)
         if self._analysis_mode != "original" and cached is not None and cached[0] == signature:
             self._analysis_notes.update(cached[2])
@@ -1750,23 +2248,24 @@ class SpectraViewerWindow(QMainWindow):
                         values,
                     )
                 )
-        if self._analysis_mode == "3sigma":
+        aggregate = WAFER_AGGREGATES.get(self._analysis_mode)
+        if aggregate is not None:
             aggregated = {}
             for key, segments in groups.items():
                 membership = tuple(s.spectrum_key for s in segments)
-                cache_key = metric, key
-                previous = self._sigma_cache.get(cache_key)
+                cache_key = self._analysis_mode, metric, key
+                previous = self._aggregate_cache.get(cache_key)
                 if previous is None or previous[0] != membership:
                     try:
-                        result = three_sigma_series(SpectralSeries(s.x, s.y) for s in segments)
+                        result = aggregate(SpectralSeries(s.x, s.y) for s in segments)
                     except ValueError as error:
                         result = str(error)
-                    self._sigma_cache[cache_key] = membership, result
-                result = self._sigma_cache[cache_key][1]
+                    self._aggregate_cache[cache_key] = membership, result
+                result = self._aggregate_cache[cache_key][1]
                 if isinstance(result, str):
                     notes[key, metric] = f"{key.legend_label} · {metric}: {result}"
                     continue
-                aggregated[key] = [CurveSegment(f"3sigma:{key!r}", result.wavelength, result.values,
+                aggregated[key] = [CurveSegment(f"{self._analysis_mode}:{key!r}", result.wavelength, result.values,
                                                 frozenset(membership))]
             groups = aggregated
         if self._analysis_mode != "original":
@@ -1814,15 +2313,21 @@ class SpectraViewerWindow(QMainWindow):
             legend.blockSignals(False)
         for index, key in enumerate(channel_keys):
             item = legend.item(index)
+            label = self.group_options.legend_label(key)
+            if item.text() != label:
+                item.setText(label)
             angle = self._angle_two(key)
-            info = f"{self._analysis_mode}:{angle}"
+            info = f"{self._analysis_mode}:{angle}:{label}"
             if item.data(Qt.ItemDataRole.UserRole + 2) != info:
                 item.setToolTip(
-                f"{key.legend_label}\nDouble-click to hide or restore this wafer/channel in all plots.\n"
+                    f"{label}\nClick to select the checked spectra in this entry.\n"
+                    "Double-click to hide or restore these curves in all plots.\n"
                 f"Source: {key.spectrum_key or ' · '.join((key.wafer, key.lot, key.pad))}\n"
                 f"Angle 2: {angle}\n"
                 + ("3σ = 3 × sample SD (n−1), per Wafer/channel; n ≥ 2 at each exact wavelength."
                    if self._analysis_mode == "3sigma" else
+                   "Average of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength."
+                   if self._analysis_mode == "average" else
                    "Residual = measured − BSL at exact wavelengths; no interpolation or phase wrapping."
                    if self._analysis_mode == "residual" else "Original measured spectrum.")
                 )
@@ -1851,6 +2356,12 @@ class SpectraViewerWindow(QMainWindow):
             if spectrum.key in self._selected_keys
             for channel in spectrum.channels
         }
+        highlighted = {
+            self._color_key(spectrum, channel)
+            for spectrum in self.checked_spectra()
+            if spectrum.key in self.highlighted_keys
+            for channel in spectrum.channels
+        }
         for legend in self.legends.values():
             blocked = legend.blockSignals(True)
             first_new = None
@@ -1858,16 +2369,19 @@ class SpectraViewerWindow(QMainWindow):
                 item = legend.item(index)
                 key = item.data(Qt.ItemDataRole.UserRole)
                 active = key in selected
+                emphasized = key in highlighted
                 font = item.font()
-                if item.isSelected() != active or font.bold() != active:
+                if (item.isSelected() != active or font.bold() != (active or emphasized)
+                        or bool(item.data(ROLE_HIGHLIGHT)) != emphasized):
                     legend.selectionModel().select(
                         legend.indexFromItem(item),
                         QItemSelectionModel.SelectionFlag.Select if active
                         else QItemSelectionModel.SelectionFlag.Deselect,
                     )
-                    font.setBold(active)
+                    font.setBold(active or emphasized)
                     item.setFont(font)
-                    item.setIcon(_line_icon(self._color_for(key), selected=active))
+                    item.setIcon(_line_icon(self._color_for(key), selected=active, highlighted=emphasized))
+                    item.setData(ROLE_HIGHLIGHT, emphasized)
                     if active and first_new is None:
                         first_new = item
             legend.blockSignals(blocked)
@@ -1886,13 +2400,20 @@ class SpectraViewerWindow(QMainWindow):
         blocked = self.color_by_combo.blockSignals(True)
         self.color_by_combo.setCurrentIndex(self.color_by_combo.findData(self.color_mode))
         self.color_by_combo.blockSignals(blocked)
-        self.color_by_combo.setEnabled(self._analysis_mode != "3sigma")
+        aggregate_by_wafer = self._analysis_mode in WAFER_AGGREGATES
+        self.color_by_combo.setEnabled(not aggregate_by_wafer)
+        self._refresh_group_color_levels()
+        self._refresh_folder_levels()
         self.color_by_combo.setToolTip(
-            "3σ summarizes checked files per Wafer/channel; colors remain per Wafer/channel."
-            if self._analysis_mode == "3sigma" else "Color by Wafer ID/Lot/PAD or by individual SME file, with distinct channel colors.")
+            "Colors follow Wafer ID / Lot / PAD and channel in this plot mode."
+            if aggregate_by_wafer else
+            "Color by Wafer ID/Lot/PAD, SME file, source Folder, TestFlag or applied Group, with distinct channel colors.")
         self._legend_angles = {}
-        available = {self._color_key(s, c)
-                     for s in self.catalog.spectra for c in s.channels}
+        self._color_members = {}
+        for source in self.catalog.spectra:
+            for channel in source.channels:
+                self._color_members.setdefault(self._color_key(source,channel),set()).add(source.key)
+        available = set(self._color_members)
         for key in sorted(available, key=lambda key: self._color_order[key]):
             self._color_for(key)
         large = self.isVisible() and sum(channel.numeric.size for spectrum in checked
@@ -1931,9 +2452,15 @@ class SpectraViewerWindow(QMainWindow):
         colors = self._color_for
         families = {"N": "NCS", "C": "NCS", "S": "NCS", "psi_delta": "Psi Delta",
                     "mueller": "Mueller", "reflectance": "Reflectance"}
+        hidden_spectra = {
+            family: {spectrum.key for spectrum in checked
+                     if self._wafer_identity(spectrum) in wafers}
+            for family, wafers in self._hidden_wafers.items() if wafers
+        }
         signatures = {
-            key: (self._plot_revision, frozenset(self._checked_keys), self._analysis_mode, self.color_mode,
-                  self._baseline_key if self._analysis_mode == "residual" else None)
+            key: (self._plot_revision, frozenset(self._checked_keys), self._analysis_mode, self.color_mode, self._color_assignments(),
+                  self._baseline_key if self._analysis_mode == "residual" else None,
+                  frozenset(hidden_spectra.get(family, ())))
             for key, family in families.items()
         }
         changed_panels = []
@@ -1946,8 +2473,19 @@ class SpectraViewerWindow(QMainWindow):
                                  hidden_keys=self._hidden_channel_keys)
             changed_panels.append(panel)
 
+        metric_families = {metric: family for family, metrics in LEGEND_METRICS.items()
+                           for metric in metrics}
+
         def curves_for(metric):
-            return lambda: self._curve_groups(self._segments_for(metric), colors)
+            hidden = hidden_spectra.get(metric_families[metric])
+            def groups():
+                series = self._segments_for(metric)
+                if hidden:
+                    series = {key: [segment for segment in segments
+                                    if (segment.spectrum_keys or {segment.spectrum_key}) - hidden]
+                              for key, segments in series.items()}
+                return self._curve_groups(series, colors)
+            return groups
 
         for metric in ("N", "C", "S", "reflectance"):
             if metric not in visible_views or self._rendered_view_signatures.get(metric) == signatures[metric]:
@@ -2069,6 +2607,13 @@ class SpectraViewerWindow(QMainWindow):
             self.status.setText(f"Drawing {done} / {self._plot_paint_total} plots…")
         self._plot_paint_timer.start(0 if self._pending_plot_paints else 16)
 
+    def _view_all_plots(self):
+        for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
+            panel.view_all()
+        for window in self.floating_plot_windows.values():
+            if not sip.isdeleted(window):
+                window.panel.view_all()
+
     def open_plot_window(self, source: SpectrumPlotPanel):
         window = self.floating_plot_windows.get(source)
         if window is not None and not sip.isdeleted(window):
@@ -2081,7 +2626,7 @@ class SpectraViewerWindow(QMainWindow):
         window.panel.spectraSelected.connect(self.select_spectrum_keys)
         self.floating_plot_windows[source] = window
         window.destroyed.connect(
-            lambda _=None, panel=source: self.floating_plot_windows.pop(panel, None)
+            lambda _=None, panel=source, windows=self.floating_plot_windows: windows.pop(panel, None)
         )
         window.show()
         window.raise_()
@@ -2097,6 +2642,10 @@ class SpectraViewerWindow(QMainWindow):
                 continue
             window.sync_from(source)
 
+    def _legend_clicked(self, item: QListWidgetItem):
+        key = item.data(Qt.ItemDataRole.UserRole)
+        self.select_spectrum_keys(self._checked_keys.intersection(self._color_members.get(key, ())))
+
     def _legend_double_clicked(self, item: QListWidgetItem):
         key = item.data(Qt.ItemDataRole.UserRole)
         self.toggle_channel(key)
@@ -2104,9 +2653,30 @@ class SpectraViewerWindow(QMainWindow):
     def show_all_channels(self, section):
         legend = self.legends[section]
         keys = {legend.item(index).data(Qt.ItemDataRole.UserRole) for index in range(legend.count())}
-        if self._hidden_channel_keys & keys:
+        if self._hidden_channel_keys & keys or self._hidden_wafers.get(section):
             self._hidden_channel_keys.difference_update(keys)
+            self._hidden_wafers.pop(section, None)
             self._refresh_plots()
+
+    @staticmethod
+    def _wafer_identity(spectrum):
+        identity = spectrum.identity
+        return identity.wafer, identity.lot, identity.pad
+
+    def _set_legend_wafer_visible(self, section, wafer, visible, wafer_keys):
+        hidden = self._hidden_wafers.setdefault(section, set())
+        if visible:
+            hidden.discard(wafer)
+            keys = wafer_keys[wafer]
+            if keys <= self._hidden_channel_keys:
+                # Bulk/channel hiding can leave every key for this wafer off.
+                # Keep other hidden wafers off if they share its color group.
+                hidden.update(other for other, groups in wafer_keys.items()
+                              if other != wafer and groups & keys and groups <= self._hidden_channel_keys)
+                self._hidden_channel_keys.difference_update(keys)
+        else:
+            hidden.add(wafer)
+        self._refresh_plots()
 
     def build_legend_menu(self, section):
         menu = QMenu(self.legends[section])
@@ -2114,7 +2684,7 @@ class SpectraViewerWindow(QMainWindow):
         keys = {legend.item(index).data(Qt.ItemDataRole.UserRole) for index in range(legend.count())}
         menu.addAction("Show All", lambda: self.show_all_channels(section)).setEnabled(bool(keys & self._hidden_channel_keys))
         menu.addAction("Hide All", lambda: self.hide_all_channels(section)).setEnabled(bool(keys - self._hidden_channel_keys))
-        select = _ViewMenu("Select Channel", menu)
+        select = SpectrumViewMenu("Select Channel", menu)
         menu.addMenu(select).setEnabled(bool(keys))
         channel_actions = {}
         for channel in sorted({key.channel for key in keys}, key=lambda channel: channel.sort_key):
@@ -2124,16 +2694,39 @@ class SpectraViewerWindow(QMainWindow):
             action.triggered.connect(lambda visible, key=channel: self.set_channel_visible(key, visible))
             channel_actions[channel] = action
 
+        wafers = SpectrumViewMenu("Select Wafer", menu)
+        metrics = LEGEND_METRICS[section]
+        wafer_keys = {}
+        for spectrum in self.checked_spectra():
+            for channel in spectrum.channels:
+                key = self._color_key(spectrum, channel)
+                if key in keys and any(channel.series(metric) is not None for metric in metrics):
+                    wafer_keys.setdefault(self._wafer_identity(spectrum), set()).add(key)
+        menu.addMenu(wafers).setEnabled(bool(wafer_keys))
+        wafer_actions = {}
+        for wafer in sorted(wafer_keys, key=lambda identity: tuple(map(natural_key, identity))):
+            action = wafers.addAction(" · ".join(filter(None, wafer)) or "(Blank Wafer ID)")
+            action.setCheckable(True)
+            action.triggered.connect(lambda visible, identity=wafer:
+                                     self._set_legend_wafer_visible(section, identity, visible, wafer_keys))
+            wafer_actions[wafer] = action
+
         def sync_actions(_checked=False):
-            menu.actions()[0].setEnabled(bool(keys & self._hidden_channel_keys))
-            menu.actions()[1].setEnabled(bool(keys - self._hidden_channel_keys))
+            hidden_wafers = self._hidden_wafers.get(section, ())
+            menu.actions()[0].setEnabled(bool(keys & self._hidden_channel_keys or hidden_wafers))
+            visible_wafers = {wafer for wafer, groups in wafer_keys.items()
+                              if wafer not in hidden_wafers and groups - self._hidden_channel_keys}
+            menu.actions()[1].setEnabled(bool(visible_wafers) if wafer_keys else bool(keys - self._hidden_channel_keys))
             for channel, action in channel_actions.items():
                 action.setChecked(any(key.channel == channel and key not in self._hidden_channel_keys for key in keys))
+            for wafer, action in wafer_actions.items():
+                action.setChecked(wafer in visible_wafers)
 
-        for action in (*menu.actions()[:2], *channel_actions.values()):
+        for action in (*menu.actions()[:2], *channel_actions.values(), *wafer_actions.values()):
             action.triggered.connect(sync_actions)
         menu.aboutToShow.connect(sync_actions)
         select.aboutToShow.connect(sync_actions)
+        wafers.aboutToShow.connect(sync_actions)
         sync_actions()
         return menu
 
@@ -2163,12 +2756,6 @@ class SpectraViewerWindow(QMainWindow):
         keys = {self._color_key(s, c) for s in self.catalog.spectra
                 for c in s.channels if c.key == key}
         return bool(keys) and keys <= self._hidden_channel_keys
-
-    def _show_view_menu(self, global_position):
-        menu = _ViewMenu(self)
-        for key, _label in VIEW_LABELS:
-            menu.addAction(self.view_actions[key])
-        menu.exec(global_position)
 
     def _view_visibility_changed(self, _checked: bool):
         self._refresh_plots()
@@ -2246,11 +2833,12 @@ class SpectraViewerWindow(QMainWindow):
     def open_wafer_map(self):
         if self.map_window is not None and not sip.isdeleted(self.map_window):
             self._sync_map()
-            self.map_window.show()
-            self.map_window.raise_()
-            self.map_window.activateWindow()
+            self.map_window.show_selection()
             return self.map_window
         self.map_window = SpectraMapWindow(pin_owner=self)
+        self.map_window.selection_menu_factory = self.build_tree_menu
+        self.add_edit_history_actions(self.map_window)
+        self.map_window.set_edit_history_actions(self.map_window.undo_action, self.map_window.redo_action)
         self.map_window.spectra_selected.connect(self.select_spectrum_keys)
         self.map_window.check_selected_requested.connect(self.check_selected_spectra)
         self.map_window.uncheck_selected_requested.connect(self.uncheck_selected_spectra)
@@ -2258,9 +2846,7 @@ class SpectraViewerWindow(QMainWindow):
         self.map_window.test_flags_changed.connect(self.set_test_flags)
         self.map_window.destroyed.connect(self._map_window_destroyed)
         self._sync_map()
-        self.map_window.show()
-        self.map_window.raise_()
-        self.map_window.activateWindow()
+        self.map_window.show_selection()
         return self.map_window
 
     def _map_window_destroyed(self, *_args):
@@ -2271,6 +2857,8 @@ class SpectraViewerWindow(QMainWindow):
         if self.map_window is None or sip.isdeleted(self.map_window):
             return
         self.map_window.update_test_flags(self.test_flags, flag_values=self.test_flag_values)
+        self.map_window.update_groups(self.group_options.labels())
+        self.map_window.update_highlights(self.highlighted_keys)
         signature = (
             tuple(
                 (spectrum.key, id(spectrum))
@@ -2318,6 +2906,7 @@ class SpectraViewerWindow(QMainWindow):
         for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
             panel.cancel_rendering()
         if self._loader is not None:
+            self._load_cancel_requested = True
             self._loader.requestInterruption()
             if not self._loader.wait(2000):
                 self._loader.wait()

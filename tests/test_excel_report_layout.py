@@ -333,8 +333,11 @@ class ExcelReportLayoutTests(unittest.TestCase):
             for native in (True, False):
                 book = load_workbook(self.window.export_excel(Path(folder) / f"{native}.xlsx", native=native))
                 books.append(book)
-                self.assertEqual([s.title for s in book if s.sheet_state == "visible"],
-                                 ["Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)"])
+                expected = ["Match Original (WO Card)", "Match Wafer (WO Card)", "RSQ (WO Card)",
+                            "Wafer Mean Sigma (WO Card)"]
+                if native:
+                    expected.append("Mean&STD")
+                self.assertEqual([s.title for s in book if s.sheet_state == "visible"], expected)
                 sheet = book["Match Original (WO Card)"]
                 self.assertEqual(sheet["A1"].value, "CD")
                 self.assertEqual(fixtures.source_cell(sheet, 'CD', 2).value, "1.000")

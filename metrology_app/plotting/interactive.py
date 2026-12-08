@@ -1,13 +1,16 @@
 """PyQtGraph navigation and frame rules shared by interactive plots."""
 
 from decimal import Decimal
+from html import unescape
 from math import ceil, isfinite
 
 import pyqtgraph as pg
-from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
+from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
-from PyQt6.QtWidgets import QAbstractScrollArea, QApplication
+from PyQt6.QtWidgets import QAbstractScrollArea, QApplication, QGraphicsWidget, QWidgetAction
+from .axis_range import ManualRangeAxis, PlotAxisRangeEditor
 from .curve import ResponsivePlotDataItem
+from .selection import CurveSelection
 
 
 class _VerticalBoundaries(pg.GraphicsObject):
@@ -39,7 +42,7 @@ class _VerticalBoundaries(pg.GraphicsObject):
         painter.drawLines(lines)
 
 
-def place_legend_above_frame(plot, *, columns=2):
+def place_legend_above_frame(plot, *, columns=2, preserve_frame_width=False):
     """Host this plot's legend in the reserved header row, never over the data.
 
     PyQtGraph anchors legends inside the ViewBox by default, where they cover
@@ -53,16 +56,18 @@ def place_legend_above_frame(plot, *, columns=2):
     if legend is None:
         legend = item.addLegend(offset=None)
     legend.setColumnCount(max(1, int(columns)))
-    if legend.parentItem() is not item:
-        legend.setParentItem(item)
     caption = getattr(plot, "title_label", None)
     alignment = (Qt.AlignmentFlag.AlignBottom if caption is not None
                  else Qt.AlignmentFlag.AlignVCenter)
     if getattr(plot, "_legend_in_header", None) is not legend:
-        item.layout.addItem(
-            legend, 0, 1,
-            Qt.AlignmentFlag.AlignLeft | alignment,
-        )
+        if preserve_frame_width:
+            # Keep long comparison names from widening just one plot column.
+            header = QGraphicsWidget(item)
+            legend.setParentItem(header)
+            item.layout.addItem(header, 0, 1)
+        else:
+            legend.setParentItem(item)
+            item.layout.addItem(legend, 0, 1, Qt.AlignmentFlag.AlignLeft | alignment)
         plot._legend_in_header = legend
     if legend.items:
         # Keep the entries side by side: a stretched legend would push the last
@@ -75,6 +80,8 @@ def place_legend_above_frame(plot, *, columns=2):
         plot._caption_header_height = max(46, ceil(caption.fontMetrics().height() + 4
                                                   + legend.preferredSize().height() + 4))
         item.layout.setRowFixedHeight(0, plot._caption_header_height)
+    elif preserve_frame_width:
+        item.layout.setRowFixedHeight(0, ceil(legend.preferredSize().height()))
     item.layout.invalidate()
     return legend
 
@@ -105,7 +112,9 @@ class _PlotViewBox(pg.ViewBox):
         """Honor PyQtGraph Auto Range without adding blank X margins."""
         super().autoRange(padding=padding, items=items, item=item)
         if self._fixed_auto_x_range is not None:
-            self.setXRange(*self._fixed_auto_x_range, padding=0)
+            low, high = self._fixed_auto_x_range
+            self.setLimits(xMin=low, xMax=high)
+            self.setXRange(low, high, padding=0)
 
     def childrenBounds(self, *args, **kwargs):
         bounds = super().childrenBounds(*args, **kwargs)
@@ -116,15 +125,21 @@ class _PlotViewBox(pg.ViewBox):
             bounds[1] = [low, high]
         return bounds
 
-    def enableAutoRange(self, *args, **kwargs):
-        super().enableAutoRange(*args, **kwargs)
+    def enableAutoRange(self, axis=None, enable=True, x=None, y=None):
+        if (getattr(self, "_fixed_auto_x_range", None) is not None
+                and x is None and y is None and enable
+                and axis in (None, self.XYAxes, self.XAxis, "xy", "x")):
+            low, high = self._fixed_auto_x_range
+            self.setLimits(xMin=low, xMax=high)
+        super().enableAutoRange(axis, enable, x, y)
         # A scrolled-out card may not paint yet; Auto Scale must still take effect.
         if getattr(self, "_autoRangeNeedsUpdate", False) and hasattr(self, "addedItems"):
             self.updateAutoRange()
 
 
-class _ValueAxis(pg.AxisItem):
+class _ValueAxis(ManualRangeAxis):
     """Unscaled Y axes show complete values, even on a large narrow range."""
+    value_decimals = None
 
     def updateAutoSIPrefix(self):
         if self.autoSIPrefix:
@@ -141,6 +156,11 @@ class _ValueAxis(pg.AxisItem):
         step = abs(spacing * scale)
         if self.autoSIPrefix or not isfinite(step) or step == 0:
             return super().tickStrings(values, scale, spacing)
+        if self.value_decimals is not None:
+            from .annotations import value_formatter
+            scientific = step < 10 ** -self.value_decimals
+            return [value_formatter(value * scale, self.value_decimals, scientific=scientific)
+                    for value in values]
         # A 0.25 or 2.5 tick step needs its fractional digit too. Ignore only
         # floating-point noise in the step, never round the source observations.
         places = min(324, max(0, -Decimal(f"{step:.12g}").as_tuple().exponent))
@@ -150,6 +170,7 @@ class _ValueAxis(pg.AxisItem):
 
 class InteractivePlotWidget(pg.PlotWidget):
     """A four-sided PyQtGraph plot with predictable Auto Range behavior."""
+    point_double_clicked = pyqtSignal(int)
 
     def __init__(self, *, auto_x_range=None, frame_tick_length=0, **kwargs):
         view_box = _PlotViewBox(auto_x_range=auto_x_range)
@@ -160,17 +181,132 @@ class InteractivePlotWidget(pg.PlotWidget):
         self.plot = self._plot_data
         self.secondary_views = []
         self.secondary_axes = []
+        self._selectable_points = []
         # Graphics items are not QWidget parents. Their unparented native menus
         # otherwise outlive a deleted plot through Qt signal connections.
         for menu in (self.getPlotItem().getMenu(), view_box.getMenu(None)):
             if menu is not None:
                 menu.setParent(self, menu.windowFlags())
+        self._connect_view_all(view_box.getMenu(None))
         # AxisItems own the four frame lines. A second ViewBox border would
         # overlap them and make some edges appear heavier than others.
         self.view_box.setBorder(None)
         self._frame_axes(frame_tick_length)
+        self.point_selection = CurveSelection(self)
+        self.point_selection.add_menu(view_box.getMenu(None))
+        self._hidden_point_series = set()
+        self._connect_points_menu()
+        self.axis_range_editor = PlotAxisRangeEditor(self)
 
-    def add_secondary_axis(self, label, color):
+    def _connect_view_all(self, menu):
+        if menu is not None:
+            menu.viewAll.triggered.disconnect(menu.autoRange)
+            menu.viewAll.triggered.connect(self._view_all)
+
+    def _view_all(self):
+        self.axis_range_editor.clear_y_ticks()
+        primary = self.view_box
+        primary.autoRange()
+        for view in self.secondary_views:
+            bounds = view.childrenBounds()[1]
+            if bounds is not None:
+                view.setYRange(*bounds)
+            view.linkedViewChanged(primary, view.XAxis)
+
+    def _connect_points_menu(self):
+        plot = self.getPlotItem()
+        for action in plot.getMenu().actions():
+            menu = action.menu()
+            if menu is None:
+                continue
+            for control in menu.actions():
+                if isinstance(control, QWidgetAction) and control.defaultWidget() is plot.ctrl.pointsGroup:
+                    menu.removeAction(control)
+                    menu.aboutToShow.connect(lambda target=menu: self._populate_points_menu(target))
+                    return
+
+    def _point_series(self):
+        items = dict.fromkeys(item for view in (self.view_box, *self.secondary_views) for item in view.addedItems)
+        counts = {}
+        for item in items:
+            if isinstance(item, pg.PlotDataItem) and item.opts.get("symbol") is not None:
+                name, markers = unescape(item.name() or ""), item.scatter
+            elif isinstance(item, pg.ScatterPlotItem) and hasattr(item, "_selection_rows"):
+                name, markers = "", item
+            else:
+                continue
+            counts[name] = count = counts.get(name, 0) + 1
+            label = name if count == 1 else f"{name} ({count})"
+            yield (name, count), label if name else f"Series {count}", markers
+
+    def _populate_points_menu(self, menu):
+        menu.clear()
+        for key, label, _ in self._point_series():
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(key not in self._hidden_point_series)
+            action.toggled.connect(lambda visible, series=key: self._set_series_points(series, visible))
+        if not menu.actions():
+            menu.addAction("No point markers").setEnabled(False)
+
+    def _set_series_points(self, key, visible):
+        if visible:
+            self._hidden_point_series.discard(key)
+        else:
+            self._hidden_point_series.add(key)
+        for series, _, markers in self._point_series():
+            if series == key:
+                markers.setOpacity(float(visible))
+                break
+
+    def _restore_series_points(self):
+        if self._hidden_point_series:
+            for key, _, markers in self._point_series():
+                markers.setOpacity(float(key not in self._hidden_point_series))
+
+    def set_point_rows(self, scatter, rows):
+        if not hasattr(scatter, "_selection_rows"):
+            self._selectable_points.append(scatter)
+        scatter._selection_rows = rows
+        self._restore_series_points()
+        parent = scatter.parentItem()
+        item = parent if isinstance(parent, pg.PlotDataItem) else scatter
+        self.point_selection.apply_saved(item)
+        edits = self.point_selection.data
+        if edits is not None and (edits.preview_keys or edits.preview_rows):
+            self.point_selection.update_preview()
+
+    def mouseDoubleClickEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.point_selection.view_at(event.position().toPoint()) is not None
+                and self.point_selection.double_click(event.position().toPoint(), event.modifiers())):
+            event.accept()
+            return
+        if (event.button() == Qt.MouseButton.LeftButton and self._selectable_points
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            position = event.position().toPoint()
+            cursor = self.mapToScene(position)
+            if self.view_box.sceneBoundingRect().contains(cursor):
+                closest = None
+                for scatter in self._selectable_points:
+                    rows = scatter._selection_rows
+                    if rows is None or not scatter.isVisible():
+                        continue
+                    for point in scatter.pointsAt(scatter.mapFromScene(cursor)):
+                        index = point.index()
+                        if index >= len(rows):
+                            continue
+                        delta = self.mapFromScene(scatter.mapToScene(point.pos())) - position
+                        distance = delta.x() ** 2 + delta.y() ** 2
+                        if closest is None or distance < closest[0]:
+                            closest = distance, int(rows[index])
+                if closest is not None:
+                    event.accept()
+                    self.point_double_clicked.emit(closest[1])
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def add_secondary_axis(self, label, color, *, above_primary=False):
         """Add an X-linked Y view; later axes are placed further right."""
         plot = self.getPlotItem()
         index = len(self.secondary_views)
@@ -187,19 +323,27 @@ class InteractivePlotWidget(pg.PlotWidget):
         axis.setTextPen(pg.mkPen(color))
         axis.setLabel(label, color=color)
         axis.enableAutoSIPrefix(False)
-        view = _PlotViewBox(auto_x_range=self.view_box._fixed_auto_x_range)
+        view = _PlotViewBox()
         menu = view.getMenu(None)
         if menu is not None:
             menu.setParent(self, menu.windowFlags())
+        self._connect_view_all(menu)
         view.setBorder(None)
-        plot.scene().addItem(view)
+        if above_primary:
+            # Sibling ViewBoxes can be stacked independently of their curves.
+            view.setParentItem(plot)
+            view.setZValue(self.view_box.zValue() + 1)
+        else:
+            plot.scene().addItem(view)
         axis.linkToView(view)
         view.setXLink(self.view_box)
         self.secondary_views.append(view)
+        self.point_selection.add_menu(menu)
         self.secondary_axes.append(axis)
 
         def sync_geometry():
-            view.setGeometry(self.view_box.sceneBoundingRect())
+            bounds = self.view_box.sceneBoundingRect()
+            view.setGeometry(plot.mapRectFromScene(bounds) if above_primary else bounds)
             view.linkedViewChanged(self.view_box, view.XAxis)
 
         self.view_box.sigResized.connect(sync_geometry)
@@ -218,6 +362,7 @@ class InteractivePlotWidget(pg.PlotWidget):
             self.clear()
         item = ResponsivePlotDataItem(*args, **kwargs)
         self.getPlotItem().addItem(item, params=kwargs.get('params') or {})
+        self._restore_series_points()
         item.rendering_changed.connect(self._render_status_changed)
         return item
 

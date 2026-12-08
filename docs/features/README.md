@@ -1,5 +1,9 @@
 # Executable scenario map
 
+- Interactive Excel preview and report options are covered by `ExportSelectionTests.test_preview_uses_the_selected_sheet_and_preserves_checkbox_state`.
+- Wafer Mean Sigma and hidden formula dependencies in both formats are covered by `ExportSelectionTests.test_wafer_statistics_only_keeps_formula_source_in_both_formats`.
+- Reference Summarizer, Group Script and Dynamic GRR use `tests.test_reference_summary`, `tests.test_group_script` and `tests.test_dynamic_grr`.
+
 `control_responsiveness.feature` uses the existing Python runner (no extra
 Cucumber dependency). Scenarios map to public workflow regression tests:
 

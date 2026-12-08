@@ -64,6 +64,29 @@ class DynamicDataTests(unittest.TestCase):
 
         self.assertEqual(prepared["Cycle"].tolist(), [1] * 3 + [2] * 3 + [3] * 3)
 
+    def test_die_blocks_align_the_nth_observation_at_the_same_cycle(self):
+        source = pd.DataFrame({
+            "Seq": ["05"] * 3 + ["02"] * 2 + ["13"] * 3,
+            "DP": ["15.00", "25.00", "35.00", "12.00", "22.00", "23.00", "33.00", "43.00"],
+        })
+
+        prepared = prepare_dynamic_frame(source)
+
+        pd.testing.assert_frame_equal(prepared.drop(columns="Cycle"), source)
+        self.assertEqual(prepared["Cycle"].tolist(), [1, 2, 3, 1, 2, 1, 2, 3])
+        trend = cycle_trend(prepared, "DP")
+        self.assertEqual(trend.index.tolist(), [1, 2, 3])
+        self.assertEqual(trend.loc[1].tolist(), [12.0, 15.0, 23.0])
+        self.assertTrue(pd.isna(trend.loc[3, "02"]))
+
+    def test_seq_alias_preserves_the_source_header_and_values(self):
+        frame = pd.DataFrame({'Seq': ['02', '05', '02', '05'], 'DP': ['10.00', '20.00', '11.00', '21.00']})
+        prepared = prepare_dynamic_frame(frame)
+        self.assertEqual(prepared.columns.tolist(), ['Seq', 'Cycle', 'DP'])
+        self.assertEqual(prepared['Seq'].tolist(), frame['Seq'].tolist())
+        self.assertEqual(prepared['Cycle'].tolist(), [1, 1, 2, 2])
+        self.assertEqual(cycle_trend(prepared, 'DP').loc[2, '05'], 21.0)
+
     def test_pivot_has_cycles_by_die_and_sample_three_sigma_bottom_row(self):
         frame = pd.DataFrame({
             "Cycle": [1, 1, 2, 2, 3, 3],
@@ -142,6 +165,158 @@ class DynamicWindowTests(unittest.TestCase):
                     "WTH": cycle * 100000 + die,
                 })
         return pd.DataFrame(rows)
+
+    def test_pivot_edits_prefer_canonical_die_sequence_over_a_second_alias(self):
+        self.window.set_table(pd.DataFrame({
+            "Wafer ID": ["W1"] * 4,
+            "Die Seq": [1, 2, 1, 2],
+            "DieSeq": [2, 1, 2, 1],
+            "CD": [10, 20, 11, 21],
+        }), "Dynamic.csv")
+        self.select_parameters("CD")
+        pivot = self.window.dynamic_page.parameter_models["CD"]
+        self.assertEqual(pivot.frame.loc[1, "1"], 10)
+        self.assertTrue(pivot.edit({(0, 0): "99"}))
+        self.assertEqual(self.window.model.document_frame()["CD"].tolist(), ["99", "20", "11", "21"])
+
+    def test_dynamic_die_blocks_draw_ten_cycles_and_edit_the_original_row(self):
+        raw = pd.DataFrame([
+            {"Wafer ID": "W1", "Die Seq": die, "DP": f"{cycle * 100 + die:.2f}"}
+            for die in range(1, 14)
+            for cycle in range(1, 11)
+        ])
+        self.window.set_table(raw, "Dynamic.csv")
+        self.select_parameters("DP")
+        pivot = self.window.dynamic_page.parameter_models["DP"]
+        self.assertEqual(pivot.frame.index.tolist(), [*range(1, 11), "3 Sigma"])
+        self.assertEqual(pivot.frame.columns.tolist(), [str(die) for die in range(1, 14)])
+        self.assertEqual(pivot.frame.loc[1, "2"], 102.0)
+        self.assertEqual(pivot.frame.loc[10, "13"], 1013.0)
+        trend = self.window.dynamic_trend.panel_tables["DP"]
+        self.assertEqual(trend.index.tolist(), list(range(1, 11)))
+        self.assertEqual(trend["2"].tolist(), [cycle * 100 + 2.0 for cycle in range(1, 11)])
+
+        self.assertTrue(pivot.edit({(0, 1): "501.25"}))
+        expected = raw["DP"].tolist()
+        expected[10] = "501.25"
+        self.assertEqual(self.window.model.document_frame()["DP"].tolist(), expected)
+
+    def test_selected_die_column_drives_pivot_and_trend(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        self.window.set_table(pd.DataFrame({
+            "Wafer ID": ["W1"] * 4,
+            "Die Seq": [1, 2, 1, 2],
+            "Site Order": [20, 10, 20, 10],
+            "CD": [1, 2, 3, 4],
+        }), "Dynamic.csv")
+        self.select_parameters("CD")
+        self.assertEqual(self.window.die_picker.currentText(), "Auto (Die Seq)")
+        self.window.die_picker.setCurrentText("Site Order")
+        self.assertEqual(self.window.dynamic_page.parameter_models["CD"].frame.columns.tolist(), ["10", "20"])
+        self.assertEqual(self.window.dynamic_trend.panel_tables["CD"].columns.tolist(), ["10", "20"])
+        self.assertEqual(self.window.dynamic_page.plots[-1].getAxis("bottom").labelText, "Site Order")
+        with TemporaryDirectory() as folder:
+            path = self.window.document.save(Path(folder) / "dynamic.wdyn")
+            reopened = DynamicWindow()
+            try:
+                reopened.load_workspace(path)
+                self.assertEqual(reopened.die_picker.currentData(), "Site Order")
+                self.assertEqual(reopened.dynamic_page.parameter_models["CD"].frame.columns.tolist(), ["10", "20"])
+            finally:
+                reopened.document.force_close = True
+                reopened.close()
+                reopened.deleteLater()
+
+    def test_detrend_updates_dynamic_bars_and_keeps_raw_data(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        window = self.window
+        window.set_table(pd.DataFrame([
+            {"Wafer ID": "W1", "Die Seq": die, "CD": f"{20 + 3 * cycle + die:.3f}",
+             "Flat": f"{100 + die:.3f}"}
+            for cycle in range(1, 9) for die in (1, 2)
+        ]), "Dynamic.csv")
+        self.select_parameters("CD", "Flat")
+        original = window.model.document_frame()
+        page, trend = window.dynamic_page, window.dynamic_trend
+        raw_pivot = page.parameter_models["CD"].frame.copy()
+        raw_curve = trend.data_curves(trend.panel_widgets["CD"])[0]
+        actions = {action.text(): action for action in window.analysis_menu.actions()}
+        methods = {action.text(): action for action in actions["Detrend"].menu().actions()}
+        self.assertTrue(methods["None / Raw"].isChecked())
+        self.assertNotIn("Show Detrended 3 Sigma Bars", actions)
+
+        methods["Linear Detrend"].trigger()
+        summary = page.detrend_models["CD"].frame
+        self.assertAlmostEqual(summary.loc["Raw 3 Sigma", "1"], raw_pivot.loc["3 Sigma", "1"])
+        self.assertAlmostEqual(summary.loc["Detrended 3 Sigma", "1"], 0)
+        self.assertFalse(page.detrend_results["Flat"]["1"].valid)
+        self.assertTrue(pd.isna(page.detrend_models["Flat"].frame.loc["Detrended 3 Sigma", "1"]))
+
+        def curve_labels():
+            labels = trend.panel_widgets["CD"].getPlotItem().legend.items
+            return [label.text for _, label in labels]
+
+        self.assertEqual(curve_labels(), ["CD · Die 1 · Raw", "CD · Die 1 · Detrended"])
+        widget = trend.panel_widgets["CD"]
+        self.assertEqual(widget.listDataItems()[-1].opts["symbol"], "s")
+        fit = actions["Show Detrend Fit in Trend"]
+        fit.trigger()
+        self.assertEqual(curve_labels()[-1], "CD · Die 1 · Fitted trend")
+        self.assertIsNone(widget.listDataItems()[-1].opts["symbol"])
+        self.assertIs(trend.data_curves(trend.panel_widgets["CD"])[0], raw_curve)
+        trend.ensure_export_figure()
+        export_lines = trend.figure.axes[0].lines
+        self.assertEqual([line.get_label() for line in export_lines], curve_labels())
+        self.assertEqual([line.get_marker() for line in export_lines], ["o", "s", "None"])
+        fit.trigger()
+        self.assertEqual(curve_labels()[-1], "CD · Die 1 · Detrended")
+        fit.trigger()
+
+        self.assertEqual(page.plots[1].getAxis("left").labelText, "Detrended 3 Sigma")
+        np.testing.assert_allclose(page.bar_items[2].opts["height"], [0, 0], atol=1e-12)
+        self.assertEqual(len(page.bar_items[3].opts["height"]), 0)
+        pd.testing.assert_frame_equal(window.model.document_frame(), original)
+        pd.testing.assert_frame_equal(page.parameter_models["CD"].frame, raw_pivot)
+
+        model = page.parameter_models["CD"]
+        before_fit = widget.listDataItems()[-1].getData()[1].copy()
+        self.assertTrue(model.edit({(0, 0): "25.000"}))
+        self.wait_for_dynamic_refresh()
+        sigma = page.detrend_models["CD"].frame.loc["Detrended 3 Sigma", "1"]
+        corrected = widget.listDataItems()[-2].getData()[1]
+        self.assertGreater(sigma, 0)
+        self.assertAlmostEqual(sigma, 3 * np.std(corrected, ddof=1))
+        self.assertAlmostEqual(page.bar_items[2].opts["height"][0], sigma)
+        self.assertFalse(np.allclose(widget.listDataItems()[-1].getData()[1], before_fit))
+        window.model.undo.undo()
+        self.wait_for_dynamic_refresh()
+        np.testing.assert_allclose(widget.listDataItems()[-1].getData()[1], before_fit)
+        pd.testing.assert_frame_equal(window.model.document_frame(), original)
+
+        with TemporaryDirectory() as folder:
+            path = window.document.save(Path(folder) / "detrend.wdyn")
+            reopened = DynamicWindow()
+            try:
+                reopened.load_workspace(path)
+                self.assertTrue(reopened.show_detrend_fit.isChecked())
+                self.assertEqual(reopened.detrend_methods.checkedAction().text(), "Linear Detrend")
+                self.assertAlmostEqual(reopened.dynamic_page.detrend_results["CD"]["1"].sigma, 0)
+                self.assertEqual(reopened.dynamic_page.plots[1].getAxis("left").labelText,
+                                 "Detrended 3 Sigma")
+            finally:
+                reopened.document.force_close = True
+                reopened.close()
+                reopened.deleteLater()
+
+        methods["None / Raw"].trigger()
+        self.assertEqual(page.detrend_models, {})
+        self.assertEqual(len(trend.panel_widgets["CD"].listDataItems()), 1)
+        self.assertEqual(page.plots[1].getAxis("left").labelText, "3 Sigma (nm)")
+        np.testing.assert_allclose(page.bar_items[2].opts["height"], raw_pivot.loc["3 Sigma"].to_numpy(float))
 
     def test_selected_parameters_render_separate_vertical_table_and_plot_sections(self):
         self.window.set_table(self.frame(), "dynamic.csv")
@@ -524,10 +699,11 @@ class DynamicWindowTests(unittest.TestCase):
 
     def test_trend_tab_draws_one_cycle_panel_per_parameter_and_one_die(self):
         """Cycle is the x-axis; each panel draws the Die its picker selects."""
-        self.window.set_table(self.frame(), "dynamic.csv")
+        self.window.set_table(self.frame().rename(columns={'Die Seq': 'Seq'}), "dynamic.csv")
         self.select_parameters("DP", "EW")
         page = self.window.dynamic_trend
 
+        self.assertIn('Seq', self.window.model.document_frame())
         self.assertTrue(page.ready, page.status.text())
         self.assertEqual(
             [parameter for parameter, _table in page.panel_specs], ["DP", "EW"]

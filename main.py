@@ -26,6 +26,24 @@ from metrology_app.settings import load_settings
 
 
 def main():
+    if "--vendor" in sys.argv:
+        import argparse
+        import json
+        from dataclasses import asdict
+        from metrology_app.reference_summary_window import ReferenceSummaryRequest, run_reference_summary
+
+        parser = argparse.ArgumentParser(description="Reference Summary batch processing")
+        parser.add_argument("--vendor", type=str.upper, choices=("NOVA", "PMISH", "KLA", "CDSEM1"), required=True)
+        parser.add_argument("--files", type=Path, nargs="+", required=True)
+        parser.add_argument("--output-parent", type=Path)
+        args = parser.parse_args()
+        try:
+            report = run_reference_summary(ReferenceSummaryRequest(
+                args.vendor, tuple(args.files), args.output_parent or args.files[0].resolve().parent))
+        except Exception as error:
+            parser.exit(2, f"Reference Summary failed: {error}\n")
+        print(json.dumps(asdict(report.result), ensure_ascii=False, default=str))
+        return int(bool(report.result.error_count))
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     configure_fonts(app)
@@ -48,11 +66,14 @@ def main():
         matching = window.open_component("card_matching")
         dynamic = window.open_component("dynamic_analysis")
         writer = window.open_component("auto_weighting_writer")
+        reference = window.open_component("reference_summary")
+        window.open_help()
         app.processEvents()
         from metrology_app.auto_weighting_ocr import local_self_test
-        valid = (wafer.tabs.count() == 3 and correlation.tabs.count() == 4
+        valid = (wafer.tabs.count() == 3 and correlation.tabs.count() == 5
                  and matching.mode_tabs.count() == 2 and dynamic.tabs.count() == 3
-                 and writer.tabs.count() == 2 and local_self_test())
+                 and writer.tabs.count() == 2 and reference.run_button is not None
+                 and window._help_window is not None and local_self_test())
         window.unload_all_components()
         window.close()
         app.processEvents()

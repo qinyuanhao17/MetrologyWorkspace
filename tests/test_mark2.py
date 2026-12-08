@@ -496,9 +496,30 @@ class Mark2IntegrationTests(unittest.TestCase):
                         categories = series.cat.multiLvlStrRef
                         self.assertEqual(categories.f, f"'{sheet.title}'!$A$3:$D$5")
             with ZipFile(path) as archive:
-                self.assertFalse(any(n.startswith("xl/drawings/identity-") for n in archive.namelist()))
+                for name in archive.namelist():
+                    if name.startswith("xl/charts/chart") and name.endswith(".xml"):
+                        chart_xml = archive.read(name)
+                        if b"multiLvlStrRef" in chart_xml:
+                            self.assertNotIn(b"userShapes", chart_xml)
             self.assertTrue(any("Mark2 · Product" == cell.value for sheet in book for row in sheet for cell in row))
             book.close()
+
+    def test_export_preview_keeps_mark2_captions_in_both_renderers(self):
+        from metrology_app.export_figure_view import ExportFigureView
+        for native in (True, False):
+            with self.subTest(native=native):
+                _, _, charts, _, _, _, _ = self.window.excel_export_sheet_plan(native=native, preview=True)
+                chart = next(chart for chart in charts['Match Original (WO Card)'] if chart.label == 'CD · Bias')
+                plot = chart.render(47)
+                self.assertEqual(plot['width_cm'], 47)
+                self.assertIn('A', [item['text'] for item in plot['sequence']['captions']])
+                view = ExportFigureView()
+                try:
+                    view.show_chart(plot)
+                    self.assertEqual(len(view.curves), 1)
+                    self.assertEqual(view.curves[0].xData.tolist(), [1.0, 2.0, 3.0])
+                finally:
+                    view.close()
 
     def test_metrics_sheet_shares_hierarchy_across_parameters_and_selected_charts(self):
         from openpyxl import load_workbook

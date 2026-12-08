@@ -73,7 +73,9 @@ from .card_source_ui import CardSourceControls
 from .data import inspect_table
 from .excel_export import write_workbook
 from .diagnostics import get_logger
-from .matching import MAX_ROWS, MatchWorkbook, ParameterMapping, bias_unit, extrema_sample_indices
+from .matching import MATCH_TYPES, MAX_ROWS, PARAMETER_UNITS, MatchWorkbook, ParameterMapping, bias_unit, extrema_sample_indices
+from .match_wafer_statistics_page import MatchWaferStatisticsPage
+from .plotting.selection import DataPointEdits
 from .notes import WORKBOOK_NOTES_SCOPE, WorkbookNoteStore
 from .match_groups import copy_group_state, group_state, row_ids
 from .match_group_ui import CombinedGroupDialog, GroupControls, GroupPlotPage, ProjectedSheetModel, draw_group_trend, set_group_axes
@@ -96,7 +98,7 @@ from .workspace_document import WkbDocument, commit_editors, local_snapshot, loc
 from .workbook_startup import AXIS_MODE_LABELS, analysis_settings as normalized_analysis_settings
 from .workbook_progress import InlineProgress, WorkbookProgress, correlation_opening_progress, opening_workbook_progress
 from .workbook_type import normalize_workbook_type
-from .id_matching import align_by_id, matching_keys as normalized_matching_keys
+from .id_matching import align_reference, matching_keys as normalized_matching_keys
 from .matching_conditions import MatchingConditions
 from .mark2 import bind_labels, labels_table, metric_hierarchy_fields
 from .mark2_ui import MetricsClassificationDialog
@@ -107,6 +109,10 @@ _PARAMETER_MIME = "application/x-metrology-match-parameter"
 LOGGER = get_logger()
 DEFAULT_METRIC_HIGHLIGHTING = {"slope_min": .9, "slope_max": 1.1, "rsq_min": .9}
 _CUSTOM_METRICS_CHOICE = -1
+
+
+MAPPING_UNIT_COLUMN = 13
+WAFER_STATISTICS_LAYOUT = "wafer_mean|wafer_sigma|wafer_mean_bias|wafer_sigma_bias"
 
 
 def _mapping_choice_rows(selected):
@@ -135,6 +141,9 @@ def _mapping_choice_rows(selected):
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
                                   or not np.isfinite(limit) or limit < 0):
             raise ValueError("Invalid parameter mapping Bias limit.")
+        unit = state.get("unit")
+        if unit is not None and (not isinstance(unit, str) or unit not in PARAMETER_UNITS):
+            raise ValueError("Invalid parameter mapping unit.")
         rows.append(dict(state))
     return rows
 
@@ -773,6 +782,11 @@ class MatchingWindow(QMainWindow):
         self.workbook_path = None
         self.result = None
         self._removed_mapping_columns = set()
+        self._manual_type1_mappings = False
+        self._filename_fields = {}
+        self._grr_scope = None
+        self._saved_grr_report = None
+        self._chart_edits = DataPointEdits(self._change_chart_checks, records=self._chart_records)
         self._mapping_candidates = ()
         # One fitted result per result mode, keyed on the exact inputs it read.
         self._result_cache = {}
@@ -968,6 +982,10 @@ class MatchingWindow(QMainWindow):
                  "grouping_state": capture(self.group_controls.state),
                  "draft": not (self._analysis_current or self._group_only_pending) or self.result is None or not mappings or bool(any(self._input_sheet_errors.values()))}
         ui = {"mapping_choices": self._mapping_state(),
+              "manual_type1_mappings": self._manual_type1_mappings,
+              "filename_fields": dict(self._filename_fields),
+              "wafer_statistics_plot_type": self.match_statistics_page.plot_type,
+              "wafer_statistics_zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
               "matching_settings_expanded": self.matching_settings_toggle.isChecked(),
               "matching_settings_expanded_size": self._matching_settings_expanded_size,
               "removed_mapping_columns": sorted(self._removed_mapping_columns),
@@ -987,6 +1005,8 @@ class MatchingWindow(QMainWindow):
               "expand_wafer_ids": self.expand_wafer_ids.isChecked(),
               "trend_cards": [[list(key), value] for key, value in self._trend_card_state.items()],
               "statistics": [[list(key), value] for key, value in self._statistics_state.items()]}
+        if self._grr_scope is not None:
+            ui["grr_scope"] = self._grr_scope
         snapshot = WorkspaceSnapshot("match_workbook", frames,
                                      {"match": state, "match_ui": ui, **capture(self._workspace_states)})
         note_draft = self._workbook_note_window.draft_note() if self._workbook_note_window is not None else None
@@ -1056,6 +1076,23 @@ class MatchingWindow(QMainWindow):
         if not isinstance(removed, list) or any(not isinstance(name, str) for name in removed):
             raise ValueError("Invalid removed parameter mappings.")
         mapping_choices = snapshot.states.get("match_ui", {}).get("mapping_choices")
+        manual_mappings = snapshot.states.get("match_ui", {}).get("manual_type1_mappings", False)
+        if type(manual_mappings) is not bool:
+            raise ValueError("Invalid parameter mapping mode.")
+        from .workbook_naming import FIELDS
+        filename_fields = snapshot.states.get("match_ui", {}).get("filename_fields", {})
+        if (not isinstance(filename_fields, dict) or set(filename_fields) - set(FIELDS)
+                or any(not isinstance(value, str) for value in filename_fields.values())):
+            raise ValueError("Invalid Workbook name fields.")
+        grr_scope = snapshot.states.get("match_ui", {}).get("grr_scope")
+        if grr_scope is not None and not isinstance(grr_scope, str):
+            raise ValueError("Invalid Dynamic report scope.")
+        statistics_type = snapshot.states.get("match_ui", {}).get(
+            "wafer_statistics_plot_type", MatchWaferStatisticsPage.DEFAULT_PLOT_TYPE)
+        statistics_zoom = snapshot.states.get("match_ui", {}).get("wafer_statistics_zoom_bar_y_axis", False)
+        if (not isinstance(statistics_type, str) or statistics_type not in MatchWaferStatisticsPage.PLOT_TYPES
+                or not isinstance(statistics_zoom, bool)):
+            raise ValueError("Invalid Wafer Mean / Sigma plot options.")
         if mapping_choices is not None:
             _mapping_choice_rows(mapping_choices)
         checks = snapshot.states.get("match_ui", {}).get("single_wafer_checks", {})
@@ -1120,6 +1157,14 @@ class MatchingWindow(QMainWindow):
         self.set_plot_labels(labels)
         self.expand_wafer_ids.setChecked(expanded)
         self._removed_mapping_columns = set(removed)
+        self._manual_type1_mappings = manual_mappings
+        self._filename_fields = dict(filename_fields)
+        self._grr_scope = grr_scope
+        self._saved_grr_report = None
+        self._chart_edits.reset()
+        self.match_statistics_page.clear()
+        self.set_wafer_statistics_plot_type(statistics_type, refresh_identity=False)
+        self.set_wafer_statistics_zoom_bar_y_axis(statistics_zoom, refresh_identity=False)
         self.set_metric_highlighting(metric_limits, refresh=False)
         self._recovered_children = {}
         state = snapshot.states["match"]
@@ -1140,7 +1185,9 @@ class MatchingWindow(QMainWindow):
         self._metrics_custom_fields = custom_fields
         self._metrics_custom_enabled = custom_enabled
         self._custom_metrics_checks = {stage: deepcopy(custom_checks.get(stage, {})) for stage in ("preview", "final")}
-        if not state.get("draft") and not (self.workbook_type == "type2" and not self.matching_keys["reference"]):
+        missing_id_fields = (self.workbook_type == "type2" and not self.matching_keys.get("by_row")
+                             and not self.matching_keys["reference"])
+        if not state.get("draft") and not missing_id_fields:
             if workbook is None:
                 workbook = MatchWorkbook.from_snapshot(snapshot)
             return self._restore_analyzed_workbook(
@@ -1282,7 +1329,7 @@ class MatchingWindow(QMainWindow):
         self.result_mode.addItems(["Preview", "Final"])
         self.result_mode.hide()
         self.match_type = QComboBox(self)
-        self.match_type.addItems(["KLA", "NOVA", "TEM", "Reference"])
+        self.match_type.addItems([*MATCH_TYPES, "Reference"])
         self.match_type.hide()
         self.absolute_bias = QCheckBox("Bias", self)
         self.absolute_bias.setChecked(True)
@@ -1403,6 +1450,8 @@ class MatchingWindow(QMainWindow):
         self.save_as_action = QAction("Save Workbook As…", self)
         self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
         self.save_as_action.triggered.connect(self.save_wkb_dialog)
+        named_save = QAction("Save Workbook With Project Name…", self)
+        named_save.triggered.connect(lambda: self.save_wkb_dialog(name_workbook=True))
         for action in (self.new_action, self.open_action, self.save_action, self.save_as_action):
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.export_action = QAction("Export Excel", self)
@@ -1416,6 +1465,7 @@ class MatchingWindow(QMainWindow):
             self.reveal_wkb_action,
             self.save_action,
             self.save_as_action,
+            named_save,
             self.export_action,
             self.images_action,
         ):
@@ -1431,13 +1481,29 @@ class MatchingWindow(QMainWindow):
         self.run_action.setShortcut(QKeySequence("Ctrl+Return"))
         self.run_action.triggered.connect(self._run_analysis_clicked)
         self.analysis_menu.addAction(self.run_action)
+        statistics_types = self.analysis_menu.addMenu("Wafer Mean / Sigma Plot Type")
+        self.wafer_statistics_menu_action = statistics_types.menuAction()
+        self.wafer_statistics_plot_actions = {}
+        statistics_action_group = QActionGroup(statistics_types)
+        for key, label in MatchWaferStatisticsPage.PLOT_TYPES.items():
+            action = statistics_types.addAction(label)
+            action.setCheckable(True)
+            statistics_action_group.addAction(action)
+            action.setChecked(key == MatchWaferStatisticsPage.DEFAULT_PLOT_TYPE)
+            action.triggered.connect(lambda _checked, value=key: self.set_wafer_statistics_plot_type(value))
+            self.wafer_statistics_plot_actions[key] = action
+        statistics_types.addSeparator()
+        self.wafer_statistics_zoom_action = statistics_types.addAction("Zoom Bar Y Axis")
+        self.wafer_statistics_zoom_action.setCheckable(True)
+        self.wafer_statistics_zoom_action.setEnabled(MatchWaferStatisticsPage.DEFAULT_PLOT_TYPE == "bar")
+        self.wafer_statistics_zoom_action.triggered.connect(self.set_wafer_statistics_zoom_bar_y_axis)
         self.metric_highlighting_action = self.analysis_menu.addAction("Metric highlighting…")
         self.metric_highlighting_action.triggered.connect(self.edit_metric_highlighting)
         self.match_type_menu = self.analysis_menu.addMenu("Match Type")
         self.match_type_group = QActionGroup(self)
         self.match_type_group.setExclusive(True)
         self.match_type_actions = {}
-        for match_type in ("KLA", "NOVA", "TEM"):
+        for match_type in MATCH_TYPES:
             action = QAction(match_type, self, checkable=True)
             action.setChecked(match_type == self.match_type.currentText())
             action.triggered.connect(
@@ -1592,6 +1658,8 @@ class MatchingWindow(QMainWindow):
             return
         trend_changed = self._plot_label_options["trend"] != options["trend"]
         self._plot_label_options = options
+        if hasattr(self, "match_statistics_page"):
+            self.match_statistics_page.set_label_options(options["trend"])
         for plot, fields in self.plot_label_checks.items():
             for field, box in fields.items():
                 with QSignalBlocker(box):
@@ -1665,6 +1733,42 @@ class MatchingWindow(QMainWindow):
         plan = GroupPlan(raw, flags, self.group_controls.state, reference)
         return export_script(selection_frame(plan), {"checked": list(plan.included_rows),
                              **selection_view(plan.state["data_selection"])})
+
+    def _chart_records(self):
+        from .match_groups import row_ids
+
+        stage = self.result_mode.currentText()
+        return tuple((stage, key) for key in row_ids(self._effective_raw_frame()))
+
+    def _change_chart_checks(self, rows, checked):
+        from .match_groups import applied_state, missing_excluded_records, participation_ids, row_ids
+
+        if self.result is None:
+            return set()
+        raw = self._effective_raw_frame()
+        controls = self.group_controls
+        state = applied_state(controls.state)
+        previous = state["data_selection"]
+        identifiers = participation_ids(raw, previous)
+        excluded = set((previous or {}).get("excluded", ()))
+        if previous is None:
+            included = set(self.result.source_rows)
+            excluded.update(key for row, key in enumerate(identifiers) if row not in included)
+        changed = {row for row in rows if 0 <= row < len(raw) and (identifiers[row] in excluded) == checked}
+        if not changed:
+            return set()
+        records = [{"key": key, "id": identifier} for key, identifier in zip(row_ids(raw), identifiers)]
+        records += missing_excluded_records(previous, records)
+        keys = {identifiers[row] for row in changed}
+        excluded = excluded - keys if checked else excluded | keys
+        selection = {**(previous or {}), "records": records, "excluded": sorted(excluded)}
+        try:
+            with self._analysis_progress.display("Updating selected measurements…") as progress:
+                self._apply_data_selection(selection, progress)
+        except ValueError as error:
+            self._set_status(str(error), warning=True)
+            return set()
+        return changed
 
     def select_analysis_data(self):
         from .match_groups import GroupPlan
@@ -1924,12 +2028,12 @@ class MatchingWindow(QMainWindow):
         self.analyze_button.clicked.connect(self._run_analysis_clicked)
         heading.addWidget(self.analyze_button)
         mapping_layout.addLayout(heading)
-        self.mapping_table = QTableWidget(0, 13)
+        self.mapping_table = QTableWidget(0, MAPPING_UNIT_COLUMN + 1)
         attach_copy_feedback(self.mapping_table)
         self.mapping_table.setHorizontalHeaderLabels([
             "Use", "Parameter", "Reference column", "Raw Data column",
             "Slope", "Intercept", "R²", "Valid pairs", "Match type", "Result mode",
-            "Bias limit ±", "Bias out of range", "Die Map",
+            "Bias limit ±", "Bias out of range", "Die Map", "Unit",
         ])
         self.mapping_table.verticalHeader().setVisible(False)
         self.mapping_table.setAlternatingRowColors(True)
@@ -1938,6 +2042,8 @@ class MatchingWindow(QMainWindow):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for column, width in enumerate((52, 150, 180, 210, 100, 100, 90, 95, 100, 105, 185, 150, 145)):
             self.mapping_table.setColumnWidth(column, width)
+        self.mapping_table.setColumnWidth(MAPPING_UNIT_COLUMN, 100)
+        header.moveSection(header.visualIndex(MAPPING_UNIT_COLUMN), 4)
         self.mapping_table.itemChanged.connect(self._mapping_item_changed)
         self.mapping_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.mapping_table.customContextMenuRequested.connect(self._mapping_context_menu)
@@ -1945,7 +2051,7 @@ class MatchingWindow(QMainWindow):
         mapping_layout.addWidget(self.mapping_table, 1)
         mapping_layout.addSpacing(1)
         mapping_footer = QHBoxLayout()
-        self.mapping_size = _label("0 rows × 13 columns", "hint")
+        self.mapping_size = _label("", "hint")
         mapping_footer.addWidget(self.mapping_size)
         mapping_footer.addStretch()
         mapping_layout.addLayout(mapping_footer)
@@ -2089,6 +2195,9 @@ class MatchingWindow(QMainWindow):
         self.empty_wafer_hint = _label("", "hint")
         self.wafer_groups_layout.addWidget(self.empty_wafer_hint)
         self.results_tabs.addTab(self.wafer_groups_widget, "Single-Wafer metrics")
+        self.match_statistics_page = MatchWaferStatisticsPage()
+        self.match_statistics_page.layout_changed.connect(self._match_statistics_layout_changed)
+        self.results_tabs.addTab(self.match_statistics_page, "Wafer Mean / Sigma")
         self.group_plot_page = GroupPlotPage(self)
         # Until its tab is added the page has no layout slot; an unparented
         # child would otherwise float at the window's top-left over the menu bar.
@@ -2146,7 +2255,7 @@ class MatchingWindow(QMainWindow):
         identity = self._plot_group_identity()
         for parameter, group in self.plot_groups.items():
             mapping = next((m for m in self.workbook.mappings if m.name == parameter), None)
-            source_mapping = None if mapping is None else (mapping.reference_column, mapping.raw_column)
+            source_mapping = None if mapping is None else (mapping.reference_column, mapping.raw_column, mapping.unit)
             data = self._parameter_plot_data(parameter)
             if (group.get("source_identity") == identity
                     and group.get("source_mapping") == source_mapping
@@ -2179,6 +2288,10 @@ class MatchingWindow(QMainWindow):
         return True
 
     def _refresh_visible_wafer_metrics(self, _index):
+        if self.results_tabs.currentWidget() is self.match_statistics_page:
+            if self.match_statistics_page._dirty:
+                self.match_statistics_page.render()
+            return
         if self.results_tabs.currentWidget() is not self.wafer_groups_widget or self.result is None:
             return
         for parameter, group in self.plot_groups.items():
@@ -2810,8 +2923,6 @@ class MatchingWindow(QMainWindow):
         elif not grouped and index >= 0:
             self.results_tabs.removeTab(index)
             self.group_plot_page.hide()
-        if self.results_tabs.indexOf(self.wafer_groups_widget) < 0:
-            self.results_tabs.insertTab(1, self.wafer_groups_widget, "Single-Wafer metrics")
 
     def _group_controls_changed(self):
         if self._loading_input_sheets:
@@ -3076,6 +3187,9 @@ class MatchingWindow(QMainWindow):
                 "bias_limit": self.mapping_table.cellWidget(row, 10).findChild(QDoubleSpinBox).value(),
                 "show_bias_limit": self.mapping_table.cellWidget(row, 10).findChild(QCheckBox).isChecked(),
             })
+            unit = self.mapping_table.cellWidget(row, MAPPING_UNIT_COLUMN).currentData()
+            if unit is not None:
+                state[-1]["unit"] = unit
         return state
 
     def _clear_stage_frames(self):
@@ -3176,15 +3290,17 @@ class MatchingWindow(QMainWindow):
         selected_rows = _mapping_choice_rows(selected)
         raw_frame = self._active_raw_frame()
         self._mapping_schema = (tuple(self.reference_frame.columns), tuple(raw_frame.columns))
-        suggestions = MatchWorkbook.suggest_mappings(self.reference_frame, raw_frame)
+        manual = self.workbook_type == "type1" and self._manual_type1_mappings
+        suggestions = () if manual else MatchWorkbook.suggest_mappings(self.reference_frame, raw_frame)
         suggestion_by_reference = {mapping.reference_column: mapping for mapping in suggestions}
         if self.workbook_type == "type2":
+            id_fields = () if self.matching_keys.get("by_row") else self.matching_keys["reference"]
             raw_names = {}
             for name in raw_frame:
                 raw_names.setdefault(str(name).strip().casefold(), []).append(name)
             for name in inspect_table(self.reference_frame)[2]:
                 candidates = raw_names.get(str(name).strip().casefold(), [])
-                if len(candidates) == 1 and name not in self.matching_keys["reference"]:
+                if len(candidates) == 1 and name not in id_fields:
                     suggestion_by_reference.setdefault(name, ParameterMapping(str(name), str(name), str(candidates[0])))
         numeric_columns = set(inspect_table(self.reference_frame)[2])
         reference_columns = [
@@ -3194,13 +3310,15 @@ class MatchingWindow(QMainWindow):
             or str(column).strip().lower().endswith(" reference")
         ]
         if self.workbook_type == "type2":
-            reference_columns = [name for name in reference_columns if name not in self.matching_keys["reference"]]
+            reference_columns = [name for name in reference_columns if name not in id_fields]
         self._mapping_candidates = tuple(reference_columns)
         reference_columns = [column for column in reference_columns if column not in self._removed_mapping_columns]
         rows = [state for state in selected_rows if state["reference_column"] in reference_columns]
-        present = {state["reference_column"] for state in rows}
-        rows.extend({"reference_column": column} for column in reference_columns if column not in present)
+        if not manual:
+            present = {state["reference_column"] for state in rows}
+            rows.extend({"reference_column": column} for column in reference_columns if column not in present)
         self.mapping_table.blockSignals(True)
+        self.mapping_table.setColumnHidden(MAPPING_UNIT_COLUMN, self.workbook_type == "type2")
         self.mapping_table.setRowCount(len(rows))
         for row, mapping_state in enumerate(rows):
             reference_column = mapping_state["reference_column"]
@@ -3280,7 +3398,16 @@ class MatchingWindow(QMainWindow):
             limit_spin.setSingleStep(.1)
             limit_spin.setKeyboardTracking(False)
             limit_spin.setValue(mapping_state.get("bias_limit") if mapping_state.get("bias_limit") is not None else self._default_bias_limit)
-            unit = bias_unit(reference_column, self.workbook_type)
+            unit_picker = ScrollSafeComboBox()
+            unit_picker.addItem("Auto", None)
+            for option in PARAMETER_UNITS:
+                unit_picker.addItem(option, option)
+            unit_picker.setCurrentIndex(unit_picker.findData(mapping_state.get("unit")))
+            unit_picker.setAccessibleName(f"Unit for {reference_column}")
+            unit_picker.setToolTip("Labels values without converting them. Auto uses the Reference column.")
+            self.mapping_table.setCellWidget(row, MAPPING_UNIT_COLUMN, unit_picker)
+            self._mapping_cell_context_menu(unit_picker)
+            unit = bias_unit(reference_column, self.workbook_type, unit=unit_picker.currentData())
             limit_spin.setSuffix(f" {unit}" if unit else "")
             limit_spin.setToolTip("Count |Bias| > limit. Equal-to-limit and non-finite values are not counted.\n"
                                   "The checkbox controls only the red limit lines, not the count. Bias % is not used.")
@@ -3291,6 +3418,9 @@ class MatchingWindow(QMainWindow):
             self._mapping_cell_context_menu(limit_cell)
             limit_spin.valueChanged.connect(lambda _value, cell=limit_cell: self._bias_limit_changed(cell))
             show_limit.toggled.connect(lambda _checked, cell=limit_cell: self._bias_limit_changed(cell))
+            unit_picker.currentIndexChanged.connect(
+                lambda _index, reference=reference_column, picker=unit_picker, spin=limit_spin:
+                    self._mapping_unit_changed(reference, picker, spin))
             for column in range(4, 12):
                 if column == 10:
                     continue
@@ -3324,6 +3454,8 @@ class MatchingWindow(QMainWindow):
                 number += 1
             state.append({"reference_column": column, "checked": False,
                           "name": f"{base} {number}", "raw_column": "", "auto_suggest": False})
+        elif self.workbook_type == "type1" and self._manual_type1_mappings:
+            state.append({"reference_column": column, "auto_suggest": False})
         self._removed_mapping_columns.discard(column)
         self._populate_mappings(state)
         self._analysis_input_changed()
@@ -3379,6 +3511,11 @@ class MatchingWindow(QMainWindow):
             self._sync_select_all_mappings()
         self._analysis_input_changed()
 
+    def _mapping_unit_changed(self, reference, picker, spin):
+        unit = bias_unit(reference, self.workbook_type, unit=picker.currentData())
+        spin.setSuffix(f" {unit}" if unit else "")
+        self._analysis_input_changed(prepare_groups=False)
+
     def _set_all_mappings_checked(self, checked):
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self.mapping_table.blockSignals(True)
@@ -3420,7 +3557,8 @@ class MatchingWindow(QMainWindow):
             cell = self.mapping_table.cellWidget(row, 10)
             mappings.append(ParameterMapping(name, reference_column, raw_column,
                                              cell.findChild(QDoubleSpinBox).value(),
-                                             cell.findChild(QCheckBox).isChecked()))
+                                             cell.findChild(QCheckBox).isChecked(),
+                                             unit=self.mapping_table.cellWidget(row, MAPPING_UNIT_COLUMN).currentData()))
         if not mappings:
             raise ValueError("Select at least one parameter mapping.")
         return tuple(mappings)
@@ -3681,6 +3819,7 @@ class MatchingWindow(QMainWindow):
             return
         self.result = None
         self.workbook = None
+        self.match_statistics_page.clear()
         self.summary_model.set_frame(pd.DataFrame())
         self._show_empty_plot_hint("Settings changed. Run the analysis again.")
         self._clear_mapping_results()
@@ -3695,8 +3834,9 @@ class MatchingWindow(QMainWindow):
             else:
                 self.card_source_controls.refresh_offset()
         if hasattr(self, "mapping_size"):
+            count = self.mapping_table.columnCount() - self.mapping_table.isColumnHidden(MAPPING_UNIT_COLUMN)
             self.mapping_size.setText(
-                f"{self.mapping_table.rowCount():,} rows × {self.mapping_table.columnCount()} columns")
+                f"{self.mapping_table.rowCount():,} rows × {count} columns")
         raw_frame = self._active_raw_frame()
         has_raw = not raw_frame.empty
         self.raw_view.setEnabled(True)
@@ -3777,6 +3917,8 @@ class MatchingWindow(QMainWindow):
         elif not has_mapping:
             message = "Select at least one valid parameter mapping."
             warning = True
+        elif self.workbook_type == "type2" and not self.matching_keys.get("by_row"):
+            message = "Ready to run. Rows will be matched by the selected ID fields."
         else:
             message = "Ready to run. Rows will be matched from top to bottom."
         self._set_status(message, warning=warning)
@@ -3793,6 +3935,12 @@ class MatchingWindow(QMainWindow):
 
     def _update_workbook_type_ui(self):
         type2 = self.workbook_type == "type2"
+        tabs = self.results_tabs
+        metrics_index = tabs.indexOf(self.wafer_groups_widget)
+        tabs.setTabText(metrics_index, "Statistical Chart" if type2 else "Single-Wafer metrics")
+        statistics_index = tabs.indexOf(self.match_statistics_page)
+        tabs.setTabVisible(statistics_index, not type2)
+        self.wafer_statistics_menu_action.setVisible(not type2)
         self.wafer_id_mapping_menu.menuAction().setVisible(type2)
         self.reset_wafer_mapping_action.setEnabled(bool(type2 and self.wafer_id_mapping["records"]))
         self._sync_metrics_group_choices()
@@ -3849,7 +3997,7 @@ class MatchingWindow(QMainWindow):
             self._matching_field_schema = schema
 
     def set_matching_keys(self, keys):
-        """One workbook-wide ordered key mapping, shared by Preview and Final."""
+        """Keep one matching policy for Preview and Final."""
         self.matching_keys = normalized_matching_keys(keys)
         self._sync_matching_fields()
         self._result_cache.clear()
@@ -3866,7 +4014,7 @@ class MatchingWindow(QMainWindow):
         if self.workbook_type == "type1":
             return self.reference_frame
         try:
-            alignment = align_by_id(self.reference_frame, self._effective_raw_frame(), self.matching_keys)
+            alignment = align_reference(self.reference_frame, self._effective_raw_frame(), self.matching_keys)
             self._id_match_error = ""
             self._id_alignment = alignment
             self.matching_conditions.status.setText(alignment.message)
@@ -4523,7 +4671,7 @@ class MatchingWindow(QMainWindow):
             source.frame if source is not None else raw.copy(),
             mappings,
             str(self.match_type.currentText()),
-            (tuple(self.matching_keys["reference"]), tuple(self.matching_keys["raw"])),
+            self._matching_key_signature(),
             deepcopy(self._card_sources),
         )
 
@@ -4853,7 +5001,7 @@ class MatchingWindow(QMainWindow):
         """Push the current workbook tables into one open analysis window."""
         source_policy = workspace.workbook_copy_sources() if kind == "correlation" and hasattr(workspace, "workbook_copy_sources") else None
         if (not reset_data and hasattr(workspace, "copy_from_wkb_action")
-                and not workspace._copy_from_wkb):
+                and not workspace._copy_from_wkb and not (source_policy or {}).get("reference_data")):
             return  # Manual input is never replenished by a parent refresh.
         if hasattr(workspace, "document") and not reset_data:
             baseline = workspace.document.baseline
@@ -4869,7 +5017,10 @@ class MatchingWindow(QMainWindow):
                     workspace._independent_data = True
                     workspace._use_workbook_data = False
                     if source_policy is not None:
-                        workspace.set_copy_from_wkb(False)
+                        if source_policy["raw_data"]:
+                            workspace.set_copy_from_wkb(False)
+                        if source_policy["reference_data"] and self.workbook_type == "type1":
+                            workspace.set_copy_reference_from_wkb(False)
                     workspace.document.refresh_identity()
                     return  # Never overwrite the child's unsaved measurement draft.
             if (source_policy is None and self._workspace_states.get(getattr(workspace, "_managed_scope", f"{kind}.{stage}"), {}).get("data_override")
@@ -4916,6 +5067,12 @@ class MatchingWindow(QMainWindow):
                     mappings = ()  # Raw copying does not depend on a fitted Card.
                 if self.workbook_type == "type2":
                     workspace.set_sources(reference, scoped_raw, mappings, str(stage).title())
+                elif source_policy["reference_data"]:
+                    reference = workspace.workbook_reference_frame(reference, scoped_raw)
+                    if source_policy["raw_data"]:
+                        workspace.set_workbook_sources(scoped_raw, mappings, str(stage).title(), reference=reference)
+                    else:
+                        workspace.set_workbook_reference(reference)
                 else:
                     workspace.set_workbook_sources(scoped_raw, mappings, str(stage).title())
             else:
@@ -4990,6 +5147,34 @@ class MatchingWindow(QMainWindow):
         """Complete editor sources; participation and visibility are separate."""
         raw = self._effective_raw_frame()
         return self._matching_reference(strict=True), raw
+
+    def set_child_reference_copy(self, workspace, checked):
+        """Follow the Type1 Reference without replacing the child's Raw table."""
+        if self.workbook_type != "type1" or workspace not in self._stage_window_context:
+            workspace.set_copy_reference_from_wkb(False)
+            return
+        if checked:
+            reference, raw = self._child_correlation_frames(workspace)
+            try:
+                reference = workspace.workbook_reference_frame(reference, raw)
+            except ValueError as error:
+                workspace.set_copy_reference_from_wkb(False)
+                QMessageBox.warning(workspace, "Cannot copy Ref from WKB", str(error))
+                return
+            with workspace.input_update():
+                workspace.set_copy_reference_from_wkb(True)
+                workspace._reference_excluded.clear()
+                workspace.set_workbook_reference(reference)
+            baseline = workspace.document.baseline
+            if baseline is not None:
+                installed = getattr(workspace, "_workbook_source_frames", baseline.frames)
+                workspace._workbook_source_frames = {
+                    **installed, "reference_data": workspace.reference_model.document_frame()
+                }
+        else:
+            workspace.set_copy_reference_from_wkb(False)
+        workspace._refresh_selection_scope()
+        workspace.document.refresh_identity()
 
     def child_selection_context(self, workspace):
         """Order / Reference frames shown in a child's own Data selection."""
@@ -5505,6 +5690,14 @@ class MatchingWindow(QMainWindow):
         except Exception as error:
             QMessageBox.warning(self, f"Cannot open {stage.title()}", str(error))
 
+    def _set_saved_grr_report(self, path, scope=None):
+        self._saved_grr_report = (scope, path) if path is not None else None
+        for workspace in self._stage_windows:
+            page = getattr(workspace, "dynamic_page", None)
+            if page is not None and not sip.isdeleted(page):
+                is_saved = path is not None and getattr(workspace, "_managed_scope", None) == scope
+                page.set_grr_report_path(path if is_saved and not workspace.document.is_dirty() else None)
+
     def open_dynamic_workspace(self, stage, *, scope=None):
         scope = scope or f"dynamic.{stage}"
         existing = self._prepare_stage_window("dynamic", stage, scope=scope)
@@ -5545,7 +5738,14 @@ class MatchingWindow(QMainWindow):
         self._configure_managed_close(workspace, "dynamic", stage)
         if hasattr(workspace, "setWindowTitle"):
             workspace.setWindowTitle(f"{str(stage).title()} Dynamic")
+        page = getattr(workspace, "dynamic_page", None)
+        if page is not None:
+            page.grr_activated.connect(lambda: setattr(self, "_grr_scope", scope))
         self._register_stage_workspace(workspace, "dynamic", stage)
+        if page is not None and self._saved_grr_report is not None:
+            saved_scope, report = self._saved_grr_report
+            if scope == saved_scope and not workspace.document.is_dirty():
+                page.set_grr_report_path(report)
         workspace.show()
         self.remember_stage_inputs()
         return workspace
@@ -5591,8 +5791,11 @@ class MatchingWindow(QMainWindow):
                    tuple(self.final_match_frame.columns))
         else:
             raw = (self.raw_model.revision, tuple(self.raw_frame.columns))
-        return (reference, raw, self.workbook_type,
-                tuple(self.matching_keys["reference"]), tuple(self.matching_keys["raw"]), self._wafer_mapping_revision)
+        return (reference, raw, self.workbook_type, self._matching_key_signature(), self._wafer_mapping_revision)
+
+    def _matching_key_signature(self):
+        return (tuple(self.matching_keys["reference"]), tuple(self.matching_keys["raw"]),
+                self.matching_keys.get("by_row", False))
 
     def _analyze_workbook(self, workbook, *, progress=None):
         """Fit the workbook, reusing each stage's result while its inputs are intact.
@@ -5690,6 +5893,7 @@ class MatchingWindow(QMainWindow):
         else:
             self._draw_all_parameters()
         self.group_plot_page.set_result(self.result)
+        self._publish_match_statistics()
         self._update_state()
         # Open analysis windows mirror the workbook tables they were built from.
         try:
@@ -5709,6 +5913,38 @@ class MatchingWindow(QMainWindow):
             self._restore_setup_scroll(value),
         )
         return self.result
+
+    def set_wafer_statistics_plot_type(self, plot_type, *, refresh_identity=True):
+        self.match_statistics_page.set_plot_type(plot_type)
+        self.wafer_statistics_plot_actions[plot_type].setChecked(True)
+        self.wafer_statistics_zoom_action.setEnabled(plot_type == "bar")
+        if refresh_identity:
+            self.document.refresh_identity()
+
+    def set_wafer_statistics_zoom_bar_y_axis(self, enabled, *, refresh_identity=True):
+        self.match_statistics_page.set_zoom_bar_y_axis(enabled)
+        self.wafer_statistics_zoom_action.setChecked(enabled)
+        if refresh_identity:
+            self.document.refresh_identity()
+
+    def _match_statistics_layout_changed(self, parameter, state):
+        if self.workbook is None:
+            return
+        stage = self.workbook.result_mode
+        layout = normalize_plot_layouts({stage: {parameter: {WAFER_STATISTICS_LAYOUT: state}}})
+        self._plot_layout_states.setdefault(stage, {}).setdefault(parameter, {})[
+            WAFER_STATISTICS_LAYOUT] = layout[stage][parameter][WAFER_STATISTICS_LAYOUT]
+        self._plot_layout_identity_timer.start()
+
+    def _publish_match_statistics(self):
+        if self.workbook_type == "type2":
+            return
+        layouts = {parameter: variants[WAFER_STATISTICS_LAYOUT]
+                   for parameter, variants in self._plot_layout_states.get(self.workbook.result_mode, {}).items()
+                   if WAFER_STATISTICS_LAYOUT in variants}
+        self.match_statistics_page.set_raw_legend(self.match_type.currentText())
+        self.match_statistics_page.set_label_options(self._plot_label_options["trend"])
+        self.match_statistics_page.set_result(self.result, self._chart_edits, layouts)
 
     def _run_analysis_clicked(self):
         self._run_analysis_with_progress()
@@ -5831,7 +6067,7 @@ class MatchingWindow(QMainWindow):
     def _draw_one_parameter(self, parameter, identity):
         data = self._parameter_plot_data(parameter)
         mapping = next(m for m in self.workbook.mappings if m.name == parameter)
-        source_mapping = (mapping.reference_column, mapping.raw_column)
+        source_mapping = (mapping.reference_column, mapping.raw_column, mapping.unit)
         card = self.result.card(parameter)
         source_card = (tuple(value if np.isfinite(value) else None
                              for value in (card.slope, card.intercept, card.r_squared)),
@@ -6141,7 +6377,12 @@ class MatchingWindow(QMainWindow):
                     group["note"].setToolTip(card_issue)
         if not card_issue:
             group["note"].setToolTip("")
-        for plot in plots.values():
+        chart_rows = np.asarray(source_rows, dtype=int)[indices]
+        for name, plot in plots.items():
+            plot.point_selection.set_data(
+                self._chart_edits,
+                ("Match Workbook", workbook.result_mode, parameter, group.get("storage_key", "main"), name),
+            )
             plot._identity_labels = self._plot_label_options["trend"]
         try:
             measurement_spans = [] if grouped or result.group_plan.mark2_enabled else result.measurement_spans(
@@ -6187,6 +6428,7 @@ class MatchingWindow(QMainWindow):
                 points = match_plot.plot(raw[valid], reference[valid], pen=None, symbol="o", symbolSize=5,
                                          symbolBrush=CORRELATION_POINT_COLOR, symbolPen=None)
             attach_point_hover(points, np.asarray(dies_all, dtype=object)[indices][valid])
+            match_plot.set_point_rows(points.scatter, chart_rows[valid])
             if valid.any() and np.isfinite(fit_card.slope) and np.isfinite(fit_card.intercept):
                 low, high = float(np.min(raw[valid])), float(np.max(raw[valid]))
                 x_line = np.array([low, high])
@@ -6219,7 +6461,8 @@ class MatchingWindow(QMainWindow):
         if bias_plot is not None and sequence_only:
             self._reorder_curve(bias_plot, row, bias)
         if bias_plot is not None and not axes_only and not sequence_only and not values_only:
-            unit = bias_unit(mapping.reference_column if mapping is not None else parameter, workbook.workbook_type)
+            unit = (bias_unit(mapping.reference_column, workbook.workbook_type, unit=mapping.unit)
+                    if mapping is not None else bias_unit(parameter, workbook.workbook_type))
             bias_plot.setLabel("left", f"Bias ({unit})" if unit and unit != "1" else "Bias")
             bias_plot.plot(
                 row,
@@ -6261,6 +6504,12 @@ class MatchingWindow(QMainWindow):
                 pen=pg.mkPen("#8a8f98", width=1, style=Qt.PenStyle.DashLine),
             ), ignoreBounds=True)
             bias_percent_plot.setTitle("Bias %")
+        for name in ("trend", "bias", "bias-percent"):
+            plot = plots.get(name)
+            if plot is not None:
+                for curve in plot.listDataItems():
+                    if curve.xData is not None and len(curve.xData) == len(chart_rows):
+                        plot.set_point_rows(curve.scatter, chart_rows)
         header_height = max(_MatchPlotWidget.HEADER_HEIGHT,
                             *(getattr(plot, "_caption_header_height", 0) for plot in plots.values()))
         for primary_plot in plots.values():
@@ -6378,7 +6627,7 @@ class MatchingWindow(QMainWindow):
         if mapping is None or not mapping.show_bias_limit:
             return
         limit = result.bias_limits[parameter]
-        unit = bias_unit(mapping.reference_column, workbook.workbook_type)
+        unit = bias_unit(mapping.reference_column, workbook.workbook_type, unit=mapping.unit)
         suffix = f" {unit}" if unit else ""
         for value in (-limit, limit):
             line = pg.InfiniteLine(value, angle=0,
@@ -6676,8 +6925,9 @@ class MatchingWindow(QMainWindow):
         field = group["metrics_group_field"]
         wafer_only = group["metrics_wafer_only"]
         custom_fields = group["metrics_custom_fields"]
+        by_row = self.workbook.matching_keys.get("by_row", False)
         signature = (mapping, self.workbook.result_mode, self._selected_bias_views(),
-                     mark2_grouping, field, wafer_only, custom_fields)
+                     mark2_grouping, field, wafer_only, custom_fields, by_row)
         for label in selected:
             if label not in labels:
                 continue
@@ -6686,7 +6936,7 @@ class MatchingWindow(QMainWindow):
                 continue
             reference, raw = self.result.wafer_frames(row, mark2_column=field, wafer_only=wafer_only,
                                                      custom_fields=custom_fields)
-            if self.workbook.workbook_type == "type2":
+            if self.workbook.workbook_type == "type2" and not by_row:
                 # Repeated Raw IDs can share one aligned REF row. The detail
                 # workbook matches again, so keep one copy of each source REF.
                 reference = reference.drop_duplicates().reset_index(drop=True)
@@ -6955,19 +7205,40 @@ class MatchingWindow(QMainWindow):
             reports.append((f'{name} ', report))
             sources.append((scope, frame, saved))
         return {"book": self.workbook, "stages": stages, "reports": reports, "extra_frames": extra_frames,
-                "metrics": self._metrics_export_settings(stages)}, sources
+                "metrics": self._metrics_export_settings(stages), "plot_labels": dict(self._plot_label_options["trend"]),
+                "wafer_statistics_options": {"plot_type": self.match_statistics_page.plot_type,
+                                            "zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
+                                            "raw_legend": self.match_statistics_page.raw_legend}}, sources
 
-    def excel_export_sheet_plan(self, *, native):
-        from .export_sheets import export_sheet_names
+    def excel_export_sheet_plan(self, *, native, preview=False):
+        from .export_sheets import export_sheet_contents
         plan, sources = self._export_plan(outline_only=True)
         report_outputs, frame_outputs = {}, {}
-        names = export_sheet_names(plan, matching=True, native=native,
-                                   report_outputs=report_outputs, frame_outputs=frame_outputs)
-        return names, lambda selected, cancelled: self.excel_export_snapshot(
-            plan, sources, report_outputs, frame_outputs, selected, cancelled=cancelled)
+        contents = export_sheet_contents(plan, matching=True, native=native,
+                                         report_outputs=report_outputs, frame_outputs=frame_outputs)
+
+        def capture(selected, cancelled, *, image_dpi=None):
+            return self.excel_export_snapshot(plan, sources, report_outputs, frame_outputs, selected,
+                                              cancelled=cancelled, image_dpi=image_dpi)
+
+        if not preview:
+            return list(contents), capture
+        from .export_preview import preview_charts
+        charts = preview_charts(contents, plot_labels=plan['plot_labels'], native=native)
+        child_names = set().union(*report_outputs.values())
+        child_names.update(name for name, (kind, _) in contents.items() if kind == 'fullmap')
+
+        def load_chart_sheet(name, cancelled):
+            snapshot = capture([name], cancelled)
+            captured = export_sheet_contents(snapshot, matching=True, native=native)
+            return preview_charts({name: captured[name]}, plot_labels=plan['plot_labels'], native=native).get(name, ())
+
+        bias_percent = any('percent' in stage.bias_views for stage, *_ in plan['stages']) if plan['stages'] else None
+        may_have_pictures = any(kind == 'fullmap' for kind, _ in contents.values())
+        return list(contents), capture, charts, child_names - charts.keys(), load_chart_sheet, bias_percent, may_have_pictures
 
     def excel_export_snapshot(self, plan=None, sources=None, report_outputs=None,
-                              frame_outputs=None, selected=None, *, cancelled=lambda: False):
+                              frame_outputs=None, selected=None, *, cancelled=lambda: False, image_dpi=None):
         """Capture selected reports and detach the inputs for the Excel writer."""
         from copy import copy
         from .analysis_export import capture_saved_window, capture_window
@@ -6995,9 +7266,9 @@ class MatchingWindow(QMainWindow):
                 source_book.result_mode = stage
                 report = capture_saved_window(kind, frame, scope=scope, saved=saved,
                                               selection=selections.get(stage), workbook=source_book,
-                                              parameters=parameters)
+                                              parameters=parameters, image_dpi=image_dpi)
             else:
-                report = capture_window(source)
+                report = capture_window(source, image_dpi=image_dpi)
             if "fullmap_parameters" in outline:
                 report.update(scope=outline["scope"], fullmap_parameters=parameters,
                               include_fullmap_trends=book.match_type == "TEM", plot_labels=plot_labels)
@@ -7017,7 +7288,7 @@ class MatchingWindow(QMainWindow):
                         for index, (title, mode) in enumerate(plan["extra_frames"])]
         return {"reference": self.reference_model.document_frame(), "stages": stages, "reports": reports,
                 "extra_frames": extra_frames, "plot_labels": plot_labels, "fullmap_parameters": parameters,
-                "metrics": plan["metrics"]}
+                "metrics": plan["metrics"], "wafer_statistics_options": plan["wafer_statistics_options"]}
 
     def _metrics_export_settings(self, stages):
         keys = self._selected_metrics_charts()
@@ -7164,6 +7435,9 @@ class MatchingWindow(QMainWindow):
             for workspace in children:
                 if hasattr(workspace, "document"):
                     commit_editors(workspace)
+                    prepare_grr = getattr(workspace, "prepare_grr_save", None)
+                    if prepare_grr is not None:
+                        prepare_grr()
                     baselines[workspace] = workspace.workspace_snapshot()
                 try:
                     self._capture_managed_stage_workspace(workspace)
@@ -7208,6 +7482,7 @@ class MatchingWindow(QMainWindow):
             workspace._independent_data = bool(self._workspace_states.get(scope, {}).get("data_override"))
         # Everything below is auxiliary to an already committed file.
         try:
+            self._set_saved_grr_report(None)
             self.workbook = None if snapshot.states["match"]["draft"] else MatchWorkbook.from_snapshot(snapshot)
             self.reveal_wkb_action.setEnabled(True)
             for workspace in children:
@@ -7217,10 +7492,12 @@ class MatchingWindow(QMainWindow):
             for workspace in self._stage_windows:
                 if hasattr(workspace, "document"):
                     workspace.document.refresh_identity()
+            self.document.refresh_identity()
             if self.document.has_changes():
                 self.document.write_recovery()
             else:
                 self.document.remove_recovery()
+            self._save_grr_report(saved, snapshot)
             warning = f" · Warning: {self.document.last_warning}" if self.document.last_warning else ""
             self._set_status(f"Saved {saved.name}{warning}")
             LOGGER.info("WKB saved: %s", saved)
@@ -7229,6 +7506,29 @@ class MatchingWindow(QMainWindow):
             LOGGER.warning("Workbook saved; auxiliary update failed: %s", error)
             self.statusBar().showMessage(f"Workbook saved; auxiliary update failed: {error}", 8000)
         return saved
+
+    def _save_grr_report(self, saved, snapshot):
+        from . import dynamic_grr
+        from .workspace_document import document_io
+
+        scope, inputs = dynamic_grr.match_inputs(snapshot)
+        if not inputs:
+            return
+        try:
+            warning = document_io(self, lambda: dynamic_grr.save_match_report(saved, snapshot.revision, inputs),
+                                  "Saving GRR Excel report…")
+        except Exception as error:
+            warning = f"GRR report was not saved: {error}"
+            LOGGER.warning(warning)
+            if isinstance(error, dynamic_grr.GrrReportWriteError):
+                QMessageBox.warning(self, "Could not update GRR Excel",
+                                    f"The Match Workbook was saved. The companion report could not be updated.\n\n"
+                                    f"{error.path}\n\nClose the report in Excel and save the Match Workbook again.")
+        else:
+            if self.document.path == saved and self.document.revision == snapshot.revision:
+                self._set_saved_grr_report(dynamic_grr.match_report_path(saved), scope)
+        if warning:
+            self.document.last_warning = "; ".join(filter(None, (self.document.last_warning, warning)))
 
     def _refresh_recent_wkb_menu(self):
         from .workspace_store import workspace_kind
@@ -7326,7 +7626,7 @@ class MatchingWindow(QMainWindow):
             LOGGER.exception("Cannot save WKB")
             QMessageBox.warning(self, "Cannot save WKB", str(error))
 
-    def save_wkb_dialog(self, *, capture_children=True, child=None):
+    def save_wkb_dialog(self, *, capture_children=True, child=None, name_workbook=False):
         try:
             default_source = (
                 self.workbook_path
@@ -7335,6 +7635,14 @@ class MatchingWindow(QMainWindow):
             )
             if default_source.suffix.lower() == ".bak":
                 default_source = default_source.with_suffix("")
+            fields = self._filename_fields
+            if name_workbook or (self.workbook_type == "type1" and self._manual_type1_mappings):
+                from .workbook_naming import choose_workbook_name, legacy_fields
+                naming = choose_workbook_name(self, fields or legacy_fields(self.workbook_path))
+                if naming is None:
+                    return None
+                filename, fields = naming
+                default_source = default_source.with_name(filename)
             default = str(workspace_path(default_source, self.workspace_type))
             path, _ = QFileDialog.getSaveFileName(
                 self,
@@ -7343,7 +7651,14 @@ class MatchingWindow(QMainWindow):
                 "Matching Workbook (*.mwkb)",
             )
             if path:
-                saved = self.save_workbook(path, capture_children=capture_children, child=child)
+                previous_fields = self._filename_fields
+                self._filename_fields = fields
+                saved = None
+                try:
+                    saved = self.save_workbook(path, capture_children=capture_children, child=child)
+                finally:
+                    if saved is None:
+                        self._filename_fields = previous_fields
                 self._remember_recent_wkb(saved)
                 return saved
         except Exception as error:
@@ -7364,7 +7679,7 @@ class MatchingWindow(QMainWindow):
             self._foreground_workbook_operation = False
 
     def _read_workbook(self, path):
-        snapshot = load_workspace(path, expected_type=self.workspace_type)
+        snapshot = load_workspace(path, expected_type=self.workspace_type, defer_spectra=True)
         group_state(snapshot.states["match"].get("grouping_state"))
         normalize_plot_layouts(snapshot.states.get("match_ui", {}).get("plot_layouts"))
         _metric_highlighting_limits(snapshot.states.get("match_ui", {}).get("metric_highlighting"))
@@ -7408,6 +7723,10 @@ class MatchingWindow(QMainWindow):
         self.document.revision = snapshot.revision
         self.document.untrusted_recovery = False
         self.document.mark_clean(baseline if changed_settings else None)
+        from . import dynamic_grr
+        scope, inputs = dynamic_grr.match_inputs(snapshot)
+        if inputs:
+            self._set_saved_grr_report(dynamic_grr.existing_match_report(self.workbook_path), scope)
         self._remember_recent_wkb(path)
         return self.workbook or snapshot
 
@@ -7551,6 +7870,7 @@ class MatchingWindow(QMainWindow):
         else:
             self._draw_all_parameters()
         self.group_plot_page.set_result(self.result)
+        self._publish_match_statistics()
         if workbook.setup_splitter_sizes is not None:
             self._restore_setup_splitter_layout(workbook.setup_splitter_sizes)
             QTimer.singleShot(
@@ -7600,7 +7920,8 @@ class MatchingWindow(QMainWindow):
             self.reveal_wkb_action.setEnabled(False)
             snapshot = WorkspaceSnapshot("match_workbook", {
                 "reference": pd.DataFrame(), "raw": pd.DataFrame(),
-            }, {"match": {**settings, "draft": True}, "match_ui": {}})
+            }, {"match": {**settings, "draft": True},
+                "match_ui": {"manual_type1_mappings": settings["workbook_type"] == "type1"}})
             self.restore_workspace(snapshot)
             self.document.mark_clean()
             return snapshot

@@ -181,7 +181,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         self.assertEqual(errors, [])
         info = viewer.open_spectra_info()
         self.assertFalse(info.problems)
-        self.assertEqual(info.tabs.count(), 2)
+        self.assertEqual(info.tabs.count(), 3)
         self.assertNotIn("Test Flag", info.table_frame())
         self.assertEqual(info.table_frame()["Die Seq"].tolist(), [2])
         self.assertEqual(info.result.source_rows, (0,))
@@ -266,6 +266,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         maps = viewer.open_wafer_map()
         QTest.qWait(100)
         plot = next(iter(maps.wafer_plots.values()))
+        plot.grab()  # Settle the render geometry before recording the view range.
         ranges = plot.plot.getViewBox().viewRange()
         viewer.select_spectrum_keys({sources[1].key})
         menu = maps.build_selection_menu(("W1", "L1", "P1"))

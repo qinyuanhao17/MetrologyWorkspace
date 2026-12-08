@@ -1,15 +1,102 @@
 """Identify measurement sets without modifying, dropping or averaging samples."""
 from threading import current_thread, main_thread, local
 from dataclasses import dataclass, replace
+from itertools import groupby
 import json
 
 import numpy as np
 import pandas as pd
 
-from .data import number
+from .data import die_sequence_column, number
 
 
 _MEASUREMENT_CACHE = []  # Four owned metadata snapshots, never measurement values.
+
+_COMPARABLE_WAFER_FIELDS = (
+    ("Wafer ID", ("waferid", "wafer", "waferno", "wafernumber")),
+    ("Lot ID", ("lotid", "lot", "lotno", "lotnumber")),
+    ("PAD Name", ("padname", "pad", "sitename")),
+    ("Slot", ("slot", "slotno", "slotnumber", "waferslot")),
+)
+
+
+def compare_wafer_inputs(reference, raw):
+    """Return a wafer order flag and a description of different identities."""
+    if any(frame.empty or not frame.columns.is_unique for frame in (reference, raw)):
+        return False, ""
+
+    def headers(frame):
+        return {"".join(c.lower() for c in str(column) if c.isalnum()): column
+                for column in frame}
+
+    ref_headers, raw_headers = headers(reference), headers(raw)
+    fields, ref_values, raw_values = [], [], []
+    for field, aliases in _COMPARABLE_WAFER_FIELDS:
+        ref_column = next((ref_headers[name] for name in aliases if name in ref_headers), None)
+        raw_column = next((raw_headers[name] for name in aliases if name in raw_headers), None)
+        if ref_column is not None and raw_column is not None:
+            fields.append(field)
+            ref_values.append(reference[ref_column].fillna("").astype(str).str.strip())
+            raw_values.append(raw[raw_column].fillna("").astype(str).str.strip())
+    if "Wafer ID" not in fields and "Slot" not in fields:
+        return False, ""
+
+    ref_runs = [key for key, _ in groupby(zip(*ref_values)) if any(key)]
+    raw_runs = [key for key, _ in groupby(zip(*raw_values)) if any(key)]
+
+    def order_differs(ref_keys, raw_keys):
+        shared = set(ref_keys) & set(raw_keys)
+        return ([key for key in ref_keys if key in shared]
+                != [key for key in raw_keys if key in shared])
+
+    order_mismatch = order_differs(ref_runs, raw_runs)
+    if not order_mismatch and fields[0] == "Wafer ID":
+        # Recognize a reversed wafer sequence even if its Lot or PAD changed.
+        ref_ids = [key for key, _ in groupby(row[0] for row in ref_runs) if key]
+        raw_ids = [key for key, _ in groupby(row[0] for row in raw_runs) if key]
+        order_mismatch = order_differs(ref_ids, raw_ids)
+
+    def differences(label, runs, other_runs):
+        other = set(other_runs)
+        unique = dict.fromkeys(key for key in runs if key not in other)
+        if not unique:
+            return ""
+        details = ", ".join(f"{field} {value or '(blank)'}"
+                            for field, value in zip(fields, next(iter(unique))))
+        return f"{label} only ({len(unique)}) · {details}."
+
+    difference = " ".join(filter(None, (differences("Ref", ref_runs, raw_runs),
+                                        differences("Raw", raw_runs, ref_runs))))
+    return order_mismatch, difference
+
+
+def compare_match_row_order(reference, raw):
+    """Check metadata on positional Match pairs, leaving partial Reference gaps alone."""
+    if any(frame.empty or not frame.columns.is_unique for frame in (reference, raw)):
+        return False, False
+
+    size = min(len(reference), len(raw))
+
+    def differs(ref_col, raw_col, *, numeric=False):
+        if ref_col is None or raw_col is None:
+            return False
+        left = reference[ref_col].iloc[:size].fillna("").astype(str).str.strip().to_numpy()
+        right = raw[raw_col].iloc[:size].fillna("").astype(str).str.strip().to_numpy()
+        mismatch = (left != "") & (right != "") & (left != right)
+        if numeric and mismatch.any():
+            # An Excel numeric cell can display the same Die as a Raw string.
+            # Compare those values without rewriting the source identifiers.
+            return bool((number(pd.Series(left[mismatch])) != number(pd.Series(right[mismatch]))).any())
+        return bool(mismatch.any())
+
+    def wafer_column(frame):
+        aliases = _COMPARABLE_WAFER_FIELDS[0][1]
+        return next((c for c in frame if "".join(x.lower() for x in str(c) if x.isalnum()) in aliases), None)
+
+    wafer_mismatch, _ = compare_wafer_inputs(reference, raw)
+    wafer_mismatch = wafer_mismatch or differs(wafer_column(reference), wafer_column(raw))
+    die_mismatch = differs(die_sequence_column(reference.columns), die_sequence_column(raw.columns), numeric=True)
+    return wafer_mismatch, die_mismatch
 
 
 @dataclass
@@ -120,11 +207,11 @@ def detect_measurements(frame, wafer_column, group_columns=None, use_die_seq=Tru
     find = lambda *aliases: next((names[a] for a in aliases if a in names), None)
     lot_col = find("lotid", "lot", "lotno")
     pad_col = find("padname", "pad")
-    seq_col = find("dieseq", "diesequence", "diesequenceno")
+    seq_col = find("dieseq", "diesequence", "diesequenceno", "seq")
     sequence = frame[seq_col] if seq_col else None
     columns = ([c for c in (wafer_column, lot_col, pad_col) if c] if group_columns is None
                else [c for c in group_columns if c in frame])
-    if not columns:
+    if not columns or frame.empty:
         return []
     signature = (wafer_column, tuple(columns), lot_col, pad_col, seq_col, use_die_seq)
     cache = _thread_cache()
@@ -134,16 +221,21 @@ def detect_measurements(frame, wafer_column, group_columns=None, use_die_seq=Tru
     # old cache merely because the pandas object has the same identity.
     metadata = pd.DataFrame({index: frame[column].fillna("").astype(str).str.strip().reset_index(drop=True)
                              for index, column in enumerate(columns)})
+    exact_die_values = None
     if seq_col:
-        metadata[len(columns)] = number(sequence).reset_index(drop=True)
+        parsed = number(sequence).reset_index(drop=True)
+        metadata[len(columns)] = parsed
+        if isinstance(parsed.dtype, np.dtype) and parsed.dtype.kind in "iu":
+            exact_die_values = parsed.to_numpy(copy=False)
     for index, (saved_signature, saved, measurements) in enumerate(cache):
         if signature == saved_signature and metadata.equals(saved):
             cache.insert(0, cache.pop(index))
             return [replace(measurement) for measurement in measurements]
-    identity = [frame[column].fillna("").astype(str).str.strip().tolist() for column in columns]
+    identity = [metadata[index].tolist() for index in range(len(columns))]
+    wafer_index = columns.index(wafer_column)
     buckets = {}
     for position, values in enumerate(zip(*identity)):
-        if values[columns.index(wafer_column)]:
+        if values[wafer_index]:
             buckets.setdefault(values, []).append(position)
     lots = {}
     for values in buckets:
@@ -171,7 +263,10 @@ def detect_measurements(frame, wafer_column, group_columns=None, use_die_seq=Tru
                 lines.append(f"Run {ordinal} (Die Seq restart)")
             details = [f"{column}: {fields[column] or '(blank)'}" for column in columns]
             details.append(f"Records: {len(rows)}")
-            if seq_col:
+            if exact_die_values is not None:
+                seq = np.unique(exact_die_values[list(rows)])
+                details.append(f"Die Seq: {seq[0]:g}–{seq[-1]:g} ({len(seq)} unique)")
+            elif seq_col:
                 seq = number(sequence.iloc[list(rows)]).dropna()
                 if len(seq):
                     details.append(f"Die Seq: {seq.min():g}–{seq.max():g} ({seq.nunique()} unique)")

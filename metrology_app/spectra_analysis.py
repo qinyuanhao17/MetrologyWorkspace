@@ -47,21 +47,13 @@ def residual_series(channel: SpectrumChannel, baselines, metric: str) -> Spectra
     return SpectralSeries(channel.wavelength, result)
 
 
-def three_sigma_series(sources) -> SpectralSeries:
-    """3 × sample SD (n−1), using only finite observations at identical wavelengths.
-
-    Call separately for each wafer/channel. At least two observations are
-    required per wavelength; missing values remain gaps, never artificial zero.
-    """
-    sources = tuple(sources)
-    if len(sources) < 2:
-        raise ValueError("3σ needs at least two checked spectra per wafer/channel.")
+def _wavelength_moments(sources, *, spread):
     for source in sources:
         _unique_wavelengths(source.wavelength)
     x = np.unique(np.concatenate([s.wavelength[np.isfinite(s.wavelength)] for s in sources]))
     counts = np.zeros(len(x), dtype=np.int64)
     mean = np.zeros(len(x))
-    m2 = np.zeros(len(x))
+    m2 = np.zeros(len(x)) if spread else None
     # Welford accumulation avoids a large sample × wavelength matrix and
     # cancellation when small GRR variation sits on a large signal offset.
     for source in sources:
@@ -71,7 +63,33 @@ def three_sigma_series(sources) -> SpectralSeries:
         counts[index] += 1
         delta = values - mean[index]
         mean[index] += delta / counts[index]
-        m2[index] += delta * (values - mean[index])
+        if m2 is not None:
+            m2[index] += delta * (values - mean[index])
+    return x, counts, mean, m2
+
+
+def average_series(sources) -> SpectralSeries:
+    """Arithmetic mean of finite observations at each exact wavelength."""
+    sources = tuple(sources)
+    if not sources:
+        raise ValueError("Average needs at least one checked spectrum per wafer/channel.")
+    x, counts, mean, _ = _wavelength_moments(sources, spread=False)
+    if not counts.any():
+        raise ValueError("No finite spectral observations to average.")
+    mean[counts == 0] = np.nan
+    return SpectralSeries(x, mean, counts)
+
+
+def three_sigma_series(sources) -> SpectralSeries:
+    """3 × sample SD (n−1), using only finite observations at identical wavelengths.
+
+    Call separately for each wafer/channel. At least two observations are
+    required per wavelength; missing values remain gaps, never artificial zero.
+    """
+    sources = tuple(sources)
+    if len(sources) < 2:
+        raise ValueError("3σ needs at least two checked spectra per wafer/channel.")
+    x, counts, _, m2 = _wavelength_moments(sources, spread=True)
     enough = counts >= 2
     if not enough.any():
         raise ValueError("No exact wavelength has at least two finite observations for 3σ.")

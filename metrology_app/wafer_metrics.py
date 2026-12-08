@@ -10,3 +10,12 @@ METRIC_PLOTS = {
     "wafer_std": ("STD", ("STD", "Reference STD"), ("#4f8bd6", "#e09f3e")),
 }
 DEFAULT_METRIC_PLOTS = ("wafer_r2", "wafer_slope")
+
+
+def report_metric_categories(summary, classification):
+    fields = classification["custom_fields"]
+    if fields:
+        label_names = {None: "Wafer", "Wafer": "Mark2 · Wafer"}
+        return tuple(label_names.get(field, field) for field in fields), summary["Metrics Labels"].tolist()
+    name = classification["mark2_column"] or ("Wafer" if classification["wafer_only"] else "Wafer / Lot / PAD")
+    return (name,), [(label.replace("\n", " / "),) for label in summary["Wafer"]]

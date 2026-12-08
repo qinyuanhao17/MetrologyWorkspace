@@ -22,11 +22,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .array_plot import ArrayOptions, draw_array, drawn_axes, prepare_array
+from .array_plot import ArrayOptions, MAX_ARRAY_MAPS, draw_array, drawn_axes, prepare_array, prepare_edited_maps
+from .background_task import LatestTask
 from .appearance import (COLOR_MAP_OPTIONS, MAX_COPY_PIXELS, MAX_EXPORT_PIXELS,
                          configure_resolution_combo, export_dpi, resolution_settings,
                          screen_render_scale)
 from .color_range_bar import ColorRangeBar
+from .data import coordinate_columns
 from .map_selector import MapSelector
 from .map_style import MAP_PRESENTATION_FIELDS, MAP_STYLE_FIELDS
 from .plot import auto_cmap_range
@@ -101,6 +103,8 @@ class PlotPage(QWidget):
         self._fit_width_timer = QTimer(self, singleShot=True)
         self._fit_width_timer.timeout.connect(self._resize_fit_width)
         self.worker = None
+        self._point_map_task = None
+        self._point_map_requests = {}
         self.pending_fill_refresh = False
         self.pending_input_refresh = False
         self.page_intent = "canvas"
@@ -163,7 +167,7 @@ class PlotPage(QWidget):
         toolbar.insertWidget(toolbar.indexOf(self.copy_button) + 2, self.zoom)
         appearance.addWidget(QLabel("Font", objectName="muted"))
         self.font_size = QComboBox()
-        self.font_size.addItems(["8", "9", "10", "11", "12", "14", "16"])
+        self.font_size.addItems(["4", "5", "6", "7", "8", "9", "10", "11", "12", "14", "16"])
         self.font_size.setCurrentText(str(prefs.get("font_size", 10)))
         self.font_size.setFixedWidth(58)
         self.font_size.setToolTip("Base plot font size; tick labels stay two points smaller.")
@@ -395,7 +399,7 @@ class PlotPage(QWidget):
         for ax, scene in zip(self._figure.axes[:len(self.result["scenes"])], self.result["scenes"]):
             if scene.get("skip"):
                 continue
-            caption = measurement_caption(scene["label"], self.identity_labels)
+            caption = measurement_caption(scene["label"], self.identity_labels, scene.get("caption_fields"))
             if scene["error"]:
                 ax.set_title(f'{scene["metric"]}\n{caption}')
             else:
@@ -442,10 +446,17 @@ class PlotPage(QWidget):
         combo.blockSignals(False)
 
     def set_input(self, frame, selection):
+        cells = selection.get("available_cells")
         signature = (id(frame), tuple(selection["wafers"]), tuple(selection["metrics"]), selection["wafer_column"],
                      tuple((key, tuple(selection["groups"].get(key, ()))) for key in selection["wafers"])
-                     if "groups" in selection else None)
+                     if "groups" in selection else None, cells)
         if signature == self.signature:
+            if (selection.get('labels') != self.selection.get('labels')
+                    or selection.get('caption_fields',{}) != self.selection.get('caption_fields',{})):
+                self.selection['labels'] = dict(selection.get('labels',{}))
+                self.selection['caption_fields'] = dict(selection.get('caption_fields',{}))
+                self.selector.set_labels(selection.get('labels'))
+                self._update_captions()
             return
         # Only a data change may redraw by itself. Adding or removing wafers or
         # parameters rebuilds the box grid, so the engineer picks the maps again
@@ -455,18 +466,17 @@ class PlotPage(QWidget):
             tuple(selection["wafers"]) != tuple(self.selection.get("wafers", ()))
             or tuple(selection["metrics"]) != tuple(self.selection.get("metrics", ()))
             or selection["wafer_column"] != self.selection.get("wafer_column")
+            or cells != self.selection.get("available_cells")
         )
         changed_table = self.frame is not frame
         self.signature, self.frame, self.selection = signature, frame, selection.copy()
         if changed_table:
-            names = {"".join(c.lower() for c in name if c.isalnum()): name for name in frame}
             entries = [(name, name) for name in frame]
-            for combo, aliases in ((self.x_column, ("xmm", "fieldx", "x", "diex")),
-                                   (self.y_column, ("ymm", "fieldy", "y", "diey"))):
+            for combo, suggested in zip((self.x_column, self.y_column), coordinate_columns(frame.columns)):
                 previous = combo.currentData()
-                default = previous if previous in frame else next((names[a] for a in aliases if a in names), None)
+                default = previous if previous in frame else suggested
                 self.populate(combo, entries, default)
-        self.selector.set_array(selection["wafers"], selection["metrics"], selection.get("labels"))
+        self.selector.set_array(selection["wafers"], selection["metrics"], selection.get("labels"), cells)
         replay = (self.has_drawn_once and not grid_changed
                 and not self.selector.pending_draw
                 and set(self.selector.selected_cells()) == set(self.drawn_cells))
@@ -475,6 +485,66 @@ class PlotPage(QWidget):
             # Auto redraw only replays the last successful draw; a pending box
             # selection waits for the engineer to press Draw selected.
             self.queue_input_refresh()
+
+    def refresh_edited_map(self, frame, selection, cell, *, entire_wafer=False, excluded_rows=()):
+        if self.result is None or self.frame is not frame or self.dirty:
+            return False
+        wafer, metric = cell
+        sources = [scene for scene in self.result["scenes"] if not scene.get("skip")
+                   and scene["wafer"] == wafer and (entire_wafer or scene["metric"] == metric)]
+        if not sources:
+            return False
+        self.selection = selection.copy()
+        rows = tuple(selection["groups"].get(wafer, ()))
+        excluded = {int(row) for row in excluded_rows}
+        rows = tuple(row for row in rows if int(row) not in excluded)
+        selected = frame.iloc[list(rows)].copy()
+        settings = self.result["settings"]
+        # The visible panels retain their shared colour range until a full redraw.
+        for source in sources:
+            options = replace(settings, shared_scale=False, limits=source["options"].limits)
+            self._point_map_requests[(wafer, source["metric"])] = (
+                selected, rows, options, source, source["options"].resolution)
+        if self._point_map_task is None:
+            self._point_map_task = LatestTask(prepare_edited_maps, self._publish_edited_maps,
+                                                self._report_edited_map_error, self)
+        self._point_map_task.submit(self._point_map_requests.copy())
+        self.status.setText("Updating selected wafer map…")
+        return True
+
+    def _publish_edited_maps(self, updated):
+        if self.result is None or updated is None:
+            return
+        self._point_map_requests.clear()
+        settings = self.result["settings"]
+        for index, source in enumerate(self.result["scenes"]):
+            if source.get("skip"):
+                continue
+            scene = updated.get((source["wafer"], source["metric"]))
+            if scene is not None:
+                scene["options"] = replace(scene["options"], **self._style_values())
+                self.map_grid.replace_panel(index, scene, settings, self.identity_labels)
+                self.result["scenes"][index] = scene
+        self._export_dirty = True
+        self.status.setText(f"Updated {len(updated)} wafer map{'s' if len(updated) != 1 else ''}.")
+
+    def _report_edited_map_error(self, message):
+        self._point_map_requests.clear()
+        self.status.setText(f"Could not update the selected wafer map: {message}")
+
+    def _update_captions(self):
+        labels = self.selection.get('labels',{})
+        if self.result is not None:
+            for source in self.result['scenes']:
+                if not source.get('skip'):
+                    source['label'] = labels.get(source['wafer'],source['label'])
+                    source['caption_fields'] = self.selection.get('caption_fields',{}).get(source['wafer'])
+        for panel in self.map_grid.panels:
+            if not panel.source.get('skip'):
+                panel.source['label'] = labels.get(panel.source['wafer'],panel.source['label'])
+                panel.source['caption_fields'] = self.selection.get('caption_fields',{}).get(panel.source['wafer'])
+                panel.update()
+        self._export_dirty = True
 
     def show_selector(self):
         self.page_intent = "selector"
@@ -542,10 +612,13 @@ class PlotPage(QWidget):
         self.page_index = 0
         self.invalidate()
 
-    def paginate_wafers(self, wafers):
+    def paginate_wafers(self, wafers, metrics=None):
         """One page at a time; a wafer always brings all its metrics along."""
         wafers = list(wafers)
-        size = max(1, self.page_size.value())
+        count = max(1,len(self.selection.get('metrics',()) if metrics is None else metrics))
+        size = max(1,min(self.page_size.value(),MAX_ARRAY_MAPS // count))
+        self._effective_page_size = size
+        self.page_label.setToolTip(f'Up to {size} wafers per page for {count} parameters; {MAX_ARRAY_MAPS} maps per page.')
         pages = max(1, (len(wafers) + size - 1) // size)
         self.page_index = min(max(0, self.page_index), pages - 1)
         start = self.page_index * size
@@ -568,7 +641,9 @@ class PlotPage(QWidget):
         self.draw_maps()
 
     def _update_page_controls(self, index, pages):
-        self.page_label.setText(f"Page {index + 1} / {pages}")
+        size = getattr(self,'_effective_page_size',self.page_size.value())
+        suffix = f' · {size} wafers/page' if size < self.page_size.value() else ''
+        self.page_label.setText(f"Page {index + 1} / {pages}{suffix}")
         self.page_back.setEnabled(index > 0)
         self.page_next.setEnabled(index < pages - 1)
 
@@ -671,7 +746,7 @@ class PlotPage(QWidget):
             # reserving blank space for every combination of the Data selection.
             wafers, metrics = drawn_axes(self.selection.get("wafers", []),
                                          self.selection.get("metrics", []), cells)
-            wafers, page_index, pages = self.paginate_wafers(wafers)
+            wafers, page_index, pages = self.paginate_wafers(wafers,metrics)
             self._update_page_controls(page_index, pages)
             self._page_total = pages
             selection = dict(self.selection, cells=list(cells),
@@ -758,6 +833,7 @@ class PlotPage(QWidget):
 
     def _graphics_work_pending(self):
         return (self.worker is not None or self.pending_input_refresh
+                or (self._point_map_task is not None and self._point_map_task.busy)
                 or self._pending_render is not None or self.map_grid.render_pending
                 or any(timer.isActive() for timer in (self.input_refresh_timer, self.font_timer,
                                                        self.style_timer, self._page_refresh_timer)))
@@ -768,6 +844,9 @@ class PlotPage(QWidget):
         self._pending_render = None
         self._style_source = None
         self._presentation_fields.clear()
+        if self._point_map_task is not None:
+            self._point_map_task.cancel()
+            self._point_map_requests.clear()
         self.map_grid.cancel_render()
         for timer in (self.font_timer, self.style_timer, self.overlay_timer,
                       self._settle_timer, self._restore_scroll_timer):
@@ -831,6 +910,10 @@ class PlotPage(QWidget):
         self.status.setText(f"Could not update wafer graphics; current data is not drawn: {message}")
 
     def render_result(self, result):
+        for source in result['scenes']:
+            if not source.get('skip'):
+                source['label'] = self.selection.get('labels',{}).get(source['wafer'],source['label'])
+                source['caption_fields'] = self.selection.get('caption_fields',{}).get(source['wafer'])
         try:
             self._cancel_background_draw()
             # A worker may finish after this presentation-only control changed.
@@ -872,6 +955,7 @@ class PlotPage(QWidget):
             saved_view = self.capture_view() if state['preserve_view'] else None
             self.result = result
             self._pending_render = None
+            self._update_captions()
             self._export_dirty = True
             self.dirty = False
             self.has_drawn_once = True
@@ -1271,13 +1355,13 @@ class PlotPage(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def png_bytes(self):
+    def png_bytes(self, *, dpi=None):
         """Current Copy PNG grid, without touching the system clipboard."""
         if not self._export_ready():
             raise ValueError(self.status.text())
         self.apply_overlay_visibility()
-        requested = resolution_settings(self.resolution)[1]
-        dpi = export_dpi(self.figure, requested, MAX_COPY_PIXELS)
+        requested = resolution_settings(self.resolution)[1] if dpi is None else dpi
+        dpi = export_dpi(self.figure, requested, MAX_COPY_PIXELS if dpi is None else MAX_EXPORT_PIXELS)
         buffer = BytesIO()
         self.figure.savefig(buffer, format="png", dpi=dpi, facecolor="white")
         return buffer.getvalue()
@@ -1306,6 +1390,9 @@ class PlotPage(QWidget):
     def stop(self):
         self.revision += 1  # Invalidate results already queued on the GUI thread.
         self._cancel_background_draw()
+        if self._point_map_task is not None:
+            self._point_map_task.close()
+            self._point_map_task = None
         self.pending_input_refresh = False
         self.pending_fill_refresh = False
         self._pending_page_refresh = False

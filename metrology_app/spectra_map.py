@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 import math
+from weakref import ref
 
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QTimer, Qt, pyqtSignal
 from PyQt6.QtCore import QRectF
-from PyQt6.QtGui import QColor, QPalette, QPainter, QPainterPath, QTransform
+from PyQt6.QtGui import QAction, QColor, QKeySequence, QPalette, QPainter, QPainterPath, QTransform, QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -29,9 +31,29 @@ from PyQt6.QtWidgets import (
 from .appearance import fit_window_to_screen, style_titlebar
 from .settings import apply_theme as apply_window_theme, get_settings, theme_stylesheet
 from .sme_spectra import SpectrumFile, natural_key
+from .appearance import SELECTION_HIGHLIGHT_COLOR
+from .spectra_plots import HIGHLIGHT_COLOR, SpectrumViewMenu, test_flag_color
+from .widgets import selection_history_button
 
 TILE_WIDTH, TILE_HEIGHT = 420, 496
 GRID_MARGIN, GRID_SPACING = 12, 12
+
+
+class _DieSelectionEdit(QUndoCommand):
+    def __init__(self, window, before, after):
+        super().__init__('Select dies')
+        self.window, self.before, self.after = ref(window), frozenset(before), frozenset(after)
+
+    def _apply(self, keys):
+        window = self.window()
+        if window is not None:
+            window._apply_map_selection(keys)
+
+    def undo(self):
+        self._apply(self.before)
+
+    def redo(self):
+        self._apply(self.after)
 
 
 class _PointSelectionViewBox(pg.ViewBox):
@@ -60,13 +82,17 @@ class _DieLabel(pg.TextItem):
 class WaferPointPlot(QWidget):
     pointSelected = pyqtSignal(object, object)
     checkRequested = pyqtSignal(object, bool)
+    removeRequested = pyqtSignal(object)
     selectionMenuRequested = pyqtSignal(object)
 
-    def __init__(self, wafer: str, parent=None, *, read_only=False):
+    def __init__(self, wafer: str, parent=None, *, checked_label="checked", checked_color="#3E8BD8",
+                 read_only=False, remove_on_double_click=False):
         super().__init__(parent)
         self.wafer = wafer
         self._read_only = read_only
-        self._checked_color = "#dc2626" if read_only else "#3E8BD8"
+        self._remove_on_double_click = remove_on_double_click
+        self._checked_label = checked_label
+        self._checked_color = checked_color
         self.setObjectName("dieMapCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumSize(0, 0)
@@ -87,7 +113,7 @@ class WaferPointPlot(QWidget):
         self.title_label.setWordWrap(True)
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.title_label.setStyleSheet("color: #2b2730; background: transparent; font-size: 16px; font-weight: 600;")
+        self.title_label.setStyleSheet("color: #2b2730; background: transparent; font-size: 16px; font-weight: 400;")
         self.title_label.setToolTip(wafer)
         self.title_label.setFixedHeight(48)
         layout.addWidget(self.title_label)
@@ -96,7 +122,8 @@ class WaferPointPlot(QWidget):
         self.plot = pg.PlotWidget(viewBox=view)
         self.plot.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.plot.setFixedSize(400, 400)
-        self.plot.setToolTip("Left-drag to select points. Ctrl/Shift-drag adds points; click blank space to clear selection.")
+        self.plot.setToolTip("Left-drag to select points. Shift-drag or Ctrl-drag adds points. "
+                            "Click blank space to clear selection.")
         self.plot.scene().sigMouseClicked.connect(self._scene_clicked)
         self.plot.getPlotItem().hideButtons()
         self.plot.setMenuEnabled(False)
@@ -112,6 +139,15 @@ class WaferPointPlot(QWidget):
         self.plot.getAxis("right").setStyle(showValues=False)
         self.plot.getAxis("left").setWidth(60)
         self.plot.getAxis("right").setWidth(8)
+        self.plot.getAxis("bottom").setHeight(60)
+        self.plot.getAxis("top").setHeight(8)
+        # Equal horizontal/vertical frame extents keep the circular wafer equally
+        # close to all four axes without stretching XY or growing its Y range.
+        graphics_layout = self.plot.getPlotItem().layout
+        graphics_layout.setContentsMargins(0,0,0,0)
+        graphics_layout.setHorizontalSpacing(0)
+        graphics_layout.setVerticalSpacing(0)
+        graphics_layout.setRowFixedHeight(0,0)
         self.plot.setLabel("bottom", "X (mm)")
         self.plot.setLabel("left", "Y (mm)")
         self.plot.setMouseEnabled(x=False, y=False)
@@ -147,7 +183,7 @@ class WaferPointPlot(QWidget):
             antialias=True,
             size=20,
             symbol="o",
-            pen=pg.mkPen("#E69F00", width=2.4),
+            pen=pg.mkPen(SELECTION_HIGHLIGHT_COLOR, width=2.4),
             brush=pg.mkBrush(None),
         )
         self.selection.setEnabled(False)
@@ -172,8 +208,10 @@ class WaferPointPlot(QWidget):
         self._label_records: list[tuple[pg.TextItem, float, float, tuple[str, ...], str]] = []
         self.wafer_diameter = 300
         self._selected_keys: set[str] = set()
+        self._highlighted_keys: set[str] = set()
         self._spot_keys: list[tuple[str, ...]] = []
         self._checked_keys = set()
+        self._participating_keys = None
         self._plot_positions: list[tuple[float, float]] = []
 
     def apply_theme(self, palette):
@@ -275,9 +313,10 @@ class WaferPointPlot(QWidget):
         self.title_label.setToolTip(f"{self.wafer}\n{grid_info}")
         angle = np.linspace(0, 2 * math.pi, 361)
         self.outline.setData(half * np.cos(angle), half * np.sin(angle))
+        extent = max(half, radius)
         self.plot.setRange(
-            xRange=(-half, half),
-            yRange=(-half, half),
+            xRange=(-extent, extent),
+            yRange=(-extent, extent),
             padding=0.03,
         )
         self._avoid_label_collisions(selected)
@@ -292,21 +331,46 @@ class WaferPointPlot(QWidget):
         for point, keys in zip(self.scatter.points(), self._spot_keys):
             count = sum(key in self._checked_keys for key in keys)
             state = "Checked" if count == len(keys) else ("Mixed" if count else "Unchecked")
+            color = self._checked_color if count else "#D6D9DE"
+            active = count > 0
+            if self._participating_keys is not None:
+                participating = set(keys) & self._participating_keys
+                active = bool(participating)
+                outlier = bool(participating & self._checked_keys)
+                state = "Out of range" if outlier else "Normal" if active else "Excluded"
+                color = "#dc2626" if outlier else "#3E8BD8" if active else "#D6D9DE"
             data = point.data()
-            if data.get("state") == state:
+            highlighted = bool(self._highlighted_keys.intersection(keys))
+            if data.get("state") == state and data.get('highlighted', False) == highlighted:
                 continue
-            data = {**data, "state": state}
+            data = {**data, "state": state, 'highlighted': highlighted}
             point.setData(data)
-            point.setBrush(pg.mkBrush(self._checked_color if count else "#D6D9DE"))
-            point.setPen(pg.mkPen("#202020" if count else "#A8ADB5", width=.8))
+            point.setBrush(pg.mkBrush(HIGHLIGHT_COLOR if highlighted else color))
+            point.setPen(pg.mkPen('#202020' if active else '#A8ADB5', width=.8))
         self._update_summary()
+
+    def set_highlighted(self, keys):
+        keys = set(keys)
+        if keys != self._highlighted_keys:
+            self._highlighted_keys = keys
+            self.set_checked(self._checked_keys)
+
+    def set_participating(self, keys):
+        participating = None if keys is None else set(keys)
+        if participating != self._participating_keys:
+            self._participating_keys = participating
+            self.set_checked(self._checked_keys)
 
     def _update_summary(self):
         states = [point.data().get("state") for point in self.scatter.points()]
         selected = sum(bool(self._selected_keys.intersection(keys)) for keys in self._spot_keys)
         mixed = states.count("Mixed")
-        checked_label = "out of range" if self._read_only else "checked"
-        text = f"{len(states)} points · {states.count('Checked')} {checked_label}"
+        count = states.count('Checked') if self._participating_keys is None else states.count('Out of range')
+        text = f"{len(states)} points"
+        if self._checked_label:
+            text += f" · {count} {self._checked_label}"
+        if self._participating_keys is not None:
+            text += f" · {states.count('Normal')} normal · {states.count('Excluded')} excluded"
         if mixed:
             text += f" · {mixed} mixed"
         self.summary_label.setText(f"{text} · {selected} selected")
@@ -322,7 +386,7 @@ class WaferPointPlot(QWidget):
             # a mixed point shows both small flags rather than hiding a conflict.
             values = {current[key] for key in keys} - {0}
             for offset, value in enumerate(sorted(values)):
-                color = "#15803d" if value == 1 else "#dc2626" if value == -1 else "#6b7280"
+                color = test_flag_color(value)
                 if offset not in self._flag_symbols:
                     self._flag_symbols[offset] = self._flag_symbol.translated(offset * 8 / 48, 0)
                 points.append({"pos": position, "brush": pg.mkBrush(color),
@@ -331,6 +395,16 @@ class WaferPointPlot(QWidget):
         self.flag_markers.setData(points)
         for point, keys in zip(self.scatter.points(), self._spot_keys):
             point.setData({**point.data(), "test_flags": sorted({current[key] for key in keys})})
+
+    def set_group_labels(self, labels):
+        groups = list(dict.fromkeys(labels[key]['group'] for keys in self._spot_keys for key in keys
+                                    if key in labels and labels[key]['group']))
+        title = f"{' / '.join(groups)} · {self.wafer}" if groups else self.wafer
+        self.title_label.setText(title)
+        self.title_label.setToolTip(title)
+        for point, keys in zip(self.scatter.points(),self._spot_keys):
+            point.setData({**point.data(), 'groups':list(dict.fromkeys(
+                labels[key]['group'] for key in keys if key in labels and labels[key]['group']))})
 
     def _update_selection(self, selected_keys):
         self._selected_keys = set(selected_keys)
@@ -351,7 +425,8 @@ class WaferPointPlot(QWidget):
             count = sum(key in self._checked_keys for key in keys)
             return f"{label}\nX: {x:g} mm\nY: {y:g} mm\n{count} of {len(keys)} rows out of range"
         return (f"{label}\nX: {x:g} mm\nY: {y:g} mm\nSpectra: {len(keys)}\n{details.get('state', '')}"
-                + f"\nTest Flag: {', '.join(str(value) for value in details.get('test_flags', [0]))}")
+                + f"\nTest Flag: {', '.join(str(value) for value in details.get('test_flags', [0]))}"
+                + (f"\nGroup: {' / '.join(details['groups'])}" if details.get('groups') else ''))
 
     def _scene_clicked(self, event):
         if (event.button() == Qt.MouseButton.LeftButton and not event.double()
@@ -371,9 +446,16 @@ class WaferPointPlot(QWidget):
             )
         }
         if keys:
+            self.plot.setFocus()
             self.pointSelected.emit(keys, event.modifiers())
-            if event.double() and not self._read_only:
-                self.checkRequested.emit(keys, not keys.issubset(self._checked_keys))
+            if event.double():
+                if self._remove_on_double_click:
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        self.checkRequested.emit(keys, False)
+                    else:
+                        self.removeRequested.emit(keys)
+                elif not self._read_only:
+                    self.checkRequested.emit(keys, not keys.issubset(self._checked_keys))
 
     def _rectangle_selected(self, rect, modifiers):
         keys = {key for (x, y), members in zip(self._plot_positions, self._spot_keys)
@@ -415,16 +497,32 @@ class SpectraMapWindow(QMainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.setWindowTitle("Spectrum Die Map")
-        fit_window_to_screen(self, (1360, 900), minimum=(900, 620))
+        fit_window_to_screen(self, (1360, 900), minimum=(500, 640))
         self._spectra: tuple[SpectrumFile, ...] = ()
         self._read_only = read_only
+        self._source_set_checked = None
+        from .plotting.selection import DataPointEdits
+        self._chart_edits = DataPointEdits(self._change_plot_checks)
+        self._removed_map_keys = {}
         self._checked_keys: set[str] = set()
+        self._participating_keys = None
         self._test_flags = {}
+        self._group_labels = {}
+        self._highlighted_keys = set()
         self._flag_values = [0, 1, -1]
         self._selected_keys: set[str] = set()
+        self._wafer_to_reveal = None
         self._source_signature = None
+        self.selection_history = QUndoStack(self)
+        self._edit_history_actions = {}
         self._context_wafer = None
+        self.selection_menu_factory = None
+        self._flag_input = ''
+        self._flag_input_timer = QTimer(self, singleShot=True, interval=700)
+        self._flag_input_timer.timeout.connect(self._commit_flag_input)
         self._wafers: list[tuple[str, str, str]] = []
+        self._hidden_wafers = set()
+        self._wafer_menu_keys = None
         self.page_index = 0
         self.page_size = 12
         self.wafer_plots: dict[tuple[str, str, str], WaferPointPlot] = {}
@@ -436,7 +534,7 @@ class SpectraMapWindow(QMainWindow):
         self._build_ui()
         self.apply_theme(self.palette())
         from .floating_editor import WindowPin
-        self.window_pin = WindowPin(self, pin_owner or parent)
+        self.window_pin = WindowPin(self, pin_owner or parent, raise_above_owner=False)
 
     def nativeEvent(self, event_type, message):
         result = self.window_pin.native_event(event_type, message) if hasattr(self, "window_pin") else None
@@ -452,9 +550,54 @@ class SpectraMapWindow(QMainWindow):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
         controls = QHBoxLayout()
-        controls.addWidget(QLabel("Die Map", objectName="panelTitle"))
+        title = QLabel("Die Map", objectName="panelTitle")
+        title.setStyleSheet('font-weight: 400;')
+        controls.addWidget(title)
         self.summary_label = QLabel("0 wafers · 0 points", objectName="muted")
         controls.addWidget(self.summary_label)
+        controls.addStretch(1)
+        self.wafers_button = QPushButton("Wafers")
+        self.wafers_button.setEnabled(False)
+        self.wafers_button.setVisible(not self._read_only)
+        menu = QMenu(self.wafers_button)
+        menu.aboutToShow.connect(self._populate_wafer_menu)
+        self.wafers_button.setMenu(menu)
+        controls.addWidget(self.wafers_button)
+        layout.addLayout(controls)
+        controls = QHBoxLayout()
+        for name, shortcut, create in (
+                ('undo', 'Ctrl+Z', self.selection_history.createUndoAction),
+                ('redo', 'Ctrl+Shift+Z', self.selection_history.createRedoAction)):
+            action = create(self, f'{name.title()} Selection')
+            self.addAction(action)
+            setattr(self, f'{name}_selection_action', action)
+            key_action = QAction(f'{name.title()} Selection', self)
+            key_action.setShortcut(QKeySequence(shortcut))
+            key_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            key_action.triggered.connect(lambda _=False, operation=name: self._selection_shortcut(operation))
+            self.addAction(key_action)
+            setattr(self, f'{name}_selection_shortcut_action', key_action)
+            label = f'{name.title()} Selection'
+            button = selection_history_button(name == 'redo', label, tooltip=f'{label} ({shortcut})')
+            button.setEnabled(action.isEnabled())
+            action.changed.connect(lambda a=action, b=button: b.setEnabled(a.isEnabled()))
+            button.clicked.connect(action.trigger)
+            setattr(self, f'{name}_selection_button', button)
+            controls.addWidget(button)
+        self.copy_select_button = QPushButton('Copy Select')
+        self.copy_select_button.clicked.connect(self.copy_selected_dies)
+        controls.addWidget(self.copy_select_button)
+        self.paste_select_button = QPushButton('Paste Select')
+        self.paste_select_button.clicked.connect(self.paste_selected_dies)
+        controls.addWidget(self.paste_select_button)
+        self.select_out_of_range_button = QPushButton('Select Out of Range')
+        self.select_out_of_range_button.setVisible(self._read_only)
+        self.select_out_of_range_button.clicked.connect(self.select_out_of_range)
+        controls.addWidget(self.select_out_of_range_button)
+        self._add_selection_controls(controls)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        controls = QHBoxLayout()
         controls.addStretch(1)
         controls.addWidget(QLabel("Wafers / page", objectName="muted"))
         self.page_size_spin = QSpinBox()
@@ -499,6 +642,9 @@ class SpectraMapWindow(QMainWindow):
         layout.addWidget(self.empty, 1)
         self.setCentralWidget(root)
 
+    def _add_selection_controls(self, layout):
+        pass
+
     def apply_theme(self, palette):
         for plot in self.wafer_plots.values():
             plot.apply_theme(palette)
@@ -517,7 +663,7 @@ class SpectraMapWindow(QMainWindow):
         style_titlebar(self, get_settings()["theme"])
 
     def _reflow_grid(self):
-        count = min(self.page_size, max(0, len(self._wafers) - self.page_index * self.page_size))
+        count = min(self.page_size, max(0, self.wafer_count - self.page_index * self.page_size))
         columns = min(3, max(1, count))
         rows = max(1, math.ceil(count / columns))
         # QGridLayout retains old row/column indices after a page is cleared.
@@ -538,22 +684,26 @@ class SpectraMapWindow(QMainWindow):
                 self.grid.addWidget(plot, index // columns, index % columns)
 
     @property
+    def _visible_wafers(self):
+        return [wafer for wafer in self._wafers if wafer not in self._hidden_wafers]
+
+    @property
     def wafer_count(self) -> int:
-        return len(self._wafers)
+        return len(self._wafers) - len(self._hidden_wafers)
 
     @property
     def page_count(self) -> int:
-        return max(1, math.ceil(len(self._wafers) / self.page_size))
+        return max(1, math.ceil(self.wafer_count / self.page_size))
 
     @property
     def point_count(self) -> int:
         points = set()
         for spectrum in self._spectra:
-            if (
-                spectrum.has_map_point
-            ):
+            identity = spectrum.identity
+            wafer = identity.wafer, identity.lot, identity.pad
+            if spectrum.has_map_point and wafer not in self._hidden_wafers:
                 points.add((
-                    (spectrum.identity.wafer, spectrum.identity.lot, spectrum.identity.pad),
+                    wafer,
                     round(spectrum.x_mm, 6),
                     round(spectrum.y_mm, 6),
                 ))
@@ -566,6 +716,7 @@ class SpectraMapWindow(QMainWindow):
             self.update_checks(checked_keys, selected_keys=selected_keys)
             return
         self._source_signature = signature
+        self.selection_history.clear()
         self._spectra = spectra
         self._checked_keys = set(checked_keys)
         self._selected_keys = set(selected_keys)
@@ -577,6 +728,8 @@ class SpectraMapWindow(QMainWindow):
             },
             key=lambda identity: tuple(natural_key(part) for part in identity),
         )
+        self._hidden_wafers.intersection_update(self._wafers)
+        self.wafers_button.setEnabled(bool(self._wafers))
         self.page_index = min(self.page_index, self.page_count - 1)
         self._rebuild_page()
 
@@ -590,9 +743,50 @@ class SpectraMapWindow(QMainWindow):
         if selected_keys is not None:
             self.select_spectrum_keys(selected_keys)
 
+    def update_participation(self, keys):
+        """Optional analysis participation, separate from out-of-range membership."""
+        participating = None if keys is None else set(keys)
+        if participating != self._participating_keys:
+            self._participating_keys = participating
+            for plot in self.wafer_plots.values():
+                plot.set_participating(participating)
+
+    def set_source_editors(self, set_checked, set_flags):
+        self._source_set_checked = set_checked
+        self._chart_edits.set_flag = set_flags
+        self._chart_edits.flag_values = lambda: self._flag_values
+
+    def _change_plot_checks(self, keys, checked):
+        if self._source_set_checked is not None:
+            return self._source_set_checked(keys, checked)
+        if self._read_only:
+            return set()
+        valid = {source.key for source in self._spectra}
+        changed = {key for key in keys & valid if (key in self._checked_keys) != checked}
+        if changed:
+            self.checks_changed.emit({key: checked for key in changed})
+        return changed
+
+    def _remove_map_points(self, wafer, keys):
+        self._removed_map_keys.setdefault(wafer, set()).update(keys)
+        self._refresh_map_point_mask(wafer)
+
+    def _restore_map_points(self, wafer):
+        self._removed_map_keys.pop(wafer, None)
+        self._refresh_map_point_mask(wafer)
+
+    def _refresh_map_point_mask(self, wafer):
+        plot = self.wafer_plots.get(wafer)
+        if plot is not None:
+            self._populate_wafer_plot(wafer, plot)
+
     def _point_check_requested(self, keys, checked):
-        if not self._read_only:
-            self.checks_changed.emit({key: checked for key in keys})
+        if self._read_only and self._source_set_checked is None:
+            return
+        if checked:
+            self._change_plot_checks(keys, True)
+        else:
+            self._chart_edits.uncheck(keys)
 
     def update_test_flags(self, flags, *, flag_values=None):
         if flag_values is not None:
@@ -603,8 +797,23 @@ class SpectraMapWindow(QMainWindow):
         for plot in self.wafer_plots.values():
             plot.set_test_flags(flags)
 
+    def update_groups(self, labels):
+        if labels != self._group_labels:
+            self._group_labels = dict(labels)
+            for plot in self.wafer_plots.values():
+                plot.set_group_labels(labels)
+
+    def update_highlights(self, keys):
+        self._highlighted_keys = set(keys)
+        for plot in self.wafer_plots.values():
+            plot.set_highlighted(self._highlighted_keys)
+
     def select_spectrum_keys(self, keys):
-        self._selected_keys = {str(key) for key in keys}
+        selected = {str(key) for key in keys}
+        if selected != self._selected_keys:
+            self._flag_input_timer.stop()
+            self._flag_input = ''
+        self._selected_keys = selected
         for plot in self.wafer_plots.values():
             plot.set_selected(self._selected_keys)
 
@@ -614,8 +823,50 @@ class SpectraMapWindow(QMainWindow):
             keys = self._selected_keys ^ keys
         elif modifiers & Qt.KeyboardModifier.ShiftModifier:
             keys |= self._selected_keys
+        self._commit_map_selection(keys)
+
+    def _commit_map_selection(self, keys):
+        keys = set(keys) & {s.key for s in self._spectra if s.has_map_point}
+        if keys != self._selected_keys:
+            self.selection_history.push(_DieSelectionEdit(self, self._selected_keys, keys))
+
+    def set_edit_history_actions(self, undo, redo):
+        """Keep legacy report/flag actions; selection owns keys once it has history."""
+        self._edit_history_actions = {'undo': undo, 'redo': redo}
+        for action in self._edit_history_actions.values():
+            action.setShortcuts([])
+
+    def _selection_shortcut(self, operation):
+        if self.selection_history.count() or operation not in self._edit_history_actions:
+            getattr(self.selection_history, operation)()
+        else:
+            self._edit_history_actions[operation].trigger()
+
+    def _apply_map_selection(self, keys):
         self.select_spectrum_keys(keys)
-        self.spectra_selected.emit(keys)
+        self.spectra_selected.emit(set(keys))
+
+    def copy_selected_dies(self):
+        from .die_map_selection import export_selected_dies
+        QApplication.clipboard().setText(export_selected_dies(self._spectra, self._selected_keys))
+        self.statusBar().showMessage('Die selection copied (Wafer / Lot / PAD / Die).')
+
+    def paste_selected_dies(self):
+        from .die_map_selection import import_selected_dies
+        try:
+            keys, missing = import_selected_dies(self._spectra, QApplication.clipboard().text())
+        except ValueError as error:
+            self.statusBar().showMessage(str(error))
+            return
+        self._commit_map_selection(keys)
+        self.statusBar().showMessage(f'Selected {len(keys)} records; {missing} unmatched dies.')
+
+    def select_out_of_range(self):
+        if self._read_only:
+            keys = self._checked_keys
+            if self._participating_keys is not None:
+                keys = keys & self._participating_keys
+            self._commit_map_selection(keys)
 
     def mousePressEvent(self, event):
         child = self.childAt(event.position().toPoint())
@@ -628,37 +879,244 @@ class SpectraMapWindow(QMainWindow):
         super().mousePressEvent(event)
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.FocusOut and isinstance(watched, pg.PlotWidget):
+            self._flag_input_timer.stop()
+            self._flag_input = ''
+        if (event.type() == QEvent.Type.KeyPress
+                and (not self._read_only or self._source_set_checked is not None)
+                and self._selected_keys and isinstance(watched, pg.PlotWidget)
+                and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier |
+                    Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
+            if self._source_set_checked is not None and event.key() == Qt.Key.Key_U:
+                self._chart_edits.uncheck(self._selected_keys)
+                return True
+            text = event.text()
+            if text and text in '0123456789-+':
+                self._enter_flag_text(text)
+                return True
+            if event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter) and self._flag_input:
+                self._commit_flag_input()
+                return True
+            if event.key() == Qt.Key.Key_Escape:
+                self._flag_input_timer.stop()
+                self._flag_input = ''
         if (event.type() == QEvent.Type.MouseButtonPress
                 and event.button() == Qt.MouseButton.LeftButton
                 and watched.childAt(event.position().toPoint()) is None):
             self._points_selected(set(), Qt.KeyboardModifier.NoModifier)
         return super().eventFilter(watched, event)
 
+    def _enter_flag_text(self, text):
+        self._flag_input_timer.stop()
+        self._flag_input = text if text in '-+' else self._flag_input + text
+        candidate = self._flag_input.lstrip('+')
+        allowed = [str(value) for value in self._flag_values]
+        matches = [value for value in allowed if value.startswith(candidate)]
+        if not matches:
+            self.statusBar().showMessage('Allowed Test Flags: ' + ', '.join(allowed))
+        else:
+            self.statusBar().showMessage('Test Flag: ' + self._flag_input + ' (Enter to apply)')
+        self._flag_input_timer.start()
+
+    def _commit_flag_input(self):
+        self._flag_input_timer.stop()
+        text, self._flag_input = self._flag_input, ''
+        try:
+            value = int(text)
+        except ValueError:
+            return
+        if value in self._flag_values and self._selected_keys:
+            if self._source_set_checked is not None:
+                self._chart_edits.set_flag(self._selected_keys, value)
+            elif not self._read_only:
+                self.test_flags_changed.emit({key: value for key in self._selected_keys})
+            self.statusBar().showMessage(f'Test Flag: {value}')
+        elif text:
+            self.statusBar().showMessage('Allowed Test Flags: ' + ', '.join(map(str,self._flag_values)))
+
+    def _set_hidden_wafers(self, hidden):
+        hidden = set(hidden) & set(self._wafers)
+        if hidden != self._hidden_wafers:
+            self._hidden_wafers = hidden
+            self.page_index = min(self.page_index, self.page_count - 1)
+            self._rebuild_page()
+
+    def _set_wafer_visible(self, wafer, visible):
+        hidden = self._hidden_wafers - {wafer} if visible else self._hidden_wafers | {wafer}
+        self._set_hidden_wafers(hidden)
+
+    def _populate_wafer_menu(self):
+        keys = tuple(self._wafers)
+        if keys == self._wafer_menu_keys:
+            return
+        self._wafer_menu_keys = keys
+        menu = self.wafers_button.menu()
+        submenus = [action.menu() for action in menu.actions() if action.menu() is not None]
+        menu.clear()
+        for submenu in submenus:
+            submenu.deleteLater()
+        show = menu.addAction("Show All", lambda: self._set_hidden_wafers(()))
+        hide = menu.addAction("Hide All", lambda: self._set_hidden_wafers(self._wafers))
+        select = SpectrumViewMenu("Select Wafer", menu)
+        menu.addMenu(select).setEnabled(bool(self._wafers))
+        choices = {}
+        for wafer in self._wafers:
+            action = select.addAction(" · ".join(filter(None, wafer)) or "(Blank Wafer ID)")
+            action.setCheckable(True)
+            action.triggered.connect(lambda visible, identity=wafer: self._set_wafer_visible(identity, visible))
+            choices[wafer] = action
+
+        def sync():
+            show.setEnabled(bool(self._hidden_wafers))
+            hide.setEnabled(bool(self.wafer_count))
+            for wafer, action in choices.items():
+                action.setChecked(wafer not in self._hidden_wafers)
+
+        for action in (show, hide, *choices.values()):
+            action.triggered.connect(sync)
+        select.aboutToShow.connect(sync)
+        sync()
+
     def build_selection_menu(self, wafer=None):
         menu = QMenu(self)
         if self._read_only:
             menu.addAction("Out-of-range result — read only").setEnabled(False)
             return menu
-        menu.addAction("Check Selected", self.check_selected_requested.emit).setEnabled(bool(self._selected_keys))
-        menu.addAction("Uncheck Selected", self.uncheck_selected_requested.emit).setEnabled(bool(self._selected_keys))
-        flags = menu.addMenu("Set Test Flag")
-        flags.setEnabled(bool(self._selected_keys))
-        for value in self._flag_values:
-            flags.addAction("0 (Fallback)" if value == 0 else str(value),
-                            lambda _checked=False, value=value:
-                            self.test_flags_changed.emit({key: value for key in self._selected_keys}))
+        menu.setObjectName("spectrumTreeMenu")
+        menu.setStyleSheet(
+            "QMenu#spectrumTreeMenu::separator { height: 1px; "
+            "background: palette(mid); margin: 5px 8px; }"
+        )
         identity = wafer if wafer is not None else self._context_wafer
-        for label, checked in (("Check Unselected", True), ("Uncheck Unselected", False)):
-            if not checked:
-                menu.addSeparator()
-            action = menu.addAction(label, lambda _=False, value=checked, source=identity:
-                                    self.set_unselected_checked(source, value))
-            action.setEnabled(bool(self._unselected_keys(identity)))
-            action.setToolTip("Applies only to unselected points in the wafer you right-clicked.")
+        if self._read_only:
+            if self._source_set_checked is None:
+                menu.addAction("Out-of-range result — read only").setEnabled(False)
+            else:
+                from .plotting.selection import populate_test_flag_menu
+
+                selected = set(self._selected_keys)
+                menu.addAction("Check Selected", lambda: self._change_plot_checks(selected, True)).setEnabled(bool(selected))
+                menu.addAction("Uncheck Selected", lambda: self._chart_edits.uncheck(selected)).setEnabled(bool(selected))
+                menu.addAction("Restore Unchecked Selection", self._chart_edits.restore).setEnabled(bool(self._chart_edits.unchecked))
+                flags = populate_test_flag_menu(
+                    menu, self._flag_values, lambda value: self._chart_edits.set_flag(selected, value),
+                )
+                flags.setEnabled(bool(selected) and flags.isEnabled())
+            return menu
+        owner = getattr(self.selection_menu_factory, "__self__", None)
+        all_keys = {source.key for source in self._spectra if source.has_map_point}
+        menu.addAction(
+            "Check All Spectra",
+            lambda: self.checks_changed.emit({key: True for key in all_keys}),
+        )
+        menu.addAction(
+            "Uncheck All Spectra",
+            lambda: self.checks_changed.emit({key: False for key in all_keys}),
+        )
         menu.addSeparator()
-        menu.addAction("Apply Check To Similar Wafer", lambda: self.apply_to_similar_wafer(identity)).setEnabled(identity is not None)
-        menu.addAction("Apply Flag to Similar Wafer", lambda: self.apply_flags_to_similar_wafer(identity)).setEnabled(identity is not None)
+        selected = set(self._selected_keys)
+        menu.addAction("Check Selected", lambda: self._change_plot_checks(selected, True)).setEnabled(bool(selected))
+        menu.addAction("Uncheck Selected", lambda: self._change_plot_checks(selected, False)).setEnabled(bool(selected))
+        unselected = self._unselected_keys(identity)
+        menu.addAction("Check Unselected", lambda: self.set_unselected_checked(identity, True)).setEnabled(bool(unselected))
+        menu.addAction("Uncheck Unselected", lambda: self.set_unselected_checked(identity, False)).setEnabled(bool(unselected))
+        menu.addAction("Restore Unchecked Selection", self._chart_edits.restore).setEnabled(bool(self._chart_edits.unchecked))
+        menu.addAction("Apply Check To Similar Wafer",
+                       lambda: self.apply_to_similar_wafer(identity)).setEnabled(identity is not None)
+        menu.addAction("Apply Flag to Similar Wafer",
+                       lambda: self.apply_flags_to_similar_wafer(identity)).setEnabled(identity is not None)
+
+        points = {source.key for source in self._spectra if source.has_map_point
+                  and (source.identity.wafer, source.identity.lot, source.identity.pad) == identity}
+        selected_points = selected & points
+        removed = set(self._removed_map_keys.get(identity, set()))
+        menu.addSeparator()
+        menu.addAction("Remove Selection",
+                       lambda: self._remove_map_points(identity, selected_points)).setEnabled(bool(selected_points))
+        menu.addAction("Restore Removed Selection",
+                       lambda: self._restore_map_points(identity)).setEnabled(bool(removed))
+        menu.addSeparator()
+        menu.addAction("Apply Remove to Uncheck",
+                       lambda: self._chart_edits.uncheck(removed, from_removed=True)).setEnabled(bool(removed))
+        menu.addAction("Restore Applied Unchecks",
+                       lambda: self._chart_edits.restore(from_removed=True)).setEnabled(
+                           bool(self._chart_edits.applied_unchecks))
+        menu.addSeparator()
+
+        baseline = getattr(owner, "baseline_spectrum", None)
+        set_baseline = getattr(owner, "set_selected_as_baseline", None)
+        clear_baseline = getattr(owner, "clear_baseline", None)
+        set_bsl = menu.addAction("Set as BSL")
+        set_bsl.setEnabled(callable(set_baseline) and len(selected) == 1)
+        if callable(set_baseline):
+            set_bsl.triggered.connect(set_baseline)
+        clear_bsl = menu.addAction("Clear BSL")
+        clear_bsl.setEnabled(callable(clear_baseline) and baseline is not None)
+        if callable(clear_baseline):
+            clear_bsl.triggered.connect(clear_baseline)
+
+        highlighted = set(getattr(owner, "highlighted_keys", self._highlighted_keys))
+        highlight = menu.addAction("Highlight")
+        highlight.setCheckable(True)
+        highlight.setChecked(bool(selected) and selected <= highlighted)
+        highlight.setEnabled(bool(selected))
+        if owner is not None and callable(getattr(owner, "highlight_selected_spectra", None)):
+            highlight.triggered.connect(owner.highlight_selected_spectra)
+        else:
+            highlight.triggered.connect(
+                lambda checked: self.update_highlights(self._highlighted_keys | selected if checked
+                                                       else self._highlighted_keys - selected))
+        clear_highlight = menu.addAction("Clear Highlight")
+        clear_highlight.setEnabled(bool(highlighted))
+        if owner is not None and callable(getattr(owner, "clear_highlights", None)):
+            clear_highlight.triggered.connect(owner.clear_highlights)
+        else:
+            clear_highlight.triggered.connect(lambda: self.update_highlights(set()))
+
+        group_options = getattr(owner, "group_options", None)
+        if group_options is not None and callable(getattr(group_options, "mark_menu", None)):
+            wafer_keys = {source.key for source in self._spectra
+                          if (source.identity.wafer, source.identity.lot, source.identity.pad) == identity}
+            group_options.mark_menu(menu, wafer_keys)
+        else:
+            menu.addMenu("Set Mark").setEnabled(False)
+        flags = menu.addMenu("Set Test Flag")
+        flags.setEnabled(bool(selected))
+        for value in self._flag_values:
+            flags.addAction(
+                "0 (Fallback)" if value == 0 else str(value),
+                lambda _checked=False, value=value:
+                self.test_flags_changed.emit({key: value for key in self._selected_keys}),
+            )
+        menu.addSeparator()
+        export = menu.addAction("Export Checked Spectra…")
+        exporter = getattr(owner, "choose_spectra_export", None)
+        if callable(exporter):
+            export.triggered.connect(exporter)
+            export.setEnabled(bool(self._checked_keys))
+        else:
+            export.setEnabled(False)
         return menu
+
+    def _add_map_point_actions(self, menu, wafer):
+        from .plotting.selection import add_selection_actions
+
+        if wafer is None:
+            return
+        flags = next((action for action in menu.actions()
+                      if action.menu() is not None and action.text() == "Set Test Flag"), None)
+        if flags is not None:
+            menu.removeAction(flags)
+        points = {s.key for s in self._spectra if s.has_map_point
+                  and (s.identity.wafer, s.identity.lot, s.identity.pad) == wafer}
+        add_selection_actions(menu, lambda: self._selected_keys & points,
+                              lambda: self._removed_map_keys.get(wafer, set()),
+                              lambda keys: self._remove_map_points(wafer, keys),
+                              lambda: self._restore_map_points(wafer), set,
+                              None if self._read_only and self._source_set_checked is None else self._chart_edits)
+        if flags is not None:
+            menu.addSeparator()
+            menu.addAction(flags)
 
     def _unselected_keys(self, wafer):
         return {s.key for s in self._spectra if s.has_map_point
@@ -709,6 +1167,31 @@ class SpectraMapWindow(QMainWindow):
             self.page_index = target
             self._rebuild_page()
 
+    def show_selection(self):
+        """Open or raise this map on a visible wafer containing the selection."""
+        (self.showNormal if self.isMinimized() else self.show)()
+        self.raise_()
+        self.activateWindow()
+        self._wafer_to_reveal = None
+        if not self._selected_keys:
+            return
+        selected_wafers = {(point.identity.wafer, point.identity.lot, point.identity.pad)
+                           for point in self._spectra if point.key in self._selected_keys and point.has_map_point}
+        matches = [(index // self.page_size, wafer) for index, wafer in enumerate(self._visible_wafers)
+                   if wafer in selected_wafers]
+        if matches:
+            page, self._wafer_to_reveal = next((match for match in matches if match[0] == self.page_index),
+                                               matches[0])
+            self.change_page(page - self.page_index)
+            self._reveal_wafer_plot()
+
+    def _reveal_wafer_plot(self):
+        plot = self.wafer_plots.get(self._wafer_to_reveal)
+        if plot is not None:
+            self._wafer_to_reveal = None
+            self.grid.activate()
+            self.scroll_area.ensureWidgetVisible(plot)
+
     def _clear_grid(self):
         self._page_build_timer.stop()
         self._pending_page_wafers = []
@@ -721,49 +1204,66 @@ class SpectraMapWindow(QMainWindow):
     def _rebuild_page(self):
         self._clear_grid()
         start = self.page_index * self.page_size
-        page_wafers = self._wafers[start:start + self.page_size]
+        page_wafers = self._visible_wafers[start:start + self.page_size]
         self._pending_page_wafers = list(page_wafers)
         self._reflow_grid()
         self.page_label.setText(
             f"Page {self.page_index + 1} / {self.page_count}"
         )
-        self.summary_label.setText(f"{self.wafer_count} {'wafer' if self.wafer_count == 1 else 'wafers'} · {self.point_count} points")
+        self._update_summary()
         self.previous.setEnabled(self.page_index > 0)
         self.next.setEnabled(self.page_index < self.page_count - 1)
         has_page = bool(page_wafers)
+        self.empty.setText("Use Wafers to show Die Maps." if self._wafers
+                           else "Load spectrum measurements to display Die Maps.")
         self.empty.setVisible(not has_page)
         self.grid.parentWidget().setVisible(has_page)
         self.scroll_area.setVisible(has_page)
         if has_page:
             self._page_build_timer.start()
 
+    def _update_summary(self):
+        self.summary_label.setText(f"{self.wafer_count} {'wafer' if self.wafer_count == 1 else 'wafers'} · {self.point_count} points")
+
+    def _create_wafer_plot(self, title, wafer):
+        return WaferPointPlot(title, checked_label="out of range" if self._read_only else "checked",
+                              checked_color="#dc2626" if self._read_only else "#3E8BD8", read_only=self._read_only,
+                              remove_on_double_click=self._source_set_checked is not None)
+
     def _build_next_page_batch(self):
         for _ in range(1):
             if not self._pending_page_wafers:
                 return
             wafer = self._pending_page_wafers.pop(0)
-            spectra = tuple(
-                spectrum
-                for spectrum in self._spectra
-                if (spectrum.identity.wafer, spectrum.identity.lot, spectrum.identity.pad) == wafer
-            )
             title = " · ".join(part for part in wafer if part)
-            plot = WaferPointPlot(title, read_only=self._read_only)
+            plot = self._create_wafer_plot(title, wafer)
             plot.apply_theme(self.palette())
+            plot.plot.installEventFilter(self)
+            if not self._read_only or self._source_set_checked is not None:
+                plot.plot.setToolTip(plot.plot.toolTip() + '\nSelect points and type a configured TestFlag; press Enter or pause to apply.')
+            if self._source_set_checked is not None:
+                plot.plot.setToolTip(plot.plot.toolTip() + '\nPress U to uncheck the selected measurement rows.')
             plot.pointSelected.connect(self._points_selected)
             plot.checkRequested.connect(self._point_check_requested)
+            plot.removeRequested.connect(lambda keys, identity=wafer: self._remove_map_points(identity, keys))
             plot.selectionMenuRequested.connect(lambda position, identity=wafer: self._selection_menu_requested(position, identity))
-            plot.set_data(
-                spectra,
-                self._selected_keys,
-                scale_spectra=spectra,
-                checked_keys=self._checked_keys,
-            )
-            plot.set_test_flags(self._test_flags)
+            self._populate_wafer_plot(wafer, plot)
             index = len(self.wafer_plots)
             row, column = divmod(index, self._columns)
             self.grid.addWidget(plot, row, column)
             self.wafer_plots[wafer] = plot
+            self._reveal_wafer_plot()
         if self._pending_page_wafers:
             self._page_build_timer.start()
 
+
+    def _populate_wafer_plot(self, wafer, plot):
+        spectra = tuple(spectrum for spectrum in self._spectra
+                        if (spectrum.identity.wafer, spectrum.identity.lot, spectrum.identity.pad) == wafer)
+        removed = self._removed_map_keys.get(wafer, ())
+        visible = tuple(source for source in spectra if source.key not in removed)
+        plot.set_data(visible, self._selected_keys, scale_spectra=spectra, checked_keys=self._checked_keys)
+        plot.set_test_flags(self._test_flags)
+        plot.set_highlighted(self._highlighted_keys)
+        plot.set_group_labels(self._group_labels)
+        plot.set_participating(self._participating_keys)

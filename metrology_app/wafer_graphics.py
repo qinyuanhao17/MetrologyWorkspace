@@ -1,4 +1,4 @@
-"""Non-interactive pyqtgraph wafer array using the existing prepared surfaces.
+"""PyQtGraph wafer array using the existing prepared surfaces.
 
 No interpolation, sampling, colour limits or source records are changed here.
 Qt draws the static annotations in batches; ImageItem owns the colour fields.
@@ -8,6 +8,7 @@ from functools import lru_cache
 from copy import copy
 from hashlib import sha256
 from math import floor
+from numbers import Integral
 
 import numpy as np
 import contourpy
@@ -19,11 +20,13 @@ from matplotlib.ticker import MaxNLocator, ScalarFormatter
 from PyQt6 import sip
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QTransform
-from PyQt6.QtWidgets import QGraphicsView, QToolTip
+from PyQt6.QtWidgets import QGraphicsView, QMenu, QToolTip
 
+from .appearance import SELECTION_HIGHLIGHT_COLOR, SELECTION_LINKED_COLOR
 from .plot import (ValueLabels, contour_colour, map_layout, map_levels, map_norm,
-                   map_palette, map_statistics)
+                   map_palette, map_statistics, map_statistics_text)
 from .plotting.identity_labels import measurement_caption
+from .plotting.selection import BoxDrag, add_selection_actions
 
 PAGE_ZOOM_PERCENTAGES = (1, 2, 5, 10, 15, 25, 50, 75, 100, 125, 150, 175, 200, 250, 300)
 
@@ -37,6 +40,239 @@ class StaticMapView(pg.GraphicsView):
         self.autoPixelRange = False
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.data_point_edits = None
+        self.chart_preview_rows = frozenset()
+        self.chart_preview_is_selection = False
+        self.point_removal_handler = None
+        self._box_selection = {}
+        self._removed_rows = {}
+        self._removed_positions = {}
+        self._unchecked_positions = {}
+        BoxDrag(self, self._panel_at, self._select_panel_points, self._zoom_to_box,
+                on_click=self._click_panel_point)
+
+    @staticmethod
+    def _panel_key(panel):
+        return panel.source.get("wafer"), panel.source.get("metric")
+
+    def _panel_at(self, point):
+        scene = self.mapToScene(point)
+        return next((item for item in self.items(point)
+                     if hasattr(item, "point_rows") and item.point_bounds().contains(item.mapFromScene(scene))), None)
+
+    def _select_panel_points(self, panel, rect, modifiers):
+        if panel is None:
+            return
+        area = panel.mapFromScene(self.mapToScene(rect)).boundingRect()
+        positions = panel._pixel_positions
+        rows = panel.point_rows()
+        if len(positions) != len(rows):
+            return
+        keep = ((positions[:, 0] >= area.left()) & (positions[:, 0] <= area.right())
+                & (positions[:, 1] >= area.top()) & (positions[:, 1] <= area.bottom()))
+        picked = set(rows[keep]) - self._removed_rows.get(self._panel_key(panel), set())
+        self._set_panel_selection(panel, picked, modifiers)
+
+    def _click_panel_point(self, panel, point, modifiers):
+        toggle = modifiers & Qt.KeyboardModifier.ControlModifier
+        if panel is None:
+            if self.data_point_edits is not None and not toggle:
+                self.data_point_edits.clear_highlight()
+            return
+        local = panel.mapFromScene(self.mapToScene(point))
+        row = panel.point_row(local)
+        picked = {row} if row is not None else set()
+        if toggle:
+            if picked:
+                current = self._box_selection.get(self._panel_key(panel), set())
+                self._set_panel_selection(panel, current ^ picked)
+        else:
+            self._set_panel_selection(panel, picked, modifiers)
+
+    def _set_panel_selection(self, panel, picked, modifiers=Qt.KeyboardModifier.NoModifier):
+        key = self._panel_key(panel)
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            picked |= self._box_selection.get(key, set())
+        if self.data_point_edits is not None and panel.has_source_rows():
+            # Listeners clear the old origin in both tabs before this panel
+            # claims the red ring. Other panels only need the source rows.
+            if picked:
+                self.data_point_edits.highlight((), rows=picked)
+            else:
+                self.data_point_edits.clear_highlight()
+        if picked:
+            self._box_selection[key] = picked
+        else:
+            self._box_selection.pop(key, None)
+        panel.update()
+
+    def _zoom_to_box(self, panel, rect):
+        if panel is not None:
+            self.fitInView(self.mapToScene(rect).boundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def clear_point_edits(self):
+        self._box_selection.clear()
+        self._removed_rows.clear()
+        self._removed_positions.clear()
+        self._unchecked_positions.clear()
+        if self.data_point_edits is not None and self.chart_preview_rows:
+            self.data_point_edits.clear_highlight()
+
+    def set_chart_preview_rows(self, rows):
+        preview = frozenset(int(row) for row in rows if isinstance(row, Integral))
+        selected = bool(self.data_point_edits is not None and self.data_point_edits.die_map_selection)
+        if preview != self.chart_preview_rows or selected != self.chart_preview_is_selection or self._box_selection:
+            self._box_selection.clear()
+            self.chart_preview_rows = preview
+            self.chart_preview_is_selection = selected
+            self.viewport().update()
+
+    def _remove_panel_points(self, panel, rows):
+        key = self._panel_key(panel)
+        point_rows = panel.point_rows()
+        for row in rows:
+            index = np.flatnonzero(point_rows == row)
+            if len(index):
+                position = panel._pixel_positions[int(index[0])]
+                self._removed_positions[(key, int(row))] = self._relative_point(
+                    panel, QPointF(float(position[0]), float(position[1])))
+        self._removed_rows.setdefault(key, set()).update(rows)
+        selected = self._box_selection.get(key, set())
+        if selected.intersection(rows):
+            self._set_panel_selection(panel, selected - rows)
+        if hasattr(panel, "refresh_point_visibility"):
+            panel.refresh_point_visibility()
+        panel.update()
+        self._notify_point_removal(panel)
+
+    def _restore_panel_points(self, panel, rows=None):
+        key = self._panel_key(panel)
+        if rows is None:
+            rows = set(self._removed_rows.get(key, ()))
+            self._removed_rows.pop(key, None)
+        else:
+            rows = set(rows)
+            removed = self._removed_rows.get(key)
+            if removed is not None:
+                removed.difference_update(rows)
+                if not removed:
+                    self._removed_rows.pop(key, None)
+        for row in rows:
+            self._removed_positions.pop((key, row), None)
+        if hasattr(panel, "refresh_point_visibility"):
+            panel.refresh_point_visibility()
+        panel.update()
+        self._notify_point_removal(panel)
+
+    def _notify_point_removal(self, panel):
+        if self.point_removal_handler is not None:
+            self.point_removal_handler(
+                panel, set(self._removed_rows.get(self._panel_key(panel), ())))
+
+    @staticmethod
+    def _relative_point(panel, point):
+        rect = panel.point_bounds()
+        return QPointF((point.x() - rect.left()) / max(rect.width(), 1),
+                       (point.y() - rect.top()) / max(rect.height(), 1))
+
+    def _remember_unchecked(self, panel, row, point):
+        point = panel.mapFromScene(self.mapToScene(point))
+        key = self._panel_key(panel)
+        record = self.data_point_edits.record_key(row)
+        if record is not None:
+            self._unchecked_positions[(key, record)] = self._relative_point(panel, point)
+
+    def _unchecked_at(self, panel, point):
+        if self.data_point_edits is None:
+            return None
+        key = self._panel_key(panel)
+        rect = panel.point_bounds()
+        for (panel_key, record), relative in tuple(self._unchecked_positions.items()):
+            if panel_key != key:
+                continue
+            if record not in self.data_point_edits.unchecked:
+                self._unchecked_positions.pop((panel_key, record), None)
+                continue
+            saved = QPointF(rect.left() + relative.x() * rect.width(),
+                            rect.top() + relative.y() * rect.height())
+            if (saved - point).manhattanLength() <= 12:
+                return record
+        return None
+
+    def _removed_at(self, panel, point):
+        key = self._panel_key(panel)
+        rect = panel.point_bounds()
+        for (panel_key, row), relative in tuple(self._removed_positions.items()):
+            if panel_key != key:
+                continue
+            saved = QPointF(rect.left() + relative.x() * rect.width(),
+                            rect.top() + relative.y() * rect.height())
+            if (saved - point).manhattanLength() <= 12:
+                return row
+        return None
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            panel = self._panel_at(position)
+            if panel is not None:
+                local = panel.mapFromScene(self.mapToScene(position))
+                row = panel.point_row(local, include_removed=True)
+                if row is not None:
+                    event.accept()
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        if self.data_point_edits is not None and panel.has_source_rows():
+                            record = self.data_point_edits.record_key(row)
+                            if record in self.data_point_edits.unchecked:
+                                self.data_point_edits.restore_keys({record})
+                                self._unchecked_positions.pop((self._panel_key(panel), record), None)
+                            else:
+                                changed = self.data_point_edits.uncheck({row})
+                                if changed:
+                                    self._remember_unchecked(panel, row, position)
+                    else:
+                        if row in self._removed_rows.get(self._panel_key(panel), set()):
+                            self._restore_panel_points(panel, {row})
+                        else:
+                            self._remove_panel_points(panel, {row})
+                    return
+                record = self._unchecked_at(panel, local)
+                if (record is not None and
+                        event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                    event.accept()
+                    self.data_point_edits.restore_keys({record})
+                    self._unchecked_positions.pop((self._panel_key(panel), record), None)
+                    return
+                row = self._removed_at(panel, local)
+                if row is not None:
+                    event.accept()
+                    self._restore_panel_points(panel, {row})
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def add_point_edit_menu(self):
+        menu = QMenu(self)
+        menu.setObjectName("pointEditMenu")
+
+        def show_menu(point):
+            menu.clear()
+            panel = self._panel_at(point)
+            if panel is None:
+                return
+            key = self._panel_key(panel)
+            add_selection_actions(menu, lambda: self._box_selection.get(key, set()),
+                lambda: self._removed_rows.get(key, set()),
+                lambda rows: self._remove_panel_points(panel, rows),
+                lambda: self._restore_panel_points(panel), set,
+                self.data_point_edits if panel.has_source_rows() else None)
+            menu.popup(self.viewport().mapToGlobal(point))
+
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(show_menu)
+
+    def panel_point_state(self, panel):
+        key = self._panel_key(panel)
+        return self._box_selection.get(key, ()), self._removed_rows.get(key, ())
 
     def resizeEvent(self, event):
         # The page owns Fit-width; GraphicsView's default pixel-range reset
@@ -67,6 +303,53 @@ class StaticMapView(pg.GraphicsView):
         after = self.mapToScene(cursor)
         center = self.mapToScene(self.viewport().rect().center())
         self.centerOn(center + before - after)
+
+
+def panel_point_state(panel):
+    scene = panel.scene()
+    if scene is not None:
+        for view in scene.views():
+            if isinstance(view, StaticMapView):
+                return view.panel_point_state(panel)
+    return (), ()
+
+
+def panel_chart_preview(panel):
+    scene = panel.scene()
+    if scene is not None and panel.has_source_rows():
+        for view in scene.views():
+            if isinstance(view, StaticMapView):
+                selected, _removed = view.panel_point_state(panel)
+                color = SELECTION_HIGHLIGHT_COLOR if view.chart_preview_is_selection else SELECTION_LINKED_COLOR
+                return view.chart_preview_rows.difference(selected), color
+    return (), SELECTION_LINKED_COLOR
+
+
+def paint_point_selection(panel, painter):
+    selected, removed = panel_point_state(panel)
+    if not selected:
+        return
+    painter.save()
+    painter.setPen(QPen(QColor(SELECTION_HIGHLIGHT_COLOR), 1.8))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for row, position in zip(panel.point_rows(), panel._pixel_positions):
+        if row in selected and row not in removed:
+            painter.drawEllipse(QPointF(*position), 5, 5)
+    painter.restore()
+
+
+def paint_chart_preview(panel, painter, *, rows=None):
+    preview, color = panel_chart_preview(panel) if rows is None else (rows, SELECTION_LINKED_COLOR)
+    if not preview:
+        return
+    _selected, removed = panel_point_state(panel) if hasattr(panel, "scene") else ((), ())
+    painter.save()
+    painter.setPen(QPen(QColor(color), 2.4))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for row, position in zip(panel.point_rows(), panel._pixel_positions):
+        if row in preview and row not in removed:
+            painter.drawEllipse(QPointF(*position), 6, 6)
+    painter.restore()
 
 
 def colour_limits(scene):
@@ -261,14 +544,42 @@ class WaferPanel(pg.GraphicsObject):
         self._geometry_key = key
         self.update()
 
-    def hover_text(self, point):
-        """Nearest measured die and value under the cursor, or None."""
-        if not len(self.positions) or not len(self._pixel_positions):
+    def point_bounds(self):
+        return self.axis_rect
+
+    def has_source_rows(self):
+        layer = self.source.get("layer")
+        return layer is not None and "source_row" in layer
+
+    def point_rows(self):
+        layer = self.source.get("layer")
+        if layer is not None and "source_row" in layer:
+            return layer["source_row"].to_numpy(dtype=int)
+        return np.arange(len(self._pixel_positions))
+
+    def _point_index(self, point, *, include_removed=False):
+        if not len(self._pixel_positions):
             return None
         delta = self._pixel_positions - np.array([point.x(), point.y()])
         distances = np.einsum("ij,ij->i", delta, delta)
+        _selected, removed = panel_point_state(self)
+        if removed and not include_removed:
+            distances[np.isin(self.point_rows(), tuple(removed))] = np.inf
         index = int(distances.argmin())
-        if distances[index] > 12 * 12:
+        return index if distances[index] <= 12 * 12 else None
+
+    def point_row(self, point, *, include_removed=False):
+        if not self.axis_rect.contains(point):
+            return None
+        index = self._point_index(point, include_removed=include_removed)
+        if index is not None:
+            return int(self.point_rows()[index])
+        return None
+
+    def hover_text(self, point):
+        """Nearest measured die and value under the cursor, or None."""
+        index = self._point_index(point)
+        if index is None:
             return None
         row = self.source["layer"].iloc[index]
         die = str(row.get("die", "") or "").strip()
@@ -298,6 +609,40 @@ class WaferPanel(pg.GraphicsObject):
         QToolTip.hideText()
         super().hoverLeaveEvent(event)
 
+    def _paint_remaining_labels(self, painter, removed):
+        rows = self.point_rows()
+        for index, path in self._label_paths(self.drawn_indices):
+            if rows[index] not in removed:
+                painter.fillPath(path, QColor("#101820"))
+
+    def _label_paths(self, indices=None):
+        labels = self.value_labels
+        size = max(2 if self.font_size < 8 else 4.5, self.font_size * .55)
+        if len(self.values) > 100:
+            size = max(2 if self.font_size < 8 else 4.5, size - 1)
+        scale = size * 100/72
+        gap = max(1.5, scale * .12)
+        transform = self.data_transform()
+        boxes = _LabelBoxIndex() if indices is None else None
+        for index in range(len(labels.labels)) if indices is None else indices:
+            label, position = labels.labels[index], self.positions[index]
+            point = transform.map(QPointF(*position))
+            width = sum(labels._glyphs[c][1] for c in label) * scale
+            baseline = point.y() + (labels._top + .75) * scale
+            box = (point.x()-width/2-gap, baseline-labels._top*scale-gap,
+                   point.x()+width/2+gap, baseline+gap)
+            if boxes is not None and not boxes.add_if_clear(box):
+                continue
+            path = QPainterPath()
+            cursor = point.x() - width/2
+            for character in label:
+                glyph, advance = labels._glyphs[character]
+                if character not in self._glyph_paths:
+                    self._glyph_paths[character] = qt_path(glyph.vertices, glyph.codes)
+                path.addPath(QTransform(scale, 0, 0, -scale, cursor, baseline).map(self._glyph_paths[character]))
+                cursor += advance * scale
+            yield index, path
+
     def data_transform(self):
         options, rect = self.source["options"], self.axis_rect
         scale = rect.width() / (options.radius * 2)
@@ -317,30 +662,10 @@ class WaferPanel(pg.GraphicsObject):
             self.drawn_indices = list(template.drawn_indices)
             self._label_key = label_key
             return
-        size = max(4.5, self.font_size * .55)
-        if len(self.values) > 100:
-            size = max(4.5, size - 1)
-        scale = size * 100/72
-        gap = max(1.5, scale * .12)
-        transform = self.data_transform()
-        path, boxes, indices = QPainterPath(), _LabelBoxIndex(), []
-        for index, (label, position) in enumerate(zip(labels.labels, self.positions)):
-            point = transform.map(QPointF(*position))
-            width = sum(labels._glyphs[c][1] for c in label) * scale
-            # Mirror ValueLabels' baseline and overlap rule into Qt's Y-down space.
-            baseline = point.y() + (labels._top + .75) * scale
-            box = (point.x()-width/2-gap, baseline-labels._top*scale-gap,
-                   point.x()+width/2+gap, baseline+gap)
-            if not boxes.add_if_clear(box):
-                continue
+        path, indices = QPainterPath(), []
+        for index, label_path in self._label_paths():
+            path.addPath(label_path)
             indices.append(index)
-            cursor = point.x() - width/2
-            for character in label:
-                glyph, advance = labels._glyphs[character]
-                if character not in self._glyph_paths:
-                    self._glyph_paths[character] = qt_path(glyph.vertices, glyph.codes)
-                path.addPath(QTransform(scale, 0, 0, -scale, cursor, baseline).map(self._glyph_paths[character]))
-                cursor += advance * scale
         self.label_path, self.drawn_indices = path, indices
         self._label_key = label_key
 
@@ -435,9 +760,10 @@ class WaferPanel(pg.GraphicsObject):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         options = self.source.get("options")
         rect, base = self.axis_rect, self.font_size
-        caption = measurement_caption(self.source["label"], self.identity_labels).replace("\n", " · ")
+        caption = measurement_caption(self.source["label"], self.identity_labels,
+                                      self.source.get("caption_fields")).replace("\n", " · ")
         painter.setPen(QColor("#17202a"))
-        detail = max(6, base-1)
+        detail = max(3, base-1)
         line = detail * 1.45 * 100/72
         title_bottom = rect.top() - 5 * 100/72
         painter.setFont(self.font(base, True))
@@ -458,7 +784,6 @@ class WaferPanel(pg.GraphicsObject):
             y = rect.bottom() + (43+max(0, base-10)*2)*100/72
             self.text(painter, stats, QRectF(rect.left()-35, y, rect.width()+70, line))
         painter.save()
-        painter.setClipRect(rect)
         transform = self.data_transform()
         if options.fill_style == "bands":
             self._prepare_bands()
@@ -479,24 +804,15 @@ class WaferPanel(pg.GraphicsObject):
                 y = transform.map(QPointF(options.center_x, value)).y()
                 painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
         if options.contour:
+            painter.save()
+            painter.setClipRect(rect)
             self._prepare_contours()
             painter.setOpacity(options.contour_opacity)
             for path, colour in self.contours:
                 painter.setPen(QPen(self.colour(colour), options.contour_width*100/72))
                 painter.drawPath(transform.map(path))
             painter.setOpacity(1)
-        if options.points:
-            diameter = np.sqrt(options.point_size) * 100/72
-            edge = "#101820" if options.point_edge == "black" else "#f5f5f5"
-            painter.setPen(QPen(QColor(edge), options.point_linewidth*100/72)
-                           if options.point_outline else QPen(Qt.PenStyle.NoPen))
-            painter.setOpacity(options.point_opacity)
-            for position, colour in zip(self.positions, self.point_colours):
-                painter.setBrush(colour)
-                painter.drawEllipse(transform.map(QPointF(*position)), diameter/2, diameter/2)
-            painter.setOpacity(1)
-        if options.labels:
-            painter.fillPath(self.label_path, QColor("#101820"))
+            painter.restore()
         painter.restore()
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if options.boundary_style != "hidden":
@@ -508,6 +824,32 @@ class WaferPanel(pg.GraphicsObject):
         self._paint_axes(painter)
         if options.show_colorbar:
             self._paint_bar(painter)
+        self._paint_measurements(painter, transform, options)
+
+    def _paint_measurements(self, painter, transform, options):
+        painter.save()
+        if options.points:
+            diameter = np.sqrt(options.point_size) * 100 / 72
+            edge = "#101820" if options.point_edge == "black" else "#f5f5f5"
+            painter.setPen(QPen(QColor(edge), options.point_linewidth * 100 / 72)
+                           if options.point_outline else QPen(Qt.PenStyle.NoPen))
+            painter.setOpacity(options.point_opacity)
+            _selected, removed = panel_point_state(self)
+            visible = ~np.isin(self.point_rows(), tuple(removed)) if removed else np.ones(len(self.positions), dtype=bool)
+            for position, colour, show in zip(self.positions, self.point_colours, visible):
+                if show:
+                    painter.setBrush(colour)
+                    painter.drawEllipse(transform.map(QPointF(*position)), diameter / 2, diameter / 2)
+            painter.setOpacity(1)
+        if options.labels:
+            _selected, removed = panel_point_state(self)
+            if not removed:
+                painter.fillPath(self.label_path, QColor("#101820"))
+            else:
+                self._paint_remaining_labels(painter, removed)
+        paint_point_selection(self, painter)
+        paint_chart_preview(self, painter)
+        painter.restore()
 
     def _ticks(self, center, name):
         radius = self.source["options"].radius
@@ -522,7 +864,7 @@ class WaferPanel(pg.GraphicsObject):
 
     def _paint_axes(self, painter):
         options, rect = self.source["options"], self.axis_rect
-        tick_font = self.font(max(5, self.font_size-2))
+        tick_font = self.font(max(2, self.font_size-2))
         painter.setFont(tick_font)
         transform, length = self.data_transform(), 3*100/72
         for value in self._ticks(options.center_x, self.settings.x):
@@ -537,7 +879,7 @@ class WaferPanel(pg.GraphicsObject):
                 painter.drawLine(QPointF(rect.left(), y), QPointF(rect.left()-length, y))
                 painter.drawLine(QPointF(rect.right(), y), QPointF(rect.right()+length, y))
                 self.text(painter, f"{value:g}", QRectF(rect.left()-56, y-10, 48, 20), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        painter.setFont(self.font(max(6, self.font_size-1)))
+        painter.setFont(self.font(max(3, self.font_size-1)))
         suffix = " (view)" if options.rotation or options.flip else ""
         self.text(painter, self.settings.x+suffix, QRectF(rect.left(), rect.bottom()+24, rect.width(), 22))
         painter.save()
@@ -575,7 +917,7 @@ class WaferPanel(pg.GraphicsObject):
         painter.fillRect(bar, self.bar_gradient)
         painter.setPen(QPen(QColor("#303030"), .6*100/72))
         painter.drawRect(bar)
-        painter.setFont(self.font(max(5, self.font_size-2)))
+        painter.setFont(self.font(max(2, self.font_size-2)))
         for value, label in self.bar_ticks:
             y = bar.bottom() - (value-self.low)/(self.high-self.low)*bar.height()
             painter.drawLine(QPointF(bar.right(), y), QPointF(bar.right()+4, y))
@@ -782,6 +1124,17 @@ class WaferMapGrid(pg.GraphicsObject):
         for index, panel in enumerate(self.panels):
             panel.identity_labels = identity_labels
             panel.set_geometry(boxes[index], font_size)
+
+    def replace_panel(self, index, source, settings, identity_labels):
+        old = self.panels[index]
+        panel = WaferPanel(source, settings, self)
+        panel.status_callback = self.status_callback
+        panel.identity_labels = identity_labels
+        panel.set_geometry(old.box, old.font_size)
+        self.panels[index] = panel
+        old.setParentItem(None)
+        self.scene().removeItem(old)
+        old.deleteLater()
 
     @property
     def valid_count(self):

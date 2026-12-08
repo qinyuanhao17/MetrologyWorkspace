@@ -1,0 +1,409 @@
+"""Group identity, shared flags and plot-local spectrum actions."""
+import unittest
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+
+from metrology_app.sme_spectra import LoadResult
+from tests.test_spectra_viewer import APP, make_spectrum
+
+
+class SpectraGroupInteractionTests(unittest.TestCase):
+    def test_group_settings_flag_button_and_script_share_assignments(self):
+        from unittest.mock import patch
+        viewer, sources = self.viewer()
+        with patch.object(viewer, 'open_test_flags') as open_flags:
+            dialog = viewer.group_options.open_settings()
+            dialog.set_flags_button.click()
+            open_flags.assert_called_once()
+        viewer.set_test_flags({sources[0].key: 12, sources[1].key: -12})
+        controls = viewer.group_options.controls
+        script = controls.group_script()
+        viewer.set_test_flags({source.key: 0 for source in sources})
+        controls.apply_group_script(script)
+        controls.apply_button.click()
+        self.assertEqual(viewer.test_flags, {sources[0].key: 12, sources[1].key: -12})
+        self.assertFalse(dialog.isVisible())
+
+    def test_folder_colors_use_source_subfolders_at_any_saved_filter_level(self):
+        from dataclasses import replace
+        from pathlib import Path, PureWindowsPath
+        from tempfile import TemporaryDirectory
+        from time import monotonic
+        from unittest.mock import patch
+
+        viewer, _ = self.viewer()
+        viewer.apply_load_result(LoadResult((), ()), replace=True, allow_empty_replace=True)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            left, right = root / "L1" / "First" / "Run", root / "L1" / "Second" / "Run"
+            for subfolder in (left, right):
+                subfolder.mkdir(parents=True)
+                (subfolder / "measurement.sme").touch()
+
+            def parse(path):
+                return replace(make_spectrum(1 if path.parent == left else 2),
+                               path=path, key=str(path).casefold())
+
+            with patch("metrology_app.sme_spectra.parse_sme_file", side_effect=parse) as reader:
+                viewer.start_loading([left, right, root / "L1"], replace=True)
+                deadline = monotonic() + 5
+                while viewer._loader is not None and monotonic() < deadline:
+                    QTest.qWait(5)
+                self.assertIsNone(viewer._loader)
+                self.assertEqual(reader.call_count, 2)
+            viewer.check_all_spectra()
+            viewer.group_by_combo.setCurrentIndex(viewer.group_by_combo.findData("folder"))
+            viewer.set_color_mode("folder")
+            shared = PureWindowsPath(str(root.resolve() / "L1"))
+            expected_path = str(shared)
+            combo = viewer.folder_level_combo
+            self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                             list(map(str, (shared, *shared.parents))))
+            self.assertEqual(viewer.tree.topLevelItemCount(), 1)
+            self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
+            panel = viewer.plot_panels["S"]
+            colors = {group.key.category_value: group.color.name() for group in panel.groups}
+            self.assertEqual(set(colors), {str(PureWindowsPath(str(folder))) for folder in (left, right)})
+            self.assertEqual(len(set(colors.values())), 2)
+
+            snapshot = viewer.workspace_snapshot()
+            combo.setCurrentIndex(1)
+            self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
+            viewer.restore_workspace(snapshot)
+            self.assertEqual(combo.currentData(), expected_path)
+            self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
+            self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
+            sources = viewer.catalog.spectra[:1]
+            viewer.apply_load_result(LoadResult(sources, ()), replace=True, folders=(left,))
+            single = PureWindowsPath(str(left.resolve()))
+            self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                             list(map(str, (single, *single.parents))))
+
+    def test_click_point_then_enter_multi_digit_flag_and_reject_invalid_prefix(self):
+        from PyQt6.QtCore import QPointF
+        viewer, sources = self.viewer()
+        viewer.apply_load_result(LoadResult(sources[:1],()),replace=True)
+        viewer.test_flag_values = [0,1,-1,12,-12]
+        window = viewer.open_wafer_map()
+        APP.processEvents()
+        plot = next(iter(window.wafer_plots.values())).plot
+        scene = plot.getViewBox().mapViewToScene(QPointF(sources[0].x_mm,sources[0].y_mm))
+        QTest.mouseClick(plot.viewport(),Qt.MouseButton.LeftButton,pos=plot.mapFromScene(scene))
+        self.assertEqual(viewer._selected_keys,{sources[0].key})
+        QTest.keyClicks(plot,'12')
+        QTest.keyClick(plot,Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags,{sources[0].key:12})
+        QTest.keyClicks(plot,'191')
+        QTest.keyClick(plot,Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags,{sources[0].key:12})
+        QTest.keyClicks(plot,'-12')
+        QTest.keyClick(plot,Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags,{sources[0].key:-12})
+        QTest.keyClicks(plot,'0')
+        QTest.qWait(750)
+        self.assertEqual(viewer.test_flags,{})
+        QTest.keyClicks(plot,'1')
+        viewer.select_spectrum_keys(set())
+        QTest.qWait(750)
+        self.assertEqual(viewer.test_flags,{})
+        self.assertEqual(viewer.test_flag_values,[0,1,-1,12,-12])
+
+    def test_color_by_folder_and_flag_groups_sources_and_survives_save_restore(self):
+        from dataclasses import replace
+        from pathlib import Path
+        import numpy as np
+        viewer, _ = self.viewer()
+        sources = (make_spectrum(1), make_spectrum(2,wafer='W2'),
+                   replace(make_spectrum(3),path=Path('C:/other/fixtures/W1.sme'),key='other'))
+        viewer.apply_load_result(LoadResult(sources,()),replace=True)
+        viewer.check_all_spectra()
+        self.assertGreaterEqual(viewer.color_by_combo.findData('folder'),0)
+        self.assertGreaterEqual(viewer.color_by_combo.findData('testflag'),0)
+        viewer.set_color_mode('folder')
+        panel = viewer.plot_panels['S']
+        self.assertEqual(sorted(len(g.segments) for g in panel.groups),[1,2])
+        self.assertTrue(all('Folder:' in g.key.legend_label for g in panel.groups))
+        viewer.set_test_flags({sources[0].key:1,sources[1].key:1})
+        viewer.set_color_mode('testflag')
+        self.assertEqual(sorted(len(g.segments) for g in panel.groups),[1,2])
+        self.assertTrue(any('TestFlag: 0' in g.key.legend_label for g in panel.groups))
+        window = viewer.open_plot_window(panel)
+        viewer.set_test_flags({sources[1].key:-1})
+        self.assertEqual(len(panel.groups),3)
+        self.assertEqual(len(window.panel.groups),3)
+        for group in panel.groups:
+            for segment in group.segments:
+                np.testing.assert_array_equal(segment.y,[.7,.8,.9])
+        viewer.undo_action.trigger()
+        self.assertEqual(len(panel.groups),2)
+        draft = viewer.workspace_snapshot()
+        viewer.set_color_mode('wafer')
+        viewer.restore_workspace(draft)
+        self.assertEqual(viewer.color_mode,'testflag')
+        self.assertEqual(len(panel.groups),2)
+        viewer.set_analysis_mode('3sigma')
+        self.assertEqual(viewer.color_mode,'wafer')
+        viewer.set_analysis_mode('original')
+        self.assertEqual(viewer.color_mode,'testflag')
+
+    def test_color_by_group_uses_applied_head_and_mark_in_main_and_floating_plots(self):
+        viewer, sources = self.viewer()
+        choice = viewer.color_by_combo.findData("group")
+        self.assertGreaterEqual(choice, 0)
+        viewer.color_by_combo.setCurrentIndex(choice)
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        self.assertEqual([group.key.category_value for group in panel.groups], ["Unassigned"])
+
+        viewer.group_options.assign_mark({sources[1].key}, "POR+")
+        viewer.set_test_flags({sources[0].key: 1, sources[1].key: -1})
+        viewer.select_spectrum_keys({sources[1].key})
+        viewer.group_options.open_settings()
+        controls = viewer.group_options.controls
+        controls.enabled.setChecked(True)
+        controls.change("head_names", {"0": "Default", "1": "Head A", "-1": "Head B"})
+
+        def assignments(plot):
+            return {group.key.category_value: {segment.spectrum_key for segment in group.segments}
+                    for group in plot.groups}
+
+        marks = {"POR": {sources[0].key}, "POR+": {sources[1].key}}
+        groups = {"POR Head A": {sources[0].key}, "POR+ Head B": {sources[1].key}}
+        self.assertEqual(assignments(panel), marks)
+        controls.apply_button.click()
+        self.assertEqual(assignments(panel), groups)
+        self.assertEqual(assignments(floating.panel), groups)
+        self.assertEqual(len({group.color.name() for group in panel.groups}), 2)
+        self.assertTrue(all(group.key.legend_label.startswith("Group: ") for group in panel.groups))
+        self.assertEqual(tuple(viewer.checked_spectra()), sources)
+        self.assertEqual(viewer._selected_keys, {sources[1].key})
+
+        viewer.undo_action.trigger()
+        self.assertEqual(assignments(panel), marks)
+        viewer.redo_action.trigger()
+        self.assertEqual(assignments(panel), groups)
+        draft = viewer.workspace_snapshot()
+        viewer.set_color_mode("wafer")
+        viewer.restore_workspace(draft)
+        self.assertEqual(viewer.color_mode, "group")
+        self.assertEqual(assignments(panel), groups)
+        self.assertEqual(assignments(floating.panel), groups)
+
+    def test_group_color_mark_level_merges_and_splits_hierarchical_marks(self):
+        viewer, sources = self.viewer()
+        marks = viewer.group_options
+        marks.add_named_mark({source.key for source in sources}, "DOE")
+        marks.add_named_mark({sources[0].key}, "POR", append=True)
+        marks.add_named_mark({sources[1].key}, "POR-", append=True)
+        viewer.set_color_mode("group")
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        self.assertEqual({group.key.category_value for group in panel.groups}, {"DOE/POR", "DOE/POR-"})
+
+        levels = viewer.group_color_level_combo
+        levels.setCurrentIndex(levels.findData(1))
+        group, = panel.groups
+        self.assertEqual(group.key.category_value, "DOE")
+        self.assertEqual({segment.spectrum_key for segment in group.segments}, {source.key for source in sources})
+        self.assertEqual([curve.key for curve in floating.panel.groups], [group.key])
+        snapshot = viewer.workspace_snapshot()
+
+        levels.setCurrentIndex(levels.findData(2))
+        self.assertEqual({curve.key.category_value for curve in panel.groups}, {"DOE/POR", "DOE/POR-"})
+        self.assertEqual(len({curve.color.name() for curve in panel.groups}), 2)
+        viewer.restore_workspace(snapshot)
+        self.assertEqual(levels.currentData(), 1)
+        self.assertEqual([curve.key.category_value for curve in panel.groups], ["DOE"])
+
+    def test_clicking_a_folder_or_group_legend_selects_its_checked_spectra(self):
+        from dataclasses import replace
+        from pathlib import Path, PureWindowsPath
+
+        viewer, _ = self.viewer()
+        sources = tuple(replace(make_spectrum(die), path=Path(f"C:/batch/{folder}/{die}.sme"))
+                        for die, folder in enumerate(("First", "First", "Second", "First"), start=1))
+        first, second, other, unchecked = sources
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.set_spectrum_checks({unchecked.key: False})
+        marks = viewer.group_options
+        marks.add_named_mark({first.key, second.key, unchecked.key}, "DOE")
+        marks.add_named_mark({first.key}, "POR", append=True)
+        marks.add_named_mark({second.key}, "POR-", append=True)
+        viewer.show()
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        legend = viewer.legends["NCS"]
+
+        for mode, category in (("folder", str(PureWindowsPath("C:/batch/First"))), ("group", "DOE")):
+            with self.subTest(mode=mode):
+                viewer.set_color_mode(mode)
+                if mode == "group":
+                    levels = viewer.group_color_level_combo
+                    levels.setCurrentIndex(levels.findData(1))
+                viewer.select_spectrum_keys({other.key})
+                item = next(legend.item(i) for i in range(legend.count())
+                            if legend.item(i).data(Qt.ItemDataRole.UserRole).category_value == category)
+                legend.scrollToItem(item)
+                APP.processEvents()
+                QTest.mouseClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                 pos=legend.visualItemRect(item).center())
+                selected = {first.key, second.key}
+                self.assertEqual(panel.selected_keys, selected)
+                self.assertEqual(floating.panel.selected_keys, selected)
+                self.assertCountEqual(viewer.tree.selectedItems(), [viewer.spectrum_items[key] for key in selected])
+                self.assertTrue(item.isSelected())
+                self.assertTrue(item.font().bold())
+                self.assertEqual({source.key for source in viewer.checked_spectra()}, selected | {other.key})
+                key = item.data(Qt.ItemDataRole.UserRole)
+                self.assertFalse(viewer.channel_hidden(key))
+                QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                  pos=legend.visualItemRect(item).center())
+                self.assertTrue(viewer.channel_hidden(key))
+                QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton,
+                                  pos=legend.visualItemRect(item).center())
+                self.assertFalse(viewer.channel_hidden(key))
+
+    def test_die_map_menu_and_flag_entry_obey_configured_values(self):
+        viewer, sources = self.viewer()
+        viewer.select_spectrum_keys({sources[0].key})
+        window = viewer.open_wafer_map()
+        APP.processEvents()
+        menu = window.build_selection_menu(('W1','L1','P1'))
+        self.assertEqual([a.text() for a in menu.actions() if not a.isSeparator()], [
+            "Check All Spectra", "Uncheck All Spectra",
+            "Check Selected", "Uncheck Selected", "Check Unselected", "Uncheck Unselected",
+            "Restore Unchecked Selection", "Apply Check To Similar Wafer", "Apply Flag to Similar Wafer",
+            "Remove Selection", "Restore Removed Selection",
+            "Apply Remove to Uncheck", "Restore Applied Unchecks",
+            "Set as BSL", "Clear BSL", "Highlight", "Clear Highlight", "Set Mark", "Set Test Flag",
+            "Export Checked Spectra…",
+        ])
+        next(a for a in menu.actions() if a.text() == 'Highlight').trigger()
+        self.assertEqual(viewer.highlighted_keys, {sources[0].key})
+        plot = next(iter(window.wafer_plots.values())).plot
+        QTest.keyClicks(plot, '1')
+        QTest.keyClick(plot, Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags, {sources[0].key:1})
+        QTest.keyClicks(plot, '9')
+        QTest.keyClick(plot, Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags, {sources[0].key:1})
+        QTest.keyClicks(plot, '-1')
+        QTest.keyClick(plot, Qt.Key.Key_Return)
+        self.assertEqual(viewer.test_flags, {sources[0].key:-1})
+        viewer.undo_action.trigger()
+        self.assertEqual(viewer.test_flags, {sources[0].key:1})
+        QTest.keyClicks(window.page_size_spin, '2')
+        self.assertEqual(viewer.test_flags, {sources[0].key:1})
+
+    def viewer(self):
+        from metrology_app.spectra_viewer import SpectraViewerWindow
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.deleteLater)
+        self.addCleanup(viewer.close)
+        sources = (make_spectrum(1), make_spectrum(2))
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        return viewer, sources
+
+    def test_default_marks_append_replace_and_undo(self):
+        viewer, sources = self.viewer()
+        options = viewer.group_options
+        self.assertEqual([s['name'] for s in options.saved['definition']['mark_values']],
+                         ['POR', 'POR+', 'POR-'])
+        keys = {sources[0].key}
+        options.add_named_mark(keys, 'Old', append=False)
+        options.add_named_mark(keys, 'POR', append=True)
+        self.assertEqual(options.labels()[sources[0].key]['mark'], 'Old/POR')
+        self.assertIn('Old/POR', [s['name'] for s in options.saved['definition']['mark_values']])
+        viewer.undo_action.trigger()
+        self.assertEqual(options.labels()[sources[0].key]['mark'], 'Old')
+        viewer.redo_action.trigger()
+        options.add_named_mark(keys, 'POR', append=False)
+        self.assertEqual(options.labels()[sources[0].key]['mark'], 'POR')
+        self.assertEqual(options.labels()[sources[1].key]['mark'], 'POR')
+
+    def test_group_details_flags_are_shared_with_info_and_undo(self):
+        viewer, sources = self.viewer()
+        options = viewer.group_options
+        viewer.set_test_flags({sources[0].key: 1})
+        options.open_settings()
+        model = options.details_model
+        self.assertEqual(model.data(model.index(0, 0)), 'W1')
+        self.assertEqual(model.data(model.index(0, 4)), '1')
+        self.assertTrue(model.setData(model.index(1, 4), '-1', Qt.ItemDataRole.EditRole))
+        options.controls.apply_button.click()
+        self.assertEqual(viewer.test_flags, {sources[0].key: 1, sources[1].key: -1})
+        viewer.set_test_flags({sources[0].key: -1})
+        self.assertEqual(model.data(model.index(0, 4)), '-1')
+        viewer.undo_action.trigger()
+        self.assertEqual(model.data(model.index(0, 4)), '1')
+
+    def test_highlight_survives_selection_clear_and_restore_without_curve_rebuild(self):
+        viewer, sources = self.viewer()
+        panel = viewer.plot_panels['S']
+        items = tuple(panel._curve_items)
+        bounds = panel.plot.getViewBox().viewRange()
+        viewer.select_spectrum_keys({sources[0].key})
+        action = next(a for a in viewer.build_tree_menu().actions() if a.text() == 'Highlight')
+        action.trigger()
+        viewer.select_spectrum_keys(set())
+        self.assertEqual(viewer.highlighted_keys, {sources[0].key})
+        self.assertTrue(panel._emphasis_items)
+        self.assertEqual(panel._emphasis_items[0].core_pen.color().name(), '#ff3d00')
+        self.assertEqual(tuple(panel._curve_items), items)
+        self.assertEqual(panel.plot.getViewBox().viewRange(), bounds)
+        draft = viewer.workspace_snapshot()
+        viewer.restore_workspace(draft)
+        self.assertEqual(viewer.highlighted_keys, {sources[0].key})
+        viewer.apply_load_result(LoadResult(sources,()),replace=True)
+        viewer.check_all_spectra()
+        self.assertFalse(viewer.highlighted_keys)
+        self.assertFalse(panel._emphasis_items)
+
+    def test_highlight_hidden_channels_and_batched_sme_colours_preserve_samples(self):
+        viewer, sources = self.viewer()
+        from metrology_app.spectra_plots import CurveGroup, CurveSegment
+        from PyQt6.QtGui import QColor
+        import numpy as np
+        panel = viewer.plot_panels['psi_delta']
+        groups = [CurveGroup(i,QColor('#0077bb'),(CurveSegment(str(i),np.arange(4.),np.arange(4.)+i),))
+                  for i in range(40)]
+        panel.set_curves(groups,secondary=groups)
+        originals = tuple(panel._curve_items)
+        panel.set_emphasized_keys({'2'})
+        self.assertEqual(len(panel._emphasis_items),2)
+        panel.set_hidden_keys({2})
+        self.assertFalse(panel._emphasis_items)
+        panel.set_hidden_keys(set())
+        self.assertEqual(tuple(panel._curve_items),originals)
+        self.assertEqual(len(panel._emphasis_items),2)
+        panel.set_emphasized_keys(set())
+        self.assertFalse(panel._emphasis_items)
+
+    def test_u_unchecks_selected_curve_in_main_and_floating_plot(self):
+        viewer, sources = self.viewer()
+        viewer.resize(1000, 700)
+        viewer.show()
+        panel = viewer.plot_panels['S']
+        viewer.select_spectrum_keys({sources[0].key})
+        panel.plot.setFocus()
+        QTest.keyClick(panel.plot, Qt.Key.Key_U)
+        self.assertNotIn(sources[0], viewer.checked_spectra())
+        viewer.check_all_spectra()
+        window = viewer.open_plot_window(panel)
+        viewer.select_spectrum_keys({sources[1].key})
+        QTest.keyClick(window.panel.plot, Qt.Key.Key_U)
+        self.assertNotIn(sources[1], viewer.checked_spectra())
+        viewer.check_all_spectra()
+        from PyQt6.QtWidgets import QLineEdit
+        editor = QLineEdit(viewer)
+        QTest.keyClick(editor,Qt.Key.Key_U)
+        self.assertEqual(editor.text(),'u')
+        self.assertEqual(viewer.checked_spectra(),sources)
+
+
+if __name__ == '__main__':
+    unittest.main()
