@@ -1,4 +1,5 @@
 """Literal coordinate readouts and finite-observation summaries for plots."""
+from html import unescape
 from weakref import ref
 
 import numpy as np
@@ -23,32 +24,66 @@ def set_plot_statistics(widget, series, enabled=True):
     """Default empty-space tooltip; point readouts always take precedence."""
     widget._statistics_series = tuple(series)
     widget._statistics_text = series_statistics(widget._statistics_series)
-    widget._hover_point_tips = {}
-    widget.setToolTip(widget._statistics_text)
-    for view in [widget.getViewBox(), *widget.secondary_views]:
-        view.setToolTip(widget._statistics_text)
+    _set_hover_text(widget, widget._statistics_text)
     curves = widget.listDataItems() + [item for view in widget.secondary_views
                                      for item in view.addedItems if isinstance(item, pg.PlotDataItem)]
-    for item in curves:
-        scatter = getattr(item, "scatter", None)
-        if scatter is None:
-            continue
-        if getattr(scatter, "_statistics_hover_hook", False):
-            continue
+    widget._statistics_scatters = tuple(dict.fromkeys(
+        item.scatter for item in curves if hasattr(getattr(item, "scatter", None), "_statistics_point_tip")
+    ))
+    # Native scatter hover writes one tooltip per curve, so overlapping series
+    # need one decision for the plot, including any secondary axes.
+    for scatter in widget._statistics_scatters:
+        scatter.opts["hoverable"] = False
+    if widget._statistics_scatters and not getattr(widget, "_statistics_hover_connected", False):
         owner = ref(widget)
-        def hovered(scatter, points, event, owner=owner):
-            target = owner()
-            if target is None:
-                return
-            tips = target._hover_point_tips
-            formatter = getattr(scatter, "_statistics_point_tip", point_tip)
-            tips[scatter] = "\n\n".join(formatter(point.pos().x(), point.pos().y(), point.data())
-                                       for point in points[:3])
-            text = next((tip for tip in tips.values() if tip), target._statistics_text)
-            for view in [target.getViewBox(), *target.secondary_views]:
-                view.setToolTip(text)
-        scatter.sigHovered.connect(hovered)
-        scatter._statistics_hover_hook = True
+
+        def hovered(position):
+            if (plot := owner()) is not None:
+                _set_hover_text(plot, _hover_point_text(plot, position) or plot._statistics_text)
+
+        widget.scene().sigMouseMoved.connect(hovered)
+        widget._statistics_hover_connected = True
+
+
+def _set_hover_text(widget, text):
+    if widget.toolTip() != text:
+        widget.setToolTip(text)
+    for view in (widget.getViewBox(), *widget.secondary_views):
+        if view.toolTip() != text:
+            view.setToolTip(text)
+
+
+def _hover_point_text(widget, position):
+    if not widget.getViewBox().sceneBoundingRect().contains(position):
+        return None
+    scene = widget.scene()
+    hits = []
+    for scatter in widget._statistics_scatters:
+        if (scatter.scene() is not scene or not scatter.isVisible() or scatter.effectiveOpacity() <= 0
+                or not scatter.sceneBoundingRect().contains(position)):
+            continue
+        for point in scatter.pointsAt(scatter.mapFromScene(position)):
+            delta = scatter.mapToScene(point.pos()) - position
+            hits.append((delta.x() ** 2 + delta.y() ** 2, scatter, point))
+    if not hits:
+        return None
+    distance, scatter, point = min(hits, key=lambda hit: hit[0])
+    tied = {}
+    for other_distance, other_scatter, other_point in hits:
+        if other_distance <= distance + 1e-9:
+            tied.setdefault(other_scatter, other_point)
+    if len(tied) > 1:
+        for item in scene.items(position):
+            if item in tied:
+                scatter, point = item, tied[item]
+                break
+    formatter = scatter._statistics_point_tip
+    text = formatter(point.pos().x(), point.pos().y(), point.data())
+    if formatter is point_tip and len(widget._statistics_scatters) > 1:
+        name = unescape(scatter.parentItem().name() or "")
+        if name:
+            return f"{name}\n{text}"
+    return text
 
 
 def point_tip(x, y, data):

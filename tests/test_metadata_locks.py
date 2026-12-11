@@ -220,8 +220,8 @@ class MetadataLockTests(unittest.TestCase):
             self.addCleanup(self.close_window, window)
             if isinstance(window, MatchingWindow):
                 for view in (window.reference_view, window.raw_view):
-                    self.assertFalse(view.metadata_locks_enabled)
-                    self.assertNotIsInstance(view.itemDelegate(), ColumnLockDelegate)
+                    self.assertTrue(view.metadata_locks_enabled)
+                    self.assertIsInstance(view.itemDelegate(), ColumnLockDelegate)
                 continue
             frame = pd.DataFrame({"Wafer ID": ["001"], "Die Seq": ["002"], "CD": ["5.000"]})
             window.set_table(frame, "test")

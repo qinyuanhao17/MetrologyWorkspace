@@ -1523,6 +1523,14 @@ class SheetView(RangeSelectionTableView):
             QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     def copy(self):
+        if self.selectionMode() == self.SelectionMode.ExtendedSelection:
+            ranges = self.selectionModel().selection()
+            if len(ranges) > 1:
+                top, left, bottom, right = selection_bounds(self)
+                if sum(r.width() * r.height() for r in ranges) != (bottom - top + 1) * (right - left + 1):
+                    QToolTip.showText(self.viewport().mapToGlobal(self.visualRect(self.currentIndex()).center()),
+                                      "Copy and Cut require a rectangular selection.", self.viewport())
+                    return False
         return copy_selection(self, Qt.ItemDataRole.EditRole)
 
     def cut(self):

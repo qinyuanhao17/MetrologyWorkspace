@@ -1,5 +1,7 @@
 """Grouping and input protection shared by analytical workspaces."""
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import pandas as pd
@@ -68,6 +70,49 @@ class WorkspaceGroupParityTests(unittest.TestCase):
         restored.restore_workspace(deepcopy(window.workspace_snapshot()))
         self.assertEqual(restored.raw_model.clipboard_locks,{'Wafer ID'})
         self.assertEqual(restored.reference_model.clipboard_locks,{'Wafer ID'})
+
+    def test_match_workbook_remembers_input_locks_and_protects_clipboard_paste(self):
+        from metrology_app.matching_window import MatchingWindow
+
+        window = self.window(MatchingWindow)
+        frame = pd.DataFrame({'Wafer ID': ['W1'] * 3, 'Die Seq': ['01', '02', '03'],
+                              'X': ['1', '2', '3'], 'CD': ['10', '20', '30']})
+        window.set_reference_frame(frame)
+        window.set_raw_frame(frame)
+        window.document.mark_clean()
+        self.assertTrue(window.reference_view.toggle_column_lock(window.reference_model.index(0, 2)))
+        self.assertTrue(window.raw_view.toggle_column_lock(window.raw_model.index(0, 0)))
+        self.assertTrue(window.document.is_dirty())
+
+        clipboard = QApplication.clipboard()
+        clipboard.setText('Wafer ID\tDie Seq\tX\tCD\nW2\t01\t9\t40\nW2\t02\t9\t50\nW2\t03\t9\t60')
+        window.paste_reference()
+        window.paste_raw()
+        self.assertEqual(window.reference_model.document_frame().iloc[0].tolist(), ['W2', '01', '1', '40'])
+        self.assertEqual(window.raw_model.document_frame().iloc[0].tolist(), ['W1', '01', '9', '40'])
+
+        window.result_mode.setCurrentText('Final')
+        window.set_raw_frame(frame)
+        self.assertTrue(window.raw_view.toggle_column_lock(window.final_raw_model.index(0, 1)))
+        window.result_mode.setCurrentText('Preview')
+        restored = self.window(MatchingWindow)
+        restored.restore_workspace(window.workspace_snapshot())
+        self.assertEqual(restored.reference_model.clipboard_locks, {'X'})
+        self.assertEqual(restored.raw_model.clipboard_locks, {'Wafer ID'})
+        restored.result_mode.setCurrentText('Final')
+        self.assertEqual(restored.raw_view.model().clipboard_locks, {'Die Seq'})
+
+        configure_match_fixture(window, ParameterMapping('CD', 'CD', 'CD'))
+        window.run_analysis()
+        snapshot = window.workspace_snapshot()
+        self.assertFalse(snapshot.states['match']['draft'])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'Locked inputs.mwkb'
+            window.save_workbook(path)
+            restored.load_workbook(path)
+        self.assertEqual(restored.reference_model.clipboard_locks, {'X'})
+        self.assertEqual(restored.raw_model.clipboard_locks, {'Wafer ID'})
+        self.assertEqual(restored.final_raw_model.clipboard_locks, {'Die Seq'})
 
     def test_linked_correlation_raw_refresh_retains_locked_metadata(self):
         from metrology_app.matching import ParameterMapping

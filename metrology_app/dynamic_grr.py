@@ -182,13 +182,13 @@ def evaluate(job):
         return _evaluate(job)
 
 
-def _parameter_sheets(parameters, reserved):
+def parameter_sheets(parameters, reserved):
     used = {name.casefold() for name in reserved}
-    for name, values in parameters:
+    for name, stage_suffix, values in parameters:
         base = re.sub(r"[][\\/:*?]", "_", name).strip(" '") or "Parameter"
         number = 1
         while True:
-            suffix = "_GRR" if number == 1 else f"_{number}_GRR"
+            suffix = ("_GRR" if number == 1 else f"_{number}_GRR") + stage_suffix
             label = base.encode("utf-16-le")[:2 * (31 - len(suffix))].decode("utf-16-le", errors="ignore")
             sheet = label + suffix
             if sheet.casefold() not in used:
@@ -219,13 +219,46 @@ def _evaluate(job):
                     for index in range(0, CYCLE_COUNT, 3)
                 ],
             }
-            for name, matrix in _parameter_sheets(job.parameters, all_sheets)
+            for name, matrix in parameter_sheets(((name, "", matrix) for name, matrix in job.parameters), all_sheets)
         ]
         ratings = _excel_recalculate(copy, source, sheet_name, batches)
         return GrrReport(
             tuple((name, rating) for (name, _), rating in zip(job.parameters, ratings, strict=True)),
             copy.read_bytes(),
         )
+
+
+def prepare_excel_reports(book):
+    """Register selectable GRR sheets and their Dynamic dependencies before export."""
+    reports = (sheet._grr_inputs for sheet in book if hasattr(sheet, "_grr_inputs"))
+    parameters = ((name, suffix, (job, formulas)) for job, suffix, references in reports
+                  for name, formulas in references)
+    for title, (job, formulas) in parameter_sheets(parameters, book.sheetnames):
+        sheet = book.create_sheet(title)
+        sheet["A1"] = formulas[0][0]
+        sheet._grr_export = job, formulas
+
+
+def append_excel_reports(path, reports):
+    """Add native template copies with formulas linked to the exported Dynamic tables."""
+    _, job, _formulas = reports[0]
+    if any((other.template, other.stamp) != (job.template, job.stamp) for _, other, _ in reports):
+        raise ValueError("The GRR template changed during export. Export the workbook again.")
+    with TemporaryDirectory(prefix="metrology-grr-export-") as directory:
+        master = Path(directory) / "master.xlsx"
+        shutil.copyfile(job.template, master)
+        if _stamp(job.template) != job.stamp:
+            raise ValueError("The GRR template changed during export. Export the workbook again.")
+        sheet_name, _template_names = _grr_sheet(master)
+        batches = [
+            {"name": label, "blocks": [
+                {"address": f"D{INPUT_ROWS[index]}:P{INPUT_ROWS[index + 2]}",
+                 "formulas": formulas[index:index + 3]}
+                for index in range(0, CYCLE_COUNT, 3)]}
+            for label, _, formulas in reports
+        ]
+        with _EXCEL_LOCK:
+            _excel_recalculate(path, master, sheet_name, batches, merge=True)
 
 
 _EXCEL_SCRIPT = r"""
@@ -242,31 +275,40 @@ function Invoke-GrrCalculation($excel, $books, $request) {
     $sheet = $null
     $cell = $null
     $after = $null
+    $openingSheetName = $null
     try {
         $book = $books.Open([string]$request.path, 0, $false)
         $excel.Calculation = -4135
         $excel.CalculateBeforeSave = $false
         $sheets = $book.Sheets
-        $sheet = $sheets.Item([string]$request.sheet)
-        $sheetIndex = $sheet.Index
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
-        $sheet = $null
         if ($request.source) {
             $source = $books.Open([string]$request.source, 0, $true)
             $masterSheets = $source.Sheets
         }
+        if ($request.merge) {
+            $openingSheetName = [string]$book.ActiveSheet.Name
+            $sheet = $masterSheets.Item([string]$request.sheet)
+        } else {
+            $sheet = $sheets.Item([string]$request.sheet)
+        }
+        $sheetIndex = $sheet.Index
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
+        $sheet = $null
         $parameterNames = @()
         foreach ($batch in $request.batches) {
-            if ($parameterNames.Count -eq 0) {
+            if (-not $request.merge -and $parameterNames.Count -eq 0) {
                 $sheet = $sheets.Item([string]$request.sheet)
             } else {
                 # Copy the whole group so cross-sheet formulas follow their own measurements.
-                $after = $sheets.Item($parameterNames[-1])
+                if ($request.merge) {
+                    $after = $sheets.Item([string]$batch.name)
+                } else {
+                    $after = $sheets.Item($parameterNames[-1])
+                }
                 $insertAt = [int]$after.Index
                 [void]$masterSheets.Copy([System.Type]::Missing, $after)
-                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($after)
-                $after = $null
                 $sheet = $sheets.Item($insertAt + $sheetIndex)
+                $sheet.Visible = -1
                 for ($offset = 1; $offset -le $masterSheets.Count; $offset++) {
                     if ($offset -ne $sheetIndex) {
                         $helper = $sheets.Item($insertAt + $offset)
@@ -274,21 +316,31 @@ function Invoke-GrrCalculation($excel, $books, $request) {
                         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($helper)
                     }
                 }
+                if ($request.merge) { [void]$after.Delete() }
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($after)
+                $after = $null
             }
             $sheet.Name = [string]$batch.name
             $sheet.Visible = -1
+            $sheet.Tab.ColorIndex = -4142
             $parameterNames += [string]$batch.name
             foreach ($block in $batch.blocks) {
-                $rowCount = $block.values.Count
-                $columnCount = $block.values[0].Count
+                $inputRows = $block.values
+                if ($request.merge) { $inputRows = $block.formulas }
+                $rowCount = $inputRows.Count
+                $columnCount = $inputRows[0].Count
                 $values = [object[,]]::new($rowCount, $columnCount)
                 for ($row = 0; $row -lt $rowCount; $row++) {
                     for ($column = 0; $column -lt $columnCount; $column++) {
-                        $values[$row, $column] = [double]$block.values[$row][$column]
+                        if ($request.merge) {
+                            $values[$row, $column] = [string]$inputRows[$row][$column]
+                        } else {
+                            $values[$row, $column] = [double]$inputRows[$row][$column]
+                        }
                     }
                 }
                 $cell = $sheet.Range([string]$block.address)
-                $cell.Value2 = $values
+                if ($request.merge) { $cell.Formula = $values } else { $cell.Value2 = $values }
                 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($cell)
                 $cell = $null
             }
@@ -311,6 +363,7 @@ function Invoke-GrrCalculation($excel, $books, $request) {
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)
             $sheet = $null
         }
+        if ($openingSheetName) { [void]$sheets.Item($openingSheetName).Activate() }
         [void]$book.Save()
         return @{ratings = $ratings}
     } finally {
@@ -401,9 +454,10 @@ class _ExcelSession:
             raise OSError(f"Excel could not calculate the GRR template. {reply['error']}")
         return reply
 
-    def calculate(self, path, source, sheet, batches):
+    def calculate(self, path, source, sheet, batches, *, merge=False):
         payload = json.dumps(
-            {"path": str(path), "source": str(source) if source else None, "sheet": sheet, "batches": batches},
+            {"path": str(path), "source": str(source) if source else None, "sheet": sheet,
+             "batches": batches, "merge": merge},
             allow_nan=False,
         )
         try:
@@ -438,7 +492,7 @@ def _start_excel(*, prewarm):
     return _ExcelSession([str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", script])
 
 
-def _excel_recalculate(path, source, sheet, batches):
+def _excel_recalculate(path, source, sheet, batches, *, merge=False):
     global _warm_excel
     session = _warm_excel
     if session is None:
@@ -448,6 +502,8 @@ def _excel_recalculate(path, source, sheet, batches):
                 _warm_excel = session
     keep_open = session is _warm_excel
     try:
+        if merge:
+            return session.calculate(path, source, sheet, batches, merge=True)
         return session.calculate(path, source, sheet, batches)
     except OSError:
         if keep_open:

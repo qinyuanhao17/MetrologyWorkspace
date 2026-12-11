@@ -18,13 +18,13 @@ from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
+    QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
     QLabel, QPushButton, QScrollArea, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .appearance import (CORRELATION_FIT_COLOR, CORRELATION_POINT_COLOR,
                          MAX_COPY_PIXELS, MAX_EXPORT_PIXELS, configure_resolution_combo,
-                         export_dpi, panel_title_label, resolution_settings)
+                         export_dpi, fit_window_to_screen, panel_title_label, resolution_settings)
 from .appearance import widget_to_qimage
 from .array_plot import drawn_axes
 from .data import number
@@ -95,6 +95,31 @@ def fit_numeric_pair(frame, x_name, y_name):
     x = number(frame[x_name]).to_numpy(float)
     y = number(frame[y_name]).to_numpy(float)
     return _fit_numeric_values(x, y, x_name, y_name)
+
+
+def show_pair_correlation(parent, fit):
+    """Show a single fitted pair in a modeless plot window."""
+    dialog = QDialog(parent)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    dialog.setWindowTitle(f"Correlation · {fit.x_name} vs {fit.y_name}")
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(panel_title_label(f"y = {fit.slope:.6g}x {fit.intercept:+.6g}"
+                                       f" &nbsp; · &nbsp; R² = {fit.rsquared:.6g}"
+                                       f" &nbsp; · &nbsp; n = {len(fit.x):,}"))
+    widget = InteractivePlotWidget(background="w", frame_tick_length=3)
+    layout.addWidget(widget, 1)
+    plot = widget.getPlotItem()
+    plot.showGrid(x=True, y=True, alpha=.18)
+    plot.setLabel("bottom", escape(fit.x_name))
+    plot.setLabel("left", escape(fit.y_name))
+    plain_y_axes(widget)
+    point_color, fit_color = correlation_colors(fit)
+    plot.addItem(pg.ScatterPlotItem(fit.x, fit.y, size=5, pen=None, brush=pg.mkBrush(point_color)))
+    order = np.argsort(fit.x)
+    plot.plot(fit.x[order], fit.predicted[order], pen=pg.mkPen(fit_color, width=2))
+    plot.getViewBox().setDefaultPadding(HOME_PADDING)
+    fit_window_to_screen(dialog, (720, 520), minimum=(430, 310))
+    dialog.show()
 
 
 def _fit_numeric_values(x, y, x_name, y_name, model=None, *, moments=None, row_positions=None):

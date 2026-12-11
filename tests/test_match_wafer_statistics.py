@@ -350,15 +350,18 @@ class MatchWaferStatisticsTests(unittest.TestCase):
 
         page.set_plot_type("line")
         page.render()
+        self.window.resize(1400, 900)
+        self.window.show()
+        self.window.results_tabs.setCurrentWidget(page)
+        APP.processEvents()
         mean = page.plots_by_parameter["CD"][0]
         raw = mean.listDataItems()[1].scatter
-        self.assertTrue(raw.opts["hoverable"])
         point = raw.points()[0]
-        raw.sigHovered.emit(raw, [point], None)
+        mean.scene().sigMouseMoved.emit(raw.mapToScene(point.pos()))
         tip = mean.getViewBox().toolTip()
         self.assertIn("Row 1", tip)
         self.assertIn("Value: 3", tip)
-        raw.sigHovered.emit(raw, [], None)
+        mean.scene().sigMouseMoved.emit(QPointF(-1000, -1000))
         self.assertIn("Mean:", mean.getViewBox().toolTip())
 
     def test_single_wafer_matrix_divider_starts_at_three_fifths_and_can_move(self):

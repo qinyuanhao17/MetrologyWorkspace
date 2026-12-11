@@ -33,6 +33,41 @@ def dynamic_frame():
 
 
 class RequestedPlotControlsTests(unittest.TestCase):
+    def test_tem_trend_hover_picks_the_nearest_visible_source_on_either_axis(self):
+        window = MatchingWindow()
+        self.addCleanup(self.close_window, window)
+        window.match_type.setCurrentText('TEM')
+        window.set_raw_frame(pd.DataFrame({'Die Seq': ['10', '20', '30'], 'DP': [1., 2., 3.]}))
+        window.set_reference_frame(pd.DataFrame({'DP Reference': [1.01, 2.01, 3.01]}))
+        configure_match_fixture(window)
+        window.run_analysis()
+        window.resize(1400, 900)
+        window.show()
+        APP.processEvents()
+        trend = window.plot_groups['DP']['plots']['trend']
+        trend.card_checkbox.setChecked(False)
+        raw, reference = trend._match_trend_curves
+        for dual in (False, True):
+            with self.subTest(dual=dual):
+                window.trend_dual_y_axes_action.setChecked(dual)
+                for view in (trend.getViewBox(), *trend.secondary_views):
+                    view.setYRange(0., 4., padding=0)
+                APP.processEvents()
+                for source in (raw, reference):
+                    scatter = source.scatter
+                    scene_point = scatter.mapToScene(QPointF(2., source.yData[1]))
+                    self.assertTrue(all(len(curve.scatter.pointsAt(curve.scatter.mapFromScene(scene_point)))
+                                        for curve in (raw, reference)))
+                    trend.scene().sigMouseMoved.emit(scene_point)
+                    self.assertEqual(trend.getViewBox().toolTip(),
+                                     f'{source.name()}\nDie: 20\nX: 2\nY: {source.yData[1]:.12g}')
+                trend._set_series_points(('TEM', 1), False)
+                trend.scene().sigMouseMoved.emit(scene_point)
+                self.assertEqual(trend.getViewBox().toolTip(), 'PMISH\nDie: 20\nX: 2\nY: 2')
+                trend._set_series_points(('TEM', 1), True)
+                trend.scene().sigMouseMoved.emit(QPointF(-1000, -1000))
+                self.assertIn('Mean:', trend.getViewBox().toolTip())
+
     def close_window(self, window):
         window.document.timer.stop()
         window.document.confirm_close = lambda: True
@@ -97,6 +132,19 @@ class RequestedPlotControlsTests(unittest.TestCase):
         item = page.panel_widgets["DP"].listDataItems()[0]
         self.assertEqual(list(item.scatter.data["data"]), [2, 2])
         self.assertEqual(item.scatter.opts["tip"](.01, .03, 2), "Die: 2\nX: 0.01\nY: 0.03")
+        page.resize(1000, 700)
+        page.show()
+        self.addCleanup(page.close)
+        APP.processEvents()
+        widget = page.panel_widgets["DP"]
+        target = widget.secondary_views[0]
+        widget.getViewBox().setYRange(0., .1, padding=0)
+        target.setYRange(.01, 10.01, padding=0)
+        for curve, value in zip(page.data_curves(widget), (.03, 3.)):
+            position = curve.scatter.mapToScene(QPointF(1., value))
+            widget.scene().sigMouseMoved.emit(position)
+            self.assertEqual(widget.getViewBox().toolTip(), f"Die: 2\nX: 1\nY: {value:g}")
+            self.assertEqual(target.toolTip(), widget.getViewBox().toolTip())
         page.change_compare("DP", 0, None)
         self.assertEqual(len(page.panel_widgets["DP"].listDataItems()), 1)
 
@@ -116,7 +164,6 @@ class RequestedPlotControlsTests(unittest.TestCase):
         for name in ("trend", "bias"):
             item = plots[name].listDataItems()[0]
             self.assertEqual(list(item.scatter.data["data"]), ["10", "20", "30"])
-            self.assertTrue(item.scatter.opts["hoverable"])
             self.assertFalse(plots[name].getAxis("left").autoSIPrefix)
             self.assertEqual(plots[name].wafer_boundaries.pen.widthF(), 1.)
             self.assertIsNone(plots[name].wafer_boundaries.halo)

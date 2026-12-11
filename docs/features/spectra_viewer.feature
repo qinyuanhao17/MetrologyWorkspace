@@ -278,6 +278,14 @@ Feature: Review spectral measurements by wafer
       Then every spectrum plot fits its measured wavelengths and both value axes where present
       And the checked and selected spectra are retained
 
+    # Automation: SpectraViewerTreeTests.test_wavelength_limits_crop_mueller_only_and_survive_view_all
+    Scenario: Review Mueller spectra over a selected wavelength interval
+      Given measurements at 200, 300 and 400 nm are drawn
+      When the engineer sets the Mueller wavelength interval to 275.5 through 350 nm
+      Then the main and floating Mueller plots include only the 300 nm sample
+      And fitting the plots keeps the Mueller interval while NCS fits all measured wavelengths
+      And clearing both bounds restores all measured wavelengths to the Mueller plots
+
     Scenario: Zoom and enlarge a plot
       Given the engineer has drawn at least one plot
       When the engineer drags a rectangle inside it

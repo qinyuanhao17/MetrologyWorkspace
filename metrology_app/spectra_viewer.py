@@ -1,6 +1,7 @@
 """Interactive SME spectra review workspace."""
 from __future__ import annotations
 
+from math import isfinite
 from pathlib import Path, PureWindowsPath
 from ntpath import commonpath
 import os
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -28,6 +30,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QPushButton,
     QSplitter,
+    QToolTip,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -224,6 +227,7 @@ class SpectraViewerWindow(QMainWindow):
         fit_window_to_screen(self, (1480, 900), minimum=(1000, 680))
         self.catalog = SpectrumCatalog()
         self._plot_revision = 0
+        self._mueller_wavelength_range = (None, None)
         self._rendered_view_signatures = {}
         self._pending_plot_paints = []
         self._pending_plot_updates = {}
@@ -559,6 +563,15 @@ class SpectraViewerWindow(QMainWindow):
         self.spectra_info_button = QPushButton("Spectra Info", objectName="primary")
         self.spectra_info_button.setEnabled(False)
         self.spectra_info_button.clicked.connect(self.open_spectra_info)
+        self.wavelength_start_edit, self.wavelength_stop_edit = (QLineEdit(), QLineEdit())
+        for field, label in ((self.wavelength_start_edit, "Wavelength Start"),
+                             (self.wavelength_stop_edit, "Wavelength Stop")):
+            field.setPlaceholderText(label)
+            field.setAccessibleName(f"{label} (nm)")
+            field.setToolTip(f"Mueller {label.lower()} (nm). Leave blank to use the data range.")
+            field.setMaximumWidth(136)
+            field.editingFinished.connect(self._apply_mueller_wavelength_range)
+            heading.addWidget(field)
         self.view_all_button = QPushButton("View All")
         self.view_all_button.setEnabled(False)
         self.view_all_button.setToolTip("Fit all spectrum plots, including floating windows.")
@@ -2251,14 +2264,16 @@ class SpectraViewerWindow(QMainWindow):
                   frozenset(hidden_spectra.get(family, ())))
             for key, family in families.items()
         }
+        wavelength_range = self._mueller_wavelength_range
+        signatures["mueller"] += (wavelength_range,)
         changed_panels = []
 
-        def update_panel(panel, primary, secondary=None):
+        def update_panel(panel, primary, secondary=None, wavelength_range=(None, None)):
             if large:
-                self._pending_plot_updates[panel] = (primary, secondary)
+                self._pending_plot_updates[panel] = (primary, secondary, wavelength_range)
             else:
                 panel.set_curves(primary(), secondary=secondary() if secondary else None, selected_keys=selected,
-                                 hidden_keys=self._hidden_channel_keys)
+                                 hidden_keys=self._hidden_channel_keys, wavelength_range=wavelength_range)
             changed_panels.append(panel)
 
         metric_families = {metric: family for family, metrics in LEGEND_METRICS.items()
@@ -2271,6 +2286,9 @@ class SpectraViewerWindow(QMainWindow):
                 if hidden:
                     series = {key: [segment for segment in segments
                                     if (segment.spectrum_keys or {segment.spectrum_key}) - hidden]
+                              for key, segments in series.items()}
+                if metric in M_COLS and wavelength_range != (None, None):
+                    series = {key: self._clip_wavelengths(segments, wavelength_range)
                               for key, segments in series.items()}
                 return self._curve_groups(series, colors)
             return groups
@@ -2287,9 +2305,13 @@ class SpectraViewerWindow(QMainWindow):
             )
             self._rendered_view_signatures["psi_delta"] = signatures["psi_delta"]
 
-        if "mueller" in visible_views and self._rendered_view_signatures.get("mueller") != signatures["mueller"]:
-            for name, panel in self.mueller_panel.mij_plots.items():
-                update_panel(panel, curves_for(name))
+        mueller_plots = self.mueller_panel.mij_plots
+        showing_mueller = "mueller" in visible_views or any(
+            panel in self.floating_plot_windows for panel in mueller_plots.values()
+        )
+        if showing_mueller and self._rendered_view_signatures.get("mueller") != signatures["mueller"]:
+            for name, panel in mueller_plots.items():
+                update_panel(panel, curves_for(name), wavelength_range=wavelength_range)
             self._rendered_view_signatures["mueller"] = signatures["mueller"]
         for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
             panel.set_analysis_mode(self._analysis_mode)
@@ -2384,8 +2406,10 @@ class SpectraViewerWindow(QMainWindow):
                     panel.set_hidden_keys(self._hidden_channel_keys)
                     panel.set_selected_keys(self._selected_keys)
                 else:
-                    panel.set_curves(update[0](), secondary=update[1]() if update[1] else None, selected_keys=self._selected_keys,
-                                     hidden_keys=self._hidden_channel_keys)
+                    primary, secondary, wavelength_range = update
+                    panel.set_curves(primary(), secondary=secondary() if secondary else None,
+                                     selected_keys=self._selected_keys, hidden_keys=self._hidden_channel_keys,
+                                     wavelength_range=wavelength_range)
                 floating = self.floating_plot_windows.get(panel)
                 if floating is not None and not sip.isdeleted(floating):
                     floating.sync_from(panel)
@@ -2394,6 +2418,45 @@ class SpectraViewerWindow(QMainWindow):
             done = self._plot_paint_total - len(self._pending_plot_paints)
             self.status.setText(f"Drawing {done} / {self._plot_paint_total} plots…")
         self._plot_paint_timer.start(0 if self._pending_plot_paints else 16)
+
+    @staticmethod
+    def _clip_wavelengths(segments, wavelength_range):
+        start, stop = wavelength_range
+        start = -float("inf") if start is None else start
+        stop = float("inf") if stop is None else stop
+        clipped = []
+        for segment in segments:
+            x = segment.x
+            inside = (x >= start) & (x <= stop)
+            indices = inside.nonzero()[0]
+            if not indices.size:
+                continue
+            section = slice(indices[0], indices[-1] + 1)
+            x = x[section]
+            y = segment.y[section]
+            if len(x) != indices.size:
+                # Keep gaps where the source leaves and re-enters the interval.
+                x = x.astype(float)
+                x[~inside[section]] = float("nan")
+            clipped.append(CurveSegment(segment.spectrum_key, x, y, segment.spectrum_keys))
+        return clipped
+
+    def _apply_mueller_wavelength_range(self):
+        fields = self.wavelength_start_edit, self.wavelength_stop_edit
+        try:
+            start, stop = (float(field.text()) if field.text().strip() else None for field in fields)
+            if any(value is not None and not isfinite(value) for value in (start, stop)):
+                raise ValueError
+            if start is not None and stop is not None and start >= stop:
+                raise ValueError
+        except ValueError:
+            field = self.sender() or fields[1]
+            QToolTip.showText(field.mapToGlobal(field.rect().bottomLeft()),
+                              "Enter finite wavelengths in nm, with Start below Stop.", field)
+            return
+        if (start, stop) != self._mueller_wavelength_range:
+            self._mueller_wavelength_range = (start, stop)
+            self._refresh_plots()
 
     def _view_all_plots(self):
         for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):

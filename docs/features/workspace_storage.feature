@@ -48,6 +48,12 @@ Feature: Durable metrology workspaces
 
   Rule: Match Workbook filenames can be generated when choosing a save location
 
+    # Automation: SaveFileDialogTests.test_typing_a_folder_name_saves_a_sibling_file
+    Scenario: Save a file beside a folder with the same base name
+      Given the destination directory already contains a folder named Wafer Results
+      When the engineer saves a Match Workbook or Excel report named Wafer Results
+      Then the file uses the corresponding file extension and is saved beside the folder
+
     # test_first_match_save_suggests_filename_with_editable_local_date_and_minute
     Scenario: Name a new Match Workbook
       Given the engineer is saving a new Match Workbook

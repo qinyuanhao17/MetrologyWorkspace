@@ -12,11 +12,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PyQt6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QPoint, QPointF, Qt, QTimer
-from PyQt6.QtGui import QFontMetrics, QImage, QWheelEvent
+from PyQt6.QtCore import QCoreApplication, QEvent, QItemSelection, QItemSelectionModel, QPoint, QPointF, Qt, QTimer
+from PyQt6.QtGui import QContextMenuEvent, QFontMetrics, QImage, QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+    QApplication, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
     QScrollArea, QSplitter, QTabBar, QTableView, QTabWidget, QToolButton,
 )
 
@@ -32,6 +32,72 @@ APP = QApplication.instance() or QApplication([])
 
 
 class MatchingWindowTests(unittest.TestCase):
+    def test_draw_correlation_from_two_nonadjacent_raw_columns(self):
+        self.window.set_raw_frame(pd.DataFrame({
+            "CD": [1, 2, 3, 4], "Wafer ID": ["W1"] * 4, "Depth": [3, "", 7, 9],
+        }))
+        self.window.show()
+        APP.processEvents()
+        view = self.window.raw_view
+        header = view.horizontalHeader()
+        points = [QPoint(header.sectionViewportPosition(column) + header.sectionSize(column) // 2,
+                         header.height() // 2) for column in (0, 2)]
+        QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=points[0])
+        QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.ControlModifier, points[1])
+
+        def choose_draw(menu, _position):
+            return next(action for action in menu.actions() if action.text() == "Draw Correlation")
+
+        with patch.object(QMenu, "exec", choose_draw):
+            APP.sendEvent(header.viewport(), QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse, points[1], header.viewport().mapToGlobal(points[1])))
+
+        dialogs = [dialog for dialog in self.window.findChildren(QDialog)
+                   if dialog.isVisible() and dialog.windowTitle() == "Correlation · CD vs Depth"]
+        self.assertEqual(len(dialogs), 1)
+        plot = dialogs[0].findChild(pg.PlotWidget).getPlotItem()
+        self.assertEqual(plot.getAxis("bottom").labelText, "CD")
+        self.assertEqual(plot.getAxis("left").labelText, "Depth")
+        scatter = next(item for item in plot.items if isinstance(item, pg.ScatterPlotItem))
+        x, y = scatter.getData()
+        np.testing.assert_array_equal(x, [1, 3, 4])
+        np.testing.assert_array_equal(y, [3, 7, 9])
+        self.assertFalse(view.cut())
+        self.assertEqual(view.model().document_frame().iloc[0, 1], "W1")
+        dialogs[0].close()
+
+    def test_draw_correlation_from_reference_cell_range(self):
+        self.window.set_reference_frame(pd.DataFrame({
+            "CD": [10, 20, 30, 40, 50], "Depth": [99, 41, 61, 81, 800],
+        }))
+        self.window.show()
+        APP.processEvents()
+        view = self.window.reference_view
+        model = view.model()
+        selection = view.selectionModel()
+        block = QItemSelection(model.index(2, 0), model.index(4, 1))
+        selection.select(block, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        point = view.visualRect(model.index(2, 0)).center()
+
+        def choose_draw(menu, _position):
+            return next(action for action in menu.actions() if action.text() == "Draw Correlation")
+
+        with patch.object(QMenu, "exec", choose_draw):
+            APP.sendEvent(view.viewport(), QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse, point, view.viewport().mapToGlobal(point)))
+
+        dialogs = [dialog for dialog in self.window.findChildren(QDialog)
+                   if dialog.isVisible() and dialog.windowTitle() == "Correlation · CD vs Depth"]
+        self.assertEqual(len(dialogs), 1)
+        plot = dialogs[0].findChild(pg.PlotWidget).getPlotItem()
+        scatter = next(item for item in plot.items if isinstance(item, pg.ScatterPlotItem))
+        x, y = scatter.getData()
+        np.testing.assert_array_equal(x, [20, 30, 40])
+        np.testing.assert_array_equal(y, [41, 61, 81])
+        self.assertTrue(any("R² = 1" in label.text() for label in dialogs[0].findChildren(QLabel)))
+        dialogs[0].close()
+
     def test_mark_only_groups_ignore_stored_heads_and_restore_them_when_reenabled(self):
         """Disabling Head groups hides Heads, not their source TestFlags or Marks."""
         from metrology_app.match_groups import row_ids
@@ -3381,7 +3447,7 @@ class MatchingWindowTests(unittest.TestCase):
             path = Path(folder) / "current.mwkb"
             with (
                 patch("metrology_app.matching_window._match_save_filename", return_value=("match.mwkb", {})),
-                patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")) as first_prompt,
+                patch("metrology_app.file_dialogs.choose_save_file", return_value=str(path)) as first_prompt,
             ):
                 self.window.save_action.trigger()
 
@@ -3389,9 +3455,8 @@ class MatchingWindowTests(unittest.TestCase):
             self.assertEqual(self.window.workbook_path, path.resolve())
 
             self.window.match_type.setCurrentText("TEM")
-            with patch.object(
-                QFileDialog,
-                "getSaveFileName",
+            with patch(
+                "metrology_app.file_dialogs.choose_save_file",
                 side_effect=AssertionError("Save again must not ask for a path"),
             ) as repeated_prompt:
                 self.window.save_action.trigger()
@@ -3413,9 +3478,8 @@ class MatchingWindowTests(unittest.TestCase):
             self.addCleanup(reopened.deleteLater)
             reopened.load_workbook(path)
             reopened.match_type.setCurrentText("TEM")
-            with patch.object(
-                QFileDialog,
-                "getSaveFileName",
+            with patch(
+                "metrology_app.file_dialogs.choose_save_file",
                 side_effect=AssertionError("An opened WKB already has a path"),
             ) as prompt:
                 reopened.save_action.trigger()
@@ -3494,7 +3558,7 @@ class MatchingWindowTests(unittest.TestCase):
             self.window.match_type.setCurrentText("TEM")
             with (
                 patch("metrology_app.matching_window._match_save_filename", return_value=("match.mwkb", {})),
-                patch.object(QFileDialog, "getSaveFileName", return_value=(str(renamed), "")),
+                patch("metrology_app.file_dialogs.choose_save_file", return_value=str(renamed)),
             ):
                 self.window.save_as_action.trigger()
 
@@ -3503,9 +3567,8 @@ class MatchingWindowTests(unittest.TestCase):
             self.assertEqual(MatchWorkbook.load(renamed).match_type, "TEM")
 
             self.window.match_type.setCurrentText("NOVA")
-            with patch.object(
-                QFileDialog,
-                "getSaveFileName",
+            with patch(
+                "metrology_app.file_dialogs.choose_save_file",
                 side_effect=AssertionError("Save must reuse the Save As path"),
             ) as repeated_prompt:
                 self.window.save_action.trigger()
@@ -3968,12 +4031,12 @@ class MatchingWindowTests(unittest.TestCase):
             "Reference": (
                 "Paste the prepared table first.\n"
                 "Row 1 = headers · Ctrl+V paste · Ctrl+Shift+V replace table"
-                " · Ctrl+Z undo."
+                " · Ctrl+Z undo.\nClick a metadata lock icon or press Ctrl+L to toggle protection."
             ),
             "Raw Data": (
                 "Rows are matched to Reference from top to bottom.\n"
                 "Row 1 = headers · Ctrl+V paste · Ctrl+Shift+V replace table"
-                " · Ctrl+Z undo."
+                " · Ctrl+Z undo.\nClick a metadata lock icon or press Ctrl+L to toggle protection."
             ),
             "Parameter mapping": (
                 "Numeric Reference columns are listed; “Reference” suffix "

@@ -13,7 +13,7 @@ from openpyxl.utils.units import cm_to_EMU, pixels_to_EMU
 from PyQt6.QtCore import QCoreApplication, QPoint, QPointF, Qt, QTimer
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QDialogButtonBox, QFileDialog
+from PyQt6.QtWidgets import QDialogButtonBox
 
 from metrology_app.excel_export import report_sequence_layout, write_fullmap, write_workbook
 from metrology_app.export_preview import PreviewChart, preview_charts
@@ -216,7 +216,7 @@ class ExportSelectionTests(unittest.TestCase):
             try:
                 self.assertEqual([book[title][cell].value for cell in ('C2', 'C3')], ['New', 'POR'])
                 for chart in book[title]._charts:
-                    self.assertEqual(chart.series[0].cat.numRef.f, f"'{title}'!$A$2:$A$3")
+                    self.assertIn(f"'{title}'!$A$2:$A$3", chart.series[0].cat.numRef.f)
                     self.assertEqual(chart.x_axis.tickLblSkip, 1)
             finally:
                 book.close()
@@ -231,6 +231,61 @@ class ExportSelectionTests(unittest.TestCase):
                                      ['New', 'POR'])
                     names = [item.get('name') for item in drawing.findall('.//s:cNvPr', ns)]
                     self.assertEqual(sum(name.startswith('Group plot divider ') for name in names), 1)
+
+    def test_one_wafer_uses_narrow_bars_and_one_row_title_in_export(self):
+        from xml.etree import ElementTree as ET
+        from zipfile import ZipFile
+
+        from openpyxl.utils.cell import range_boundaries
+        from metrology_app.analysis_export import plot_figure
+        from metrology_app.export_figure_view import plot_coordinates
+
+        self.window.set_raw_frame(pd.DataFrame({'Wafer ID': ['W1'] * 4, 'Die Seq': [1, 2, 3, 4],
+                                               'TestFlag': [0] * 4, 'CD': [1., 2., 3., 4.]}))
+        configure_match_fixture(self.window)
+        self.window.set_wafer_statistics_plot_type('bar')
+        snapshot = self.window.excel_export_snapshot()
+        title = 'Wafer Mean Sigma (WO Card)'
+        preview = preview_charts(export_sheet_contents(snapshot, matching=True), native=True)[title][0]
+        with TemporaryDirectory() as folder:
+            for width in (25., 80.):
+                with self.subTest(width=width):
+                    path = Path(folder) / f'wafer-{width}.xlsx'
+                    write_workbook(path, **snapshot, selected_sheets=[title], trend_width_cm=width)
+                    book = load_workbook(path)
+                    try:
+                        chart = book[title]._charts[0]
+                        self.assertIsNone(chart.x_axis.title)
+                        series = chart.series[0]
+                        ranges = series.val.numRef.f.strip('()').split(',')
+                        self.assertIn(f"'{title}'!$D$2", ranges)
+                        slots = sum(last_row - first_row + 1 for _, first_row, _, last_row in (
+                            range_boundaries(area.rsplit('!', 1)[1]) for area in ranges))
+                        plot_px = chart.anchor.ext.cx / pixels_to_EMU(1) * chart.layout.manualLayout.w
+                        bar_px = plot_px / slots / (2 - chart.overlap / 100 + chart.gapWidth / 100)
+                        self.assertAlmostEqual(bar_px, 20, delta=1)
+                        spec = preview.render(width)
+                        bars, labels, (low, high) = plot_coordinates(spec)
+                        self.assertEqual(labels, [(0, '1')])
+                        self.assertAlmostEqual((bars[0][1][0] + bars[1][1][0]) / 2, (low + high) / 2)
+                        self.assertAlmostEqual(spec['bar_width'] * plot_px / (high - low), bar_px)
+                        figure = plot_figure(spec)
+                        try:
+                            axis = figure.axes[0]
+                            self.assertEqual(axis.get_xlabel(), 'Row')
+                            self.assertEqual([label.get_text() for label in axis.get_xticklabels()], ['1'])
+                            image_bar_px = axis.patches[0].get_width() * axis.bbox.width * 96 / figure.dpi / (high - low)
+                            self.assertAlmostEqual(image_bar_px, bar_px)
+                        finally:
+                            figure.clear()
+                    finally:
+                        book.close()
+                    with ZipFile(path) as archive:
+                        text_nodes = ET.fromstring(archive.read('xl/drawings/identity-1.xml')).findall(
+                            './/{http://schemas.openxmlformats.org/drawingml/2006/main}t')
+                        labels = [node.text for node in text_nodes]
+                        self.assertEqual(labels.count('Row'), 1)
+                        self.assertEqual(labels.count('1'), 1)
 
     def test_wafer_statistics_bar_keeps_every_row_number_and_links_scattered_original_rows(self):
         from openpyxl.chart import BarChart
@@ -334,28 +389,37 @@ class ExportSelectionTests(unittest.TestCase):
     def test_preview_width_is_applied_to_exported_match_trend_and_bias(self):
         from metrology_app.excel_export import MATCH_WIDTH_CM
         snapshot = self.window.excel_export_snapshot()
-        charts = preview_charts(export_sheet_contents(snapshot, matching=True))
         width = 47
+        match_width = 22
         for native in (True, False):
             with self.subTest(native=native), TemporaryDirectory() as folder:
+                charts = preview_charts(export_sheet_contents(snapshot, matching=True), native=native)
                 dialog = ExportSheetDialog(['Match Original (WO Card)', 'Match Wafer (WO Card)'], charts=charts)
                 try:
                     self.assertIsNone(dialog.trend_width())
+                    self.assertIsNone(dialog.match_width())
                     self.assertEqual(dialog.width_cm.maximum(), 3000)
                     dialog.refresh_preview()
                     dialog.sheet_preview.load_next_visible()
                     self.assertIsNotNone(dialog.sheet_preview.panels[0].view)
+                    self.assertEqual([panel.width_cm for panel in dialog.sheet_preview.panels if panel.chart.is_match],
+                                     [MATCH_WIDTH_CM])
                     dialog.custom_width.setChecked(True)
                     dialog.width_cm.setValue(width)
+                    dialog.custom_match_width.setChecked(True)
+                    dialog.match_width_cm.setValue(match_width)
                     dialog.refresh_preview()
+                    dialog.sheet_preview.load_next_visible()
                     dialog.sheet_preview.load_next_visible()
                     self.assertTrue(all(panel.width_cm == width for panel in dialog.sheet_preview.panels
                                         if panel.chart.resizable))
+                    match_panel, = [panel for panel in dialog.sheet_preview.panels if panel.chart.is_match]
+                    self.assertEqual(match_panel.plot_data['width_cm'], match_width)
                     self.assertTrue(all(panel.height() == round(11 * 96 / 2.54)
                                         for panel in dialog.sheet_preview.panels))
                     path = Path(folder) / 'resized.xlsx'
                     write_workbook(path, **snapshot, native=native, selected_sheets=dialog.selected_sheets(),
-                                   trend_width_cm=dialog.trend_width())
+                                   trend_width_cm=dialog.trend_width(), match_width_cm=dialog.match_width())
                     book = load_workbook(path)
                     try:
                         for name in dialog.selected_sheets():
@@ -363,9 +427,11 @@ class ExportSelectionTests(unittest.TestCase):
                             panels = sheet._charts if native else sheet._images
                             actual = [panel.anchor.ext.cx for panel in panels]
                             expected = [cm_to_EMU(value) if native else pixels_to_EMU(round(value * 96 / 2.54))
-                                        for value in (MATCH_WIDTH_CM, width, width)]
+                                        for value in (match_width, width, width)]
                             for left, right in zip(actual, expected, strict=True):
                                 self.assertAlmostEqual(left, right, delta=pixels_to_EMU(1))
+                            self.assertAlmostEqual(panels[1].anchor.pos.x - panels[0].anchor.pos.x,
+                                                   cm_to_EMU(match_width + 1), delta=pixels_to_EMU(1))
                     finally:
                         book.close()
                 finally:
@@ -420,12 +486,14 @@ class ExportSelectionTests(unittest.TestCase):
                             dialog.bias_percent.setChecked(not initial)
                             after = any(panel.chart.bias_percent for panel in dialog.sheet_preview.panels)
                             observed.append((expected, before, after))
+                            dialog.custom_match_width.setChecked(True)
+                            dialog.match_width_cm.setValue(21)
                             dialog.accept()
                         QTimer.singleShot(0, configure)
                         return choose_export_sheets(owner, names, **options)
 
                     action = self.window.export_action if native else self.window.images_action
-                    with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
+                    with patch('metrology_app.file_dialogs.choose_save_file', return_value=str(target)), \
                             patch('metrology_app.export_job.choose_export_sheets', side_effect=choose), \
                             patch('metrology_app.export_job.show_export_complete'), \
                             patch('metrology_app.export_job.QMessageBox.warning') as warning:
@@ -442,6 +510,7 @@ class ExportSelectionTests(unittest.TestCase):
                         sheet = book[sheet_name]
                         panels = sheet._charts if native else sheet._images
                         self.assertEqual(len(panels), 3 if initial else 4)
+                        self.assertAlmostEqual(panels[0].anchor.ext.cx, cm_to_EMU(21), delta=pixels_to_EMU(1))
                         if not initial:
                             bias, percent = (panel.anchor.pos for panel in panels[-2:])
                             self.assertEqual(percent.x, bias.x)
@@ -518,7 +587,7 @@ class ExportSelectionTests(unittest.TestCase):
             with TemporaryDirectory() as folder:
                 path = Path(folder) / 'existing.xlsx'
                 path.write_bytes(b'previous export')
-                with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(path), '')), \
+                with patch('metrology_app.file_dialogs.choose_save_file', return_value=str(path)), \
                         patch('metrology_app.export_job.choose_export_sheets', return_value=None) as choose, \
                         patch('metrology_app.export_job.ExportJob.start') as start:
                     action.trigger()
@@ -547,7 +616,7 @@ class ExportSelectionTests(unittest.TestCase):
             return choose_export_sheets(owner, names, **options)
         self.window.document.force_close = True
         with TemporaryDirectory() as folder, \
-                patch.object(QFileDialog, 'getSaveFileName', return_value=(str(Path(folder) / 'closed.xlsx'), '')), \
+                patch('metrology_app.file_dialogs.choose_save_file', return_value=str(Path(folder) / 'closed.xlsx')), \
                 patch('metrology_app.export_job.choose_export_sheets', side_effect=choose), \
                 patch('metrology_app.export_job.ExportJob.start') as start:
             try:

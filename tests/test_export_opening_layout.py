@@ -11,7 +11,7 @@ from openpyxl import Workbook, load_workbook
 from PIL import Image
 from PyQt6.QtCore import QThread
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QProgressBar, QProgressDialog
+from PyQt6.QtWidgets import QProgressBar, QProgressDialog
 
 from metrology_app import export_job
 from metrology_app.excel_export import style_workbook, write_fullmap
@@ -60,7 +60,7 @@ class ExportOpeningLayoutTests(unittest.TestCase):
                 target.write_bytes(b'preserve previous export')
                 with patch.object(export_job, 'QProgressDialog', PaintedProgress), \
                         patch.object(self.window, 'excel_export_snapshot', side_effect=prepare), \
-                        patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
+                        patch('metrology_app.file_dialogs.choose_save_file', return_value=str(target)), \
                         patch.object(export_job, 'show_export_complete') as complete:
                     action.trigger()
                     self.wait_finished()
@@ -107,7 +107,7 @@ class ExportOpeningLayoutTests(unittest.TestCase):
                 raise ValueError('Owned standalone preparation failure')
             with TemporaryDirectory() as folder, \
                     patch('metrology_app.analysis_export.capture_window', side_effect=prepare), \
-                    patch.object(QFileDialog, 'getSaveFileName', return_value=(str(Path(folder) / 'standalone.xlsx'), '')):
+                    patch('metrology_app.file_dialogs.choose_save_file', return_value=str(Path(folder) / 'standalone.xlsx')):
                 child.export_excel_dialog()
                 deadline = time.monotonic() + 5
                 while getattr(child, '_excel_export_job', None) is not None and time.monotonic() < deadline:

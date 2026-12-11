@@ -2,7 +2,6 @@
 from copy import deepcopy
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -322,14 +321,17 @@ class V41Workflows(unittest.TestCase):
     def test_leaving_a_measurement_point_restores_statistics_tooltip(self):
         window = self.match()
         window.show()
-        APP.processEvents()
         plot = window.plot_groups["CD"]["plots"]["trend"]
+        view = plot.getViewBox()
+        view.setRange(xRange=(0, 8), yRange=(0, 18), padding=0)
+        APP.processEvents()
         item = plot.listDataItems()[0]
-        item.scatter.hoverEvent(SimpleNamespace(exit=False, pos=lambda: QPointF(item.xData[0], item.yData[0])))
-        self.assertIn("Die: 1", plot.getViewBox().toolTip())
-        self.assertNotIn("Mean:", plot.getViewBox().toolTip())
-        item.scatter.hoverEvent(SimpleNamespace(exit=True))
-        self.assertIn("Mean:", plot.getViewBox().toolTip())
+        point = item.scatter.mapToScene(QPointF(item.xData[0], item.yData[0]))
+        plot.scene().sigMouseMoved.emit(point)
+        self.assertIn("Die: 1", view.toolTip())
+        self.assertNotIn("Mean:", view.toolTip())
+        plot.scene().sigMouseMoved.emit(view.mapViewToScene(QPointF(7, 17)))
+        self.assertIn("Mean:", view.toolTip())
 
     def test_classified_boundaries_distinguish_group_from_wafer_in_child(self):
         window = self.match()

@@ -25,6 +25,7 @@ class PreviewChart(NamedTuple):
     is_picture: bool = False
     height_cm: float = PANEL_HEIGHT_CM
     width_hint_cm: float = 25.
+    is_match: bool = False
 
 
 def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, panel, native, width_cm):
@@ -33,18 +34,24 @@ def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, 
         return None
     layout = None
     if panel != 'Match':
-        if order == 'original':
+        original_layout = None
+        if order == 'original' or width_cm is None:
             panel_widths = None
             if width_cm is None and result.group_plan.enabled:
                 grouped = _parameter_data(result, parameter, labels=labels)
                 shared_width = sequence_layout(grouped['Group label'], name='Group')['width']
                 panel_widths = (shared_width, shared_width)
-            layout = original_trend_layout(data, panel_widths=panel_widths, width_cm=width_cm)
+            original_data = data if order == 'original' else _parameter_data(result, parameter, labels=labels, order='original')
+            original_layout = original_trend_layout(original_data, panel_widths=panel_widths, width_cm=width_cm)
+        if order == 'original':
+            layout = original_layout
         else:
             if order == 'group':
                 data = data.assign(**{'Show wafer': show_wafer})
             captions = parameter_footer(None, 0, data, {}, order)
-            layout = sequence_export_layout(data, mode=order, captions=captions, width_cm=width_cm)
+            minimum = original_layout['native_width' if native else 'width'] if original_layout is not None else 0.
+            layout = sequence_export_layout(data, mode=order, captions=captions, width_cm=width_cm,
+                                            minimum_width_cm=minimum)
             if native:
                 layout = dict(layout, x=np.arange(1, len(data) + 1), limits=(.5, len(data) + .5),
                               captions=layout['native_captions'])
@@ -62,7 +69,8 @@ def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, 
             series.append(dict(_series('Fit', ends, card.slope * ends + card.intercept, markers=False), color='E09F3E'))
             notes = f'y = {card.slope:.6g}x {card.intercept:+.6g}   R² = {card.r_squared:.6g}'
         plot = dict(title=parameter, x='PMISH', y=workbook.match_type, notes=notes,
-                    series=series, width_cm=MATCH_WIDTH_CM, legend=False)
+                    series=series, width_cm=MATCH_WIDTH_CM if width_cm is None else width_cm,
+                    legend=False)
         if native and valid.any():
             plot.update(x_limits=plot_scale(raw[valid], tight=True)[:2],
                         y_limits=plot_scale(reference[valid], headroom=MARKER_HEADROOM)[:2],
@@ -125,6 +133,7 @@ def _wafer_statistics_charts(result, index, options):
     from .wafer_statistics_export import PANELS, parameter_values, statistics_captions, statistics_plot, statistics_width
 
     captions = statistics_captions(result, index)
+    default_width = statistics_width(len(index), bars=options.get('plot_type', 'bar') == 'bar')
 
     @cache
     def values(parameter):
@@ -134,7 +143,7 @@ def _wafer_statistics_charts(result, index, options):
         return statistics_plot(parameter, panel, values(parameter), options, width_cm, captions=captions)
 
     return [PreviewChart(f'{parameter} · {label}', True, partial(render, parameter, panel),
-                         row=2 * row + panel // 2, column=panel % 2, width_hint_cm=statistics_width(len(index)))
+                         row=2 * row + panel // 2, column=panel % 2, width_hint_cm=default_width)
             for row, parameter in enumerate(result.parameter_names)
             for panel, (label, _) in enumerate(PANELS)]
 
@@ -189,7 +198,8 @@ def preview_charts(sheets, *, plot_labels=None, native=True):
                         f'{parameter} · {panel}', panel != 'Match',
                         partial(_matching_plot, result, workbook, parameter, plot_labels,
                                 order, show_wafer, key, panel, native), bias_percent=panel == 'Bias %',
-                        row=row, column=int(panel != 'Match'), width_hint_cm=MATCH_WIDTH_CM if panel == 'Match' else 25.))
+                        row=row, column=int(panel != 'Match'), width_hint_cm=MATCH_WIDTH_CM if panel == 'Match' else 25.,
+                        is_match=panel == 'Match'))
         elif kind == 'rsq':
             charts.extend(PreviewChart(f'{parameter} R² by Wafer', False,
                                        partial(_rsq_preview, source, parameter),

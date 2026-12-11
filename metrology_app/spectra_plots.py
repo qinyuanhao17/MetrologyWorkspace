@@ -426,6 +426,7 @@ class SpectrumPlotPanel(QWidget):
         self._emphasized_keys = set()
         self._batch_slots = {}
         self._tight_x_range = None
+        self.wavelength_range = (None, None)
         self._selected_keys: set[str] = set()
         self._removed_spectra: set[str] = set()
         self.data_point_edits = None
@@ -598,8 +599,14 @@ class SpectrumPlotPanel(QWidget):
     def _fit_x_range(self):
         bounds = [item.dataBounds(0) for item in self._curve_items if item.isVisible()]
         bounds = [bound for bound in bounds if bound[0] is not None]
+        start, stop = self.wavelength_range
         if bounds:
-            self._tight_x_range = [min(low for low, _ in bounds), max(high for _, high in bounds)]
+            if start is None:
+                start = min(low for low, _ in bounds)
+            if stop is None:
+                stop = max(high for _, high in bounds)
+        if start is not None and stop is not None:
+            self._tight_x_range = [start, stop]
             self.plot.getViewBox().setXRange(*self._tight_x_range, padding=0)
 
     @property
@@ -682,10 +689,12 @@ class SpectrumPlotPanel(QWidget):
         secondary: list[CurveGroup] | None = None,
         selected_keys: set[str] | None = None,
         hidden_keys=None,
+        wavelength_range=(None, None),
     ):
         view = self.plot.getViewBox()
-        fit_x = (self._tight_x_range is None or view.autoRangeEnabled()[0]
+        fit_x = (wavelength_range != self.wavelength_range or self._tight_x_range is None or view.autoRangeEnabled()[0]
                  or view.viewRange()[0] == self._tight_x_range)
+        self.wavelength_range = wavelength_range
         self._selected_keys = set(selected_keys or ())
         self._all_groups = list(primary)
         self._all_secondary_groups = list(secondary or ())
@@ -985,6 +994,7 @@ class FloatingPlotWindow(QMainWindow):
             secondary=source._all_secondary_groups,
             selected_keys=source.selected_keys,
             hidden_keys=source._hidden_keys,
+            wavelength_range=source.wavelength_range,
         )
         self.panel.set_emphasized_keys(source._emphasized_keys)
 

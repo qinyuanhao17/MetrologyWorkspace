@@ -971,7 +971,7 @@ class DocumentStorageTests(unittest.TestCase):
             with (
                 patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Save),
                 patch("metrology_app.matching_window._match_save_filename", return_value=("match.mwkb", {})),
-                patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as location,
+                patch("metrology_app.file_dialogs.choose_save_file", return_value="") as location,
             ):
                 self.assertFalse(child.close())
             location.assert_called_once()

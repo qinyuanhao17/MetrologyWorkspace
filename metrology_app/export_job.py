@@ -278,7 +278,7 @@ def start_export(window, path, snapshot, *, matching=False, native=True):
                                            bias_percent=bias_percent)
             if options is None or job.cancelled.is_set():
                 raise InterruptedError("Export cancelled")
-            selected, width_cm, bias_percent, image_dpi = options
+            selected, width_cm, bias_percent, image_dpi, match_width_cm = options
             has_pictures = any(chart.is_picture for name in selected for chart in charts.get(name, ()))
             if image_dpi is not None and has_pictures and callable(snapshot):
                 progress.show()
@@ -288,6 +288,7 @@ def start_export(window, path, snapshot, *, matching=False, native=True):
             job.snapshot = dict(job.snapshot, selected_sheets=selected, trend_width_cm=width_cm)
             if matching:
                 job.snapshot['bias_percent'] = bias_percent
+                job.snapshot['match_width_cm'] = match_width_cm
             progress.show()
             update("Exporting Excel charts…" if native else "Exporting Matplotlib…")
         except InterruptedError:

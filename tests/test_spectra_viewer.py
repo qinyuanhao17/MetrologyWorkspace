@@ -1716,6 +1716,37 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.assertEqual({item.data(0, ROLE_KEY) for item in self.window.tree.selectedItems()}, selected)
         self.assertEqual(floating_s.panel.selected_keys, selected)
 
+    def test_wavelength_limits_crop_mueller_only_and_survive_view_all(self):
+        self.window.check_all_spectra()
+        matrix = self.window.mueller_panel.mij_plots
+        floating = self.window.open_plot_window(matrix["M00"])
+        start = self.window.wavelength_start_edit
+        stop = self.window.wavelength_stop_edit
+        start.setText("275.5")
+        stop.setText("350")
+        QTest.keyClick(stop, Qt.Key.Key_Return)
+
+        for panel in (*matrix.values(), floating.panel):
+            self.assertEqual(panel.plot.viewRange()[0], [275.5, 350])
+            for group in panel.groups:
+                for segment in group.segments:
+                    np.testing.assert_array_equal(segment.x, [300])
+            panel.plot.setXRange(280, 330, padding=0)
+        self.window.view_all_button.click()
+        self.assertEqual(floating.panel.plot.viewRange()[0], [275.5, 350])
+        self.assertEqual(self.window.plot_panels["S"].plot.viewRange()[0], [200, 400])
+
+        stop.setText("250")
+        QTest.keyClick(stop, Qt.Key.Key_Return)
+        self.assertEqual(matrix["M00"].plot.viewRange()[0], [275.5, 350])
+        stop.clear()
+        QTest.keyClick(stop, Qt.Key.Key_Return)
+        self.assertEqual(matrix["M00"].plot.viewRange()[0], [275.5, 400])
+        start.clear()
+        QTest.keyClick(start, Qt.Key.Key_Return)
+        self.assertEqual(matrix["M00"].plot.viewRange()[0], [200, 400])
+        np.testing.assert_array_equal(self.spectra[0].channels[0].wavelength, [200, 300, 400])
+
     def test_small_plot_value_labels_fit_without_overlapping(self):
         from PyQt6.QtGui import QImage, QPainter
 

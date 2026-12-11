@@ -300,13 +300,13 @@ class StorageV2Tests(unittest.TestCase):
             ok.click()
             return dialog.result()
 
-        def choose_location(_parent, _title, suggested_path, _filter):
-            return str(self.folder / Path(suggested_path).name), ""
+        def choose_location(_parent, _title, suggested_path, _filter, *, suffix):
+            return str(self.folder / Path(suggested_path).name)
 
         with (
             patch.object(QDateTime, "currentDateTime", return_value=now),
             patch.object(QDialog, "exec", fill_name),
-            patch.object(QFileDialog, "getSaveFileName", side_effect=choose_location),
+            patch("metrology_app.file_dialogs.choose_save_file", side_effect=choose_location),
         ):
             saved = self.match.save_wkb()
 
@@ -315,7 +315,7 @@ class StorageV2Tests(unittest.TestCase):
                                     "Project A_M2_FAB1_v1.2_1407.mwkb", expected])
         self.assertEqual(saved, self.folder / expected)
         self.assertEqual(load_workspace(saved).workspace_type, "match_workbook")
-        with patch.object(QDialog, "exec") as naming, patch.object(QFileDialog, "getSaveFileName") as location:
+        with patch.object(QDialog, "exec") as naming, patch("metrology_app.file_dialogs.choose_save_file") as location:
             self.assertEqual(self.match.save_wkb(), saved)
         naming.assert_not_called()
         location.assert_not_called()
@@ -336,7 +336,7 @@ class StorageV2Tests(unittest.TestCase):
         with (
             patch.object(QDateTime, "currentDateTime", return_value=next_now),
             patch.object(QDialog, "exec", reuse_name),
-            patch.object(QFileDialog, "getSaveFileName", side_effect=choose_location),
+            patch("metrology_app.file_dialogs.choose_save_file", side_effect=choose_location),
         ):
             renamed = self.match.save_wkb_dialog()
         self.assertEqual(renamed, self.folder / "Project A_M2_FAB1_v2_1_20261123_1035.mwkb")
@@ -345,7 +345,7 @@ class StorageV2Tests(unittest.TestCase):
     def test_cancel_match_filename_leaves_workbook_unsaved(self):
         with (
             patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected) as naming,
-            patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as location,
+            patch("metrology_app.file_dialogs.choose_save_file", return_value="") as location,
         ):
             self.assertIsNone(self.match.save_wkb())
         naming.assert_called_once()
@@ -364,7 +364,7 @@ class StorageV2Tests(unittest.TestCase):
             return dialog.result()
 
         with patch.object(QDialog, "exec", accept_name), \
-                patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")), \
+                patch("metrology_app.file_dialogs.choose_save_file", return_value=str(target)), \
                 patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm, \
                 patch.object(QMessageBox, "warning") as warning:
             self.assertIsNone(self.match.save_wkb_dialog())

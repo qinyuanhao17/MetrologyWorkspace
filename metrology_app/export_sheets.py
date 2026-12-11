@@ -2,6 +2,14 @@
 from openpyxl.formula import Tokenizer
 
 
+def _card_order(title):
+    if title.endswith('(WO Card)'):
+        return 0
+    if title.endswith('(W Card)'):
+        return 1
+    return 2
+
+
 def export_sheet_names(snapshot, *, matching):
     """Plan the writer's visible names without rendering charts or writing cells."""
     return list(export_sheet_contents(snapshot, matching=matching))
@@ -12,12 +20,16 @@ def export_sheet_contents(snapshot, *, matching):
     from .excel_export import (
         group_show_wafer_sheet_title, sheet_title, stage_suffix)
     sheets, used = {}, set()
+    grr_parameters = []
     def add(title, suffix='', kind='data', source=None):
         sheets[sheet_title(title, used, suffix)] = kind, source
     def report_names(report, prefix=''):
         suffix = report['suffix']
         if report.get('kind') == 'dynamic' or any(name.startswith('Pivot ') for name in report['frames']):
             add(prefix + 'Dynamic', suffix, 'dynamic', report)
+            request = report.get('grr_request')
+            if request is not None:
+                grr_parameters.extend((name, suffix, None) for name, _ in request.parameters)
         elif 'fullmap_parameters' in report:
             add(prefix + 'FullMap', suffix, 'fullmap', (
                 report['frames']['Data'], report['fullmap_parameters'], report.get('plot_labels'),
@@ -32,9 +44,13 @@ def export_sheet_contents(snapshot, *, matching):
                 add(prefix + name, suffix, 'plots', plots)
             for picture in report['pictures']:
                 add(prefix + picture[0], suffix, 'pictures', ([picture], report.get('picture_shapes')))
+    def with_grr_sheets():
+        from .dynamic_grr import parameter_sheets
+        sheets.update((name, ('data', None)) for name, _ in parameter_sheets(grr_parameters, sheets))
+        return {name: sheets[name] for name in sorted(sheets, key=_card_order)}
     if not matching:
         report_names(snapshot)
-        return sheets
+        return with_grr_sheets()
     from .wafer_statistics_export import SHEET_TITLE, statistics_index
     reports = snapshot.get('reports', ())
     scopes = set()
@@ -79,7 +95,7 @@ def export_sheet_contents(snapshot, *, matching):
     for prefix, report in reports:
         if report.get('scope') not in scopes:
             report_names(report, prefix)
-    return sheets
+    return with_grr_sheets()
 
 
 def _references(expression, available):
@@ -94,7 +110,16 @@ def _references(expression, available):
 
 def select_export_sheets(book, selected):
     """Drop unused outputs; keep required formula sources hidden and editable."""
+    from .dynamic_grr import prepare_excel_reports
+    prepare_excel_reports(book)
+    active = book.active
+    for position, name in enumerate(sorted(book.sheetnames, key=_card_order)):
+        offset = position - book.index(book[name])
+        if offset:
+            book.move_sheet(name, offset=offset)
     if selected is None:
+        if active is not None:
+            book.active = active
         return
     selected = set(selected)
     available = set(book.sheetnames)

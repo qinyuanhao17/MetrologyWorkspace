@@ -14,6 +14,21 @@ Feature: Build a card matching workbook
     When the engineer drags the divider left
     Then the Wafers panel opens again
 
+  # Automation: MatchingWindowTests.test_draw_correlation_from_two_nonadjacent_raw_columns
+  # and MatchingWindowTests.test_draw_correlation_from_reference_cell_range
+  Scenario: Compare two parameters directly from the Workbook table
+    Given the engineer selects two parameter columns in Raw Data or Reference
+    When the engineer draws their correlation
+    Then a plot opens with the left parameter on X and the right parameter on Y
+    And the fit uses only selected rows with numeric values for both parameters
+
+  # Automation: WorkspaceGroupParityTests.test_match_workbook_remembers_input_locks_and_protects_clipboard_paste
+  Scenario: Protect input metadata when replacing Match Workbook measurements
+    Given the engineer locks X in Reference and Wafer ID in Preview Raw Data
+    When the engineer pastes replacement tables with the same row counts
+    Then the locked values stay in their original cells and the measurements update
+    And reopening the workbook restores the locks for Reference, Preview Raw and Final Raw independently
+
   Rule: Reference defines the parameters that can be matched
 
     Scenario: Review row order and select active Raw measurement sets

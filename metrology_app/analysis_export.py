@@ -14,7 +14,7 @@ from openpyxl.chart import BarChart, Reference, ScatterChart, Series
 from openpyxl.chart.marker import Marker
 from openpyxl.drawing.image import Image
 
-from .excel_export import (PLOT_COLORS, _value, _write_frame, chart_limits, plot_legend,
+from .excel_export import (PLOT_COLORS, _match_chart_margins, _value, _write_frame, chart_limits, plot_legend,
     plot_axis_limits, save_atomic, set_export_font, sheet_title, stage_suffix,
     style_native_series, style_plot_axis, style_workbook, sequence_layout,
     PANEL_HEIGHT_CM, MATCH_WIDTH_CM, TREND_WIDTH_CM, DYNAMIC_WIDTH_CM)
@@ -75,7 +75,14 @@ def capture_window(window, *, image_dpi=None):
         if page.ready:
             report["plots"].extend(page.export_plot_data())
     elif window.workspace_type == "dynamic":
+        from . import dynamic_grr
         page = window.dynamic_page
+        template = dynamic_grr.cached_template_path()
+        if template.is_file():
+            valid, _errors = page._grr_measurements()
+            if valid:
+                report['grr_request'] = dynamic_grr.request(valid.items(), template)
+                report['grr_axes'] = page._grr_axes
         report['pivot_sources'] = {}
         for parameter, model in page.parameter_models.items():
             pivot = model.frame.copy(deep=True)
@@ -229,7 +236,7 @@ def plot_figure(plot):
         values_by_axis.setdefault(target, []).extend(data["Y"].to_numpy(float))
         if plot.get("kind") == "bar":
             count = len(plot['series'])
-            target.bar(np.arange(len(data)) + (index - (count - 1) / 2) * .8 / count,
+            target.bar(np.arange(len(data)) + (index - (count - 1) / 2) * plot.get('bar_step', .8 / count),
                        data["Y"], label=series["name"], color=color, width=plot.get('bar_width', .8 / count))
             target.set_xticks(np.arange(len(data)), data["X"].astype(str))
             if y_limits is None:
@@ -265,6 +272,8 @@ def plot_figure(plot):
     elif 'x_ticks' in plot:
         ticks = plot['x_ticks']
         axis.set_xticks(ticks, plot.get('x_tick_labels', [str(tick) for tick in ticks]), fontsize=10)
+    if 'x_limits' in plot:
+        axis.set_xlim(plot['x_limits'])
     lines, labels = [], []
     for target in (axis, *second_axes.values()):
         handles, names = target.get_legend_handles_labels()
@@ -288,7 +297,10 @@ def plot_figure(plot):
     right_margin = .7 + .9 * len(second_axes)
     if custom_width:
         right_margin = min(right_margin, width / 2)
-    figure.subplots_adjust(left=2.0 / width, right=1 - right_margin / width,
+    left_margin = 2.0
+    if plot.get('align_match_frame'):
+        left_margin, right_margin = _match_chart_margins(width)
+    figure.subplots_adjust(left=left_margin / width, right=1 - right_margin / width,
                            bottom=bottom / height,
                            top=min(.79, 1 - (1.1 + .5 * legend_rows) / height) if not plot.get("notes") else .70)
     if sequence is not None and (plot.get('dies') or plot.get('show_all_x_ticks')):
@@ -442,7 +454,7 @@ def append_report(book, used, report, *, native=True, images=None, prefix="", tr
 
 def write_dynamic_report(sheet, report, *, native=True, images=None):
     """One Dynamic view: literal sources, vertical pivots, local charts and summary."""
-    from openpyxl.utils import get_column_letter
+    from openpyxl.utils import get_column_letter, quote_sheetname
     from openpyxl.styles import Font, Alignment
     from openpyxl.chart.series import SeriesLabel
     from .excel_export import _next_plot_column, EXPORT_FONT
@@ -463,6 +475,9 @@ def write_dynamic_report(sheet, report, *, native=True, images=None):
     plot_column = table_column + table_width + 1
     summary_column = _next_plot_column(sheet, plot_column, DYNAMIC_WIDTH_CM * 96 / 2.54)
     row, sigma_cells, dies = 1, {}, []
+    grr_request = report.get('grr_request')
+    grr_parameters = {parameter for parameter, _ in grr_request.parameters} if grr_request is not None else set()
+    grr_references = []
     for parameter, pivot in pivots:
         source_cells = report.get('pivot_sources', {}).get(parameter, {})
         literal(row, table_column, parameter).font = Font(name=EXPORT_FONT, size=14, bold=True)
@@ -481,11 +496,19 @@ def write_dynamic_report(sheet, report, *, native=True, images=None):
                     if source_cell is not None:
                         source_row, source_column = source_cell
                         source = f'{get_column_letter(source_column + 1)}{source_row + 1}'
-                        value = f'=IF({source}="","",IFERROR({source}*1,""))'
+                        # Text conversion keeps a cleared source from becoming a numeric zero.
+                        value = f'=IFERROR(VALUE({source}&""),"")'
                 if column == table_column:
                     literal(offset, column, value)
                 else:
                     sheet.cell(offset, column, _value(value))
+        if parameter in grr_parameters:
+            cycles, grr_dies = report['grr_axes']
+            cycle_positions = {cycle: row + 2 + offset for offset, cycle in enumerate(pivot.iloc[:, 0])}
+            columns = [get_column_letter(table_column + pivot.columns.get_loc(die)) for die in grr_dies]
+            name = quote_sheetname(sheet.title)
+            grr_references.append((parameter, [[f'={name}!{column}{cycle_positions[cycle]}' for column in columns]
+                                                for cycle in cycles]))
         sigma_index = next((index for index, value in enumerate(pivot.iloc[:, 0])
                             if str(value) == '3 Sigma'), None)
         if sigma_index is not None:
@@ -515,6 +538,8 @@ def write_dynamic_report(sheet, report, *, native=True, images=None):
                 embed_plot(sheet, plot, f'{get_column_letter(plot_column)}{row}',
                            sheet.title + ' ' + plot['title'], images)
         row += max(len(pivot) + 4, 26)
+    if grr_references:
+        sheet._grr_inputs = grr_request, report['suffix'], grr_references
     summary_row = 1
     summary_chart_column = summary_column + len(pivots) + 2
     for offset, name in enumerate(['Die Seq', *(parameter for parameter, _ in pivots)], summary_column):
@@ -570,5 +595,7 @@ def write_window(window, path, *, native=True, images=None):
     with rendering_session(book, native=native):
         book.remove(book.active)
         append_report(book, set(), report, native=native, images=images)
+        from .export_sheets import select_export_sheets
+        select_export_sheets(book, None)
         style_workbook(book)
         return save_atomic(book, Path(path).with_suffix(".xlsx"))

@@ -40,6 +40,13 @@ Feature: Read literal plotted values and reopen workspaces safely
     And Wafer separators are thin grey lines behind the measurements
     And Group separators remain thick black lines
 
+  # Automation: RequestedPlotControlsTests.test_tem_trend_hover_picks_the_nearest_visible_source_on_either_axis
+  Scenario: Read one measurement where TEM and Raw Data markers nearly overlap
+    Given TEM and Raw Data markers are close together on a Trend chart
+    When the analyst hovers over the TEM marker
+    Then the tooltip shows the TEM observation nearest the pointer
+    And marker distance is measured on screen when each source has its own Y axis
+
   # Automation: WaferStatisticsTests.test_draws_wafer_mean_then_sigma_in_a_fixed_two_column_grid
   Scenario: Keep Wafer Mean and Sigma bars readable while widening a plot
     Given Wafer Mean and Wafer Sigma bars are drawn

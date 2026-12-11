@@ -308,8 +308,9 @@ class MainWindow(QMainWindow):
 
     def export_excel_dialog(self):
         from .export_job import default_export_path, start_export
+        from .file_dialogs import choose_save_file
         default = default_export_path(self, 'analysis.xlsx')
-        path, _ = QFileDialog.getSaveFileName(self, "Export Excel", default, "Excel Workbook (*.xlsx)")
+        path = choose_save_file(self, "Export Excel", default, "Excel Workbook (*.xlsx)", suffix=".xlsx")
         if path:
             try:
                 from .analysis_export import capture_window
@@ -319,8 +320,9 @@ class MainWindow(QMainWindow):
 
     def export_matplotlib_dialog(self):
         from .export_job import default_export_path, start_export
+        from .file_dialogs import choose_save_file
         default = default_export_path(self, 'analysis-matplotlib.xlsx')
-        path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)")
+        path = choose_save_file(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)", suffix=".xlsx")
         if path:
             try:
                 from .analysis_export import capture_window

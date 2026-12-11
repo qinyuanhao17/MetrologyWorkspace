@@ -501,7 +501,7 @@ def _tight_span_widths(counts, labels, measure):
     return np.maximum(minimums, base * counts)
 
 
-def sequence_export_layout(data, *, mode, captions=(), width_cm=None):
+def sequence_export_layout(data, *, mode, captions=(), width_cm=None, minimum_width_cm=0.):
     """Tight Group/Wafer export geometry, with no artificial maximum width.
 
     Group mode handles mixed Show wafer choices independently: hidden-wafer
@@ -623,7 +623,7 @@ def sequence_export_layout(data, *, mode, captions=(), width_cm=None):
             mapped[field] = display
         remapped.append(mapped)
     if width_cm is None:
-        width_cm = (total_width + 110) * 2.54 / 96
+        width_cm = max(minimum_width_cm, (total_width + 110) * 2.54 / 96)
     plot_pixels = max(1., width_cm * 96 / 2.54 - 110)
     # Sample inside each Group/Wafer span instead of stepping through the
     # concatenated rows. A global step skips whole wafers and produces labels
@@ -821,9 +821,9 @@ def _numeric_reference(source):
 
 
 def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
-                           scope, stage, *, native=True, images=None, show_percent=False, reference_label="REF", original=None, wafer_only=False, axis_mode=None, panel_widths=None, trend_width_cm=None,
+                           scope, stage, *, original_layout, native=True, images=None, show_percent=False, reference_label="REF", original=None, wafer_only=False, axis_mode=None, trend_width_cm=None,
                            start_column=1, chart_row=None, chart_column=None,
-                           chart_index=0, chart_top_cm=None):
+                           chart_index=0, chart_top_cm=None, match_width_cm=MATCH_WIDTH_CM):
     """Write a visible, self-contained measurement and regression block."""
     _checkpoint(worksheet.parent, f'{stage}: {scope} — {parameter}')
     reference = data["Reference"].to_numpy(float)
@@ -846,10 +846,11 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                   (["Group"] if "Group label" in data else []) + ["Wafer", "Die Seq"])
     first_row = row + 3
     if axis_mode == 'die':
-        layout = original_trend_layout(data, panel_widths=panel_widths, width_cm=trend_width_cm)
+        layout = dict(original_layout)
     else:
         captions = parameter_footer(None, first_row, data, {}, axis_mode)
-        layout = sequence_export_layout(data, mode=axis_mode, captions=captions, width_cm=trend_width_cm)
+        layout = sequence_export_layout(data, mode=axis_mode, captions=captions, width_cm=trend_width_cm,
+                                        minimum_width_cm=original_layout['native_width' if native else 'width'])
         layout['mode'] = axis_mode
     limits = native_match_x_limits(count, layout['native_width']) if native and count else None
     dense = limits is not None and limits != (.5, count + .5)
@@ -961,22 +962,23 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                            value=f'={slope_cell}*{numeric_cell}+{intercept_cell}')
         evaluated_cell = numeric_cell if final else f"{get_column_letter(columns['PMISH+Card'])}{target}"
         ref_cell = f"{get_column_letter(columns[reference_label])}{target}"
-        reference_value = _value(reference[index]) if np.isfinite(reference[index]) else '=""'
+        reference_value = _value(reference[index])
         if original is worksheet:
             if not hasattr(original, '_reference_cells'):
                 original._reference_cells = {}
             original._reference_cells[parameter, int(source_rows[index])] = f'${get_column_letter(columns[reference_label])}${target}'
-        elif original is not None:
+        elif original is not None and reference_value is not None:
             source = getattr(original, '_reference_cells', {}).get((parameter, int(source_rows[index])))
             if source is not None:
                 source = f'{quote_sheetname(original.title)}!{source}'
                 reference_value = f'={source}'
         worksheet.cell(row=target, column=columns[reference_label], value=reference_value)
-        worksheet.cell(row=target, column=columns["Bias"],
-                       value=f'={evaluated_cell}-{ref_cell}')
-        bias_cell = f"{get_column_letter(columns['Bias'])}{target}"
-        worksheet.cell(row=target, column=columns["Bias %"],
-                       value=f'={bias_cell}/{ref_cell}*100')
+        if reference_value is not None:
+            worksheet.cell(row=target, column=columns["Bias"],
+                           value=f'={evaluated_cell}-{ref_cell}')
+            bias_cell = f"{get_column_letter(columns['Bias'])}{target}"
+            worksheet.cell(row=target, column=columns["Bias %"],
+                           value=f'={bias_cell}/{ref_cell}*100')
         for column in measure_columns:
             worksheet.cell(row=target, column=column)._style = copy(value_style)
     # Merge only the derived presentation column. A hidden Lot/PAD caption must
@@ -1030,7 +1032,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                     reference_label=reference_label, unit="" if mapping is None else mapping.effective_unit,
                     columns=columns, final=final, die_labels=identity_values['Die Seq'],
                     layouts=layouts, anchor_column=chart_column,
-                    chart_left_cm=chart_left, chart_top_cm=chart_top,
+                    chart_left_cm=chart_left, chart_top_cm=chart_top, match_width_cm=match_width_cm,
                     page_label="",
                     bias_limit=None if mapping is None or mapping.bias_limit is None
                     else float(mapping.bias_limit),
@@ -1052,7 +1054,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                 position = (chart_left, chart_top)
             else:
                 position = (
-                    chart_left + MATCH_WIDTH_CM
+                    chart_left + match_width_cm
                     + CHART_HORIZONTAL_GAP_CM,
                     chart_top + right_row * (
                         PANEL_HEIGHT_CM + CHART_VERTICAL_GAP_CM))
@@ -1065,21 +1067,21 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                 bias_limit=None if mapping is None or mapping.bias_limit is None
                 else float(mapping.bias_limit),
                 show_bias_limit=bool(mapping is not None and mapping.show_bias_limit),
-                position_cm=position)
+                position_cm=position, match_width_cm=match_width_cm)
     return start_column + len(headers) + 1
 
 
 def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_percent=False,
                 raw, reference, evaluated, equation, reference_label, unit, columns,
                 final, layouts, die_labels, anchor_column=None, chart_left_cm=None, chart_top_cm=None,
-                bias_limit=None, show_bias_limit=False, page_label=""):
+                bias_limit=None, show_bias_limit=False, page_label="", match_width_cm=MATCH_WIDTH_CM):
     anchor = len(columns) + 2 if anchor_column is None else anchor_column
     left_cm = (_column_left_cm(worksheet, anchor)
                if chart_left_cm is None else chart_left_cm)
     top_cm = _row_top_cm(worksheet, row) if chart_top_cm is None else chart_top_cm
 
     right_left_cm = (
-        left_cm + MATCH_WIDTH_CM + CHART_HORIZONTAL_GAP_CM)
+        left_cm + match_width_cm + CHART_HORIZONTAL_GAP_CM)
     right_row = 0
 
     def add(chart, left, top):
@@ -1091,7 +1093,7 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
     match.title = f"{parameter} ({page_label})" if page_label else parameter
     match.x_axis.title = "PMISH"
     match.y_axis.title = reference_label
-    match.height, match.width = PANEL_HEIGHT_CM, MATCH_WIDTH_CM
+    match.height, match.width = PANEL_HEIGHT_CM, match_width_cm
     match.legend = None
     match.x_axis.delete = False
     match.y_axis.delete = False
@@ -1273,11 +1275,13 @@ def original_trend_layout(data, *, panel_widths=None, width_cm=None):
     return layout
 
 
-def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, images=None, plot_labels=None, raw=None, trend_width_cm=None, bias_percent=None):
+def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, images=None, plot_labels=None, raw=None,
+                           trend_width_cm=None, bias_percent=None, match_width_cm=None):
     """Original measurements and plots together, plus Wafer and Group views."""
     stage = result.result_mode.title()
     suffix = stage_suffix(stage)
     show_percent = 'percent' in workbook.bias_views if bias_percent is None else bias_percent
+    match_width_cm = MATCH_WIDTH_CM if match_width_cm is None else match_width_cm
     original = book.create_sheet(sheet_title("Match Original", used_titles, suffix))
     _fill_title(original)
     original_raw = (raw if raw is not None else result.group_plan.raw).reset_index(drop=True)
@@ -1297,7 +1301,7 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
     trend_width = (trend_width_cm if trend_width_cm is not None else
                    max((widths[0] for widths in shared_widths.values()), default=TREND_WIDTH_CM))
     chart_pixels = (
-        MATCH_WIDTH_CM + CHART_HORIZONTAL_GAP_CM + trend_width
+        match_width_cm + CHART_HORIZONTAL_GAP_CM + trend_width
     ) * 96 / 2.54
     source_column = max(first_aux_column, _next_plot_column(original, 1, chart_pixels + 120))
     original._source_start_column = source_column
@@ -1308,16 +1312,20 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
     # Charts intentionally overlay the editable tables, opening at row five.
     chart_start = 5
     original.freeze_panes = 'A4'
+    original_layouts = {}
     for index, parameter in enumerate(result.parameter_names):
         mapping = next((item for item in workbook.mappings if item.name == parameter), None)
+        data = _parameter_data(result, parameter, labels=plot_labels, order='original')
+        original_layouts[parameter] = original_trend_layout(
+            data, panel_widths=shared_widths.get(parameter), width_cm=trend_width_cm)
         column = _write_parameter_block(
-            sheet, row, parameter, mapping, _parameter_data(result, parameter, labels=plot_labels, order='original'),
+            sheet, row, parameter, mapping, data,
             result.card(parameter), "All", stage, native=native, images=images,
             show_percent=show_percent, reference_label=workbook.match_type, original=original,
-            axis_mode='die', panel_widths=shared_widths.get(parameter), trend_width_cm=trend_width_cm,
+            axis_mode='die', original_layout=original_layouts[parameter], trend_width_cm=trend_width_cm,
             start_column=column,
             chart_row=chart_start, chart_index=index,
-            chart_column=1)
+            chart_column=1, match_width_cm=match_width_cm)
     if result.group_plan.enabled:
         group_views = [('Group', False)]
         if result.group_plan.group_keys:
@@ -1341,10 +1349,11 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
                     view_scope, stage, native=native, images=images,
                     show_percent=show_percent,
                     reference_label=workbook.match_type,
-                    original=original, axis_mode='group', trend_width_cm=trend_width_cm,
+                    original=original, axis_mode='group', original_layout=original_layouts[parameter],
+                    trend_width_cm=trend_width_cm,
                     start_column=column,
                     chart_row=chart_start, chart_index=index,
-                    chart_column=1)
+                    chart_column=1, match_width_cm=match_width_cm)
     wafer = book.create_sheet(sheet_title("Match Wafer", used_titles, suffix))
     _fill_title(wafer)
     row = 1
@@ -1358,10 +1367,11 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
             wafer, row, parameter, mapping, wafer_data[parameter],
             result.card(parameter), "Wafer", stage, native=native, images=images,
             show_percent=show_percent, reference_label=workbook.match_type,
-            original=original, wafer_only=True, axis_mode='wafer', trend_width_cm=trend_width_cm,
+            original=original, wafer_only=True, axis_mode='wafer', original_layout=original_layouts[parameter],
+            trend_width_cm=trend_width_cm,
             start_column=column,
             chart_row=chart_start, chart_index=index,
-            chart_column=1)
+            chart_column=1, match_width_cm=match_width_cm)
     plan = result.group_plan
     if not plan.enabled:
         return original
@@ -1390,10 +1400,11 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
                 card if card is not None else result.card(parameter),
                 label, stage,
                 native=native, images=images, show_percent=show_percent,
-                reference_label=workbook.match_type, original=original, axis_mode='group', trend_width_cm=trend_width_cm,
+                reference_label=workbook.match_type, original=original, axis_mode='group',
+                original_layout=original_layouts[parameter], trend_width_cm=trend_width_cm,
                 start_column=column,
                 chart_row=chart_start, chart_index=index,
-                chart_column=1)
+                chart_column=1, match_width_cm=match_width_cm)
     return original
 
 
@@ -1438,7 +1449,8 @@ def wafer_source_ranges(original, parameter, rows):
             positions[parameter] = column, 2
         column, start = positions[parameter]
         for row, (ref, raw) in enumerate(sources, start):
-            original.cell(row, column, f'={ref}')
+            if original[ref].value is not None:
+                original.cell(row, column, f'={ref}')
             original.cell(row, column + 1, f'={raw}')
         end = start + len(sources) - 1
         letters = [get_column_letter(column + offset) for offset in (0, 1)]
@@ -1609,7 +1621,9 @@ def write_all_trend_sheet(book, used_titles, result, workbook, *, native=True, i
     return sheet
 
 
-def write_workbook(path, *, reference, stages, native=True, images=None, reports=(), extra_frames=(), plot_labels=None, fullmap_parameters=(), cancelled=lambda: False, progress=None, selected_sheets=None, trend_width_cm=None, bias_percent=None, wafer_statistics_options=None):
+def write_workbook(path, *, reference, stages, native=True, images=None, reports=(), extra_frames=(), plot_labels=None,
+                   fullmap_parameters=(), cancelled=lambda: False, progress=None, selected_sheets=None,
+                   trend_width_cm=None, bias_percent=None, wafer_statistics_options=None, match_width_cm=None):
     """Write the workbook export: data sheets plus native-chart Match sheets."""
     book = Workbook()
     from .export_rendering import rendering_session
@@ -1618,10 +1632,12 @@ def write_workbook(path, *, reference, stages, native=True, images=None, reports
             images=images, reports=reports, extra_frames=extra_frames, plot_labels=plot_labels,
             fullmap_parameters=fullmap_parameters, cancelled=cancelled, progress=progress,
             selected_sheets=selected_sheets, trend_width_cm=trend_width_cm, bias_percent=bias_percent,
-            wafer_statistics_options=wafer_statistics_options or {})
+            wafer_statistics_options=wafer_statistics_options or {}, match_width_cm=match_width_cm)
 
 
-def _write_workbook(book, path, *, reference, stages, native, images, reports, extra_frames, plot_labels, fullmap_parameters, cancelled, progress, selected_sheets, trend_width_cm, bias_percent, wafer_statistics_options):
+def _write_workbook(book, path, *, reference, stages, native, images, reports, extra_frames, plot_labels, fullmap_parameters,
+                    cancelled, progress, selected_sheets, trend_width_cm, bias_percent, wafer_statistics_options,
+                    match_width_cm):
     from .wafer_statistics_export import SHEET_TITLE, statistics_index, write_statistics_sheet
 
     book._export_cancelled = cancelled
@@ -1640,7 +1656,8 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
             raise InterruptedError("Export cancelled")
         suffix = stage_suffix(workbook.result_mode)
         original = write_parameter_sheets(book, used, result, workbook, native=native, images=images,
-                                          plot_labels=plot_labels, raw=raw, trend_width_cm=trend_width_cm, bias_percent=bias_percent)
+                                          plot_labels=plot_labels, raw=raw, trend_width_cm=trend_width_cm,
+                                          bias_percent=bias_percent, match_width_cm=match_width_cm)
         index = statistics_index(result)
         if index and str(workbook.match_type).upper() in {"NOVA", "KLA"}:
             write_rsq_sheet(book, used, result, original, index, native=native, images=images)
@@ -1716,7 +1733,6 @@ def style_workbook(book):
         book._fonts[index] = font
     for sheet in book:
         for chart in [child for root in sheet._charts for child in root._charts]:
-            count = _chart_point_count(chart)
             if isinstance(chart, LineChart):
                 chart.marker = True
             chart.style = 2
@@ -1766,7 +1782,8 @@ def style_workbook(book):
                                     for point in levels[0].pt:
                                         if point.idx not in selected:
                                             point.v = ''
-                chart.x_axis.tickLblSkip = chart.x_axis.tickLblSkip or max(1, int(np.ceil(count / 18)))
+                if not chart.x_axis.tickLblSkip:
+                    chart.x_axis.tickLblSkip = max(1, int(np.ceil(_chart_point_count(chart) / 18)))
                 chart.x_axis.tickMarkSkip = chart.x_axis.tickLblSkip
             if getattr(chart, '_identity_captions', None) or getattr(chart, '_identity_axis_ticks', None):
                 from openpyxl.chart.layout import Layout, ManualLayout
@@ -2017,6 +2034,12 @@ def save_atomic(book, path, *, cancelled=lambda: False):
         _checkpoint(book, 'Finalizing XLSX file…')
         from .native_chart_labels import write_identity_drawings
         write_identity_drawings(book, temporary, lambda: _checkpoint(book))
+        grr_reports = [(sheet.title, *sheet._grr_export) for sheet in book
+                       if sheet.sheet_state == 'visible' and hasattr(sheet, '_grr_export')]
+        if grr_reports:
+            _checkpoint(book, 'Adding linked GRR worksheets…')
+            from .dynamic_grr import append_excel_reports
+            append_excel_reports(temporary, grr_reports)
         if cancelled():
             raise InterruptedError("Export cancelled")
         os.replace(temporary, target)
@@ -2045,11 +2068,11 @@ def percent_bias(bias, reference):
 
 def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", reference_label="REF", unit="",
                      sequence=None, bias_limit=None, show_bias_limit=False,
-                     page_label=""):
+                     page_label="", match_width_cm=MATCH_WIDTH_CM):
     """Matplotlib report from the same software values used in the Excel areas."""
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
-    width = MATCH_WIDTH_CM if panel == "Match" else TREND_WIDTH_CM if sequence is None else sequence["width"]
+    width = match_width_cm if panel == "Match" else TREND_WIDTH_CM if sequence is None else sequence["width"]
     left_cm, right_cm = _match_chart_margins(width)
     figure = Figure(figsize=(width / 2.54, PANEL_HEIGHT_CM / 2.54), facecolor="white")
     FigureCanvasAgg(figure)

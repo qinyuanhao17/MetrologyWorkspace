@@ -100,13 +100,16 @@ class ExcelExportTests(unittest.TestCase):
                                  ["1.000", "2.000", "3.000", "4.000"])
                 self.assertNotIn('CD Reference (NOVA)', columns)
                 self.assertEqual([original.cell(row, 5).value for row in range(4, 8)],
-                                 [3., '=""', 7., '=""'])
+                                 [3., None, 7., None])
+                for row in (5, 7):
+                    self.assertIsNone(original.cell(row, 6).value)
+                    self.assertIsNone(original.cell(row, 7).value)
             finally:
                 book.close()
 
     def setUp(self):
         chooser = patch('metrology_app.export_job.choose_export_sheets',
-                        side_effect=lambda owner, names, **options: (names, None, options.get('bias_percent'), None))
+                        side_effect=lambda owner, names, **options: (names, None, options.get('bias_percent'), None, None))
         chooser.start()
         self.addCleanup(chooser.stop)
         self.window = MatchingWindow()
@@ -351,7 +354,6 @@ class ExcelExportTests(unittest.TestCase):
             pd.testing.assert_frame_equal(before.frames[name], after.frames[name])
 
     def test_matplotlib_menu_exports_one_workbook_without_png_sidecars(self):
-        from PyQt6.QtWidgets import QFileDialog
         from PyQt6.QtTest import QTest
         import time
         reference, raw = self.frames()
@@ -361,7 +363,7 @@ class ExcelExportTests(unittest.TestCase):
         self.window.run_analysis()
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "plots.xlsx"
-            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+            with patch("metrology_app.file_dialogs.choose_save_file", return_value=str(target)):
                 self.window.images_action.trigger()
             deadline = time.monotonic() + 30
             while not self.window.images_action.isEnabled() and time.monotonic() < deadline:
@@ -501,7 +503,8 @@ class ExcelExportTests(unittest.TestCase):
 
                 target = Path(folder) / 'radius-300.xlsx'
                 with patch.object(ExportJob, 'start', start_with_observation), \
-                        patch('metrology_app.export_job.choose_export_sheets', return_value=(['Radius'], None, None, 300)), \
+                        patch('metrology_app.export_job.choose_export_sheets',
+                              return_value=(['Radius'], None, None, 300, None)), \
                         patch('metrology_app.export_job.show_export_complete') as complete:
                     start_export(window, target, lambda **options: capture_window(window, **options))
                     deadline = monotonic() + 10
@@ -586,7 +589,7 @@ class ExcelExportTests(unittest.TestCase):
             source_range = points.xVal.numRef.f.split('!', 1)[1]
             self.assertEqual([cell.row for (cell,) in match[source_range]], [4, 5, 6])
             self.assertEqual(points.yVal.numRef.f, "'Match Original (WO Card)'!$E$4:$E$6")
-            self.assertEqual(match['E6'].value, '=""')
+            self.assertIsNone(match['E6'].value)
 
     def test_native_trend_keeps_different_secondary_units_in_separate_charts(self):
         window = CorrelationWindow()
@@ -650,7 +653,7 @@ class ExcelExportTests(unittest.TestCase):
 
     def test_excel_menu_exports_in_background_and_reports_completion(self):
         from PyQt6.QtGui import QDesktopServices
-        from PyQt6.QtWidgets import QDialog, QFileDialog, QLabel, QLineEdit, QPushButton
+        from PyQt6.QtWidgets import QDialog, QLabel, QLineEdit, QPushButton
         from PyQt6.QtTest import QTest
         import time
         reference, raw = self.frames()
@@ -661,7 +664,7 @@ class ExcelExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.window.document.path = Path(folder) / 'Wafer results.mwkb'
             target = Path(folder) / 'Wafer results.xlsx'
-            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")) as save_dialog:
+            with patch("metrology_app.file_dialogs.choose_save_file", return_value=str(target)) as save_dialog:
                 self.window.export_action.trigger()
             self.assertEqual(save_dialog.call_args.args[2], str(target))
             self.assertFalse(self.window.export_action.isEnabled())
@@ -696,7 +699,6 @@ class ExcelExportTests(unittest.TestCase):
 
     def test_large_menu_export_keeps_the_gui_ticking_and_all_sources_unchanged(self):
         from PyQt6.QtCore import QTimer
-        from PyQt6.QtWidgets import QFileDialog
         from PyQt6.QtTest import QTest
         import time
         count = 3000
@@ -715,7 +717,7 @@ class ExcelExportTests(unittest.TestCase):
             target = Path(folder) / 'responsive.xlsx'
             heartbeat.start(10)
             try:
-                with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')):
+                with patch('metrology_app.file_dialogs.choose_save_file', return_value=str(target)):
                     self.window.images_action.trigger()
                 deadline = time.monotonic() + 45
                 while not self.window.images_action.isEnabled() and time.monotonic() < deadline:
@@ -733,7 +735,6 @@ class ExcelExportTests(unittest.TestCase):
             pd.testing.assert_frame_equal(before.frames[name], after.frames[name])
 
     def test_large_export_publish_failure_preserves_previous_file_and_cleans_private_output(self):
-        from PyQt6.QtWidgets import QFileDialog
         from PyQt6.QtTest import QTest
         import time
         count = 5000
@@ -748,7 +749,7 @@ class ExcelExportTests(unittest.TestCase):
             target = self.window.export_excel(Path(folder) / 'previous.xlsx')
             previous = target.read_bytes()
             with patch('os.replace', side_effect=OSError('Cannot publish this report')), \
-                    patch.object(QFileDialog, 'getSaveFileName', return_value=(str(target), '')), \
+                    patch('metrology_app.file_dialogs.choose_save_file', return_value=str(target)), \
                     patch('metrology_app.export_job.show_export_complete') as complete:
                 self.window.export_action.trigger()
                 deadline = time.monotonic() + 45
@@ -761,7 +762,7 @@ class ExcelExportTests(unittest.TestCase):
 
     def test_cancel_during_excel_write_preserves_the_previous_export(self):
         from threading import Event
-        from PyQt6.QtWidgets import QFileDialog, QProgressDialog, QPushButton
+        from PyQt6.QtWidgets import QProgressDialog, QPushButton
         from PyQt6.QtTest import QTest
         from openpyxl import Workbook
         import time
@@ -781,7 +782,8 @@ class ExcelExportTests(unittest.TestCase):
             target = Path(folder) / "existing.xlsx"
             self.window.export_excel(target)
             before = target.read_bytes()
-            with patch.object(Workbook, "save", delayed_save), patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+            with patch.object(Workbook, "save", delayed_save), \
+                    patch("metrology_app.file_dialogs.choose_save_file", return_value=str(target)):
                 try:
                     self.window.export_action.trigger()
                     deadline = time.monotonic() + 10

@@ -23,7 +23,8 @@ class PreviewPanel(QWidget):
         self.plot_data = None
         self.loaded = False
         self.layout_scale = 1.
-        self.width_cm = width_cm if chart.resizable and width_cm is not None else chart.width_hint_cm
+        self.width_override_cm = width_cm
+        self.width_cm = chart.width_hint_cm if width_cm is None else width_cm
         self._resize_to_chart()
         self.content = QVBoxLayout(self)
         self.content.setContentsMargins(0, 0, 0, 0)
@@ -48,12 +49,12 @@ class PreviewPanel(QWidget):
         if self.plot_data is not None:
             self.view.show_chart(self.plot_data, layout_scale=scale)
 
-    def load(self, width_cm):
+    def load(self):
         from .export_figure_view import ExportFigureView
 
         self.loaded = True
         try:
-            data = self.chart.render(width_cm if self.chart.resizable else None)
+            data = self.chart.render(self.width_override_cm)
             if data is None:
                 self.placeholder.setText('No data to preview for this chart.')
                 return
@@ -114,18 +115,16 @@ class SheetPreview(QGraphicsView):
         self._page = None
         self.panels = []
         self.setToolTip('Hold Ctrl and use the mouse wheel to zoom the sheet.')
-        self.width_cm = None
         self.load_timer = QTimer(self, singleShot=True, interval=20)
         self.load_timer.timeout.connect(self.load_next_visible)
         self.verticalScrollBar().valueChanged.connect(self.queue_load)
 
-    def set_charts(self, charts, width_cm, *, keep_scroll=False):
+    def set_charts(self, charts, width_cm, *, match_width_cm=None, keep_scroll=False):
         bars = self.horizontalScrollBar(), self.verticalScrollBar()
         scroll = tuple(bar.value() if keep_scroll else 0 for bar in bars)
         if not keep_scroll:
             self.resetTransform()
         self.clear()
-        self.width_cm = width_cm
         page = QWidget()
         page.setObjectName('exportSheetCanvas')
         page.setStyleSheet('#exportSheetCanvas {background: white;} QLabel {color: #334155;}')
@@ -137,7 +136,8 @@ class SheetPreview(QGraphicsView):
             layout.addWidget(QLabel('No charts to preview for this sheet.'))
         stacks = defaultdict(list)
         for chart in charts:
-            panel = PreviewPanel(chart, width_cm)
+            width = match_width_cm if chart.is_match else width_cm if chart.resizable else None
+            panel = PreviewPanel(chart, width)
             panel.vertical_wheel.connect(self._scroll_sheet)
             panel.zoom_wheel.connect(self._zoom_sheet)
             self.panels.append(panel)
@@ -242,7 +242,7 @@ class SheetPreview(QGraphicsView):
                 panel.unload()
         if pending:
             panel = min(pending, key=lambda entry: entry[0])[1]
-            panel.load(self.width_cm)
+            panel.load()
             self._layout_page()
             self.queue_load()
 
@@ -289,10 +289,27 @@ class ExportSheetDialog(QDialog):
         self.update_accept()
 
     def add_preview(self, body):
-        from .excel_export import TREND_WIDTH_CM
+        from .excel_export import MATCH_WIDTH_CM, TREND_WIDTH_CM
         panel = QVBoxLayout()
         body.addLayout(panel, 3)
         sizing = QHBoxLayout()
+        if any(chart.is_match for charts in self.charts_by_sheet.values() for chart in charts):
+            self.custom_match_width = QCheckBox('Custom Match width')
+            self.custom_match_width.setToolTip('Apply a shared scatter chart width to all Match sheets.')
+            self.match_width_cm = QSpinBox()
+            self.match_width_cm.setAccessibleName('Match scatter chart width in centimeters')
+            self.match_width_cm.setRange(8, 3000)
+            self.match_width_cm.setSuffix(' cm')
+            self.match_width_cm.setValue(MATCH_WIDTH_CM)
+            self.match_width_cm.setEnabled(False)
+            self.custom_match_width.toggled.connect(self.match_width_cm.setEnabled)
+            self.custom_match_width.toggled.connect(self.queue_preview)
+            self.match_width_cm.valueChanged.connect(self.queue_preview)
+            match_sizing = QHBoxLayout()
+            match_sizing.addWidget(self.custom_match_width)
+            match_sizing.addWidget(self.match_width_cm)
+            match_sizing.addStretch()
+            panel.addLayout(match_sizing)
         if any(chart.resizable for charts in self.charts_by_sheet.values() for chart in charts):
             self.custom_width = QCheckBox('Custom Trend / Bias width')
             self.custom_width.setToolTip('Use each chart’s Excel export width when unchecked.')
@@ -340,7 +357,13 @@ class ExportSheetDialog(QDialog):
         item = self.sheets.currentItem()
         charts = self.charts_by_sheet.get(item.text(), ()) if item else ()
         charts = [chart for chart in charts if not chart.bias_percent or self.include_bias_percent()]
-        self.sheet_preview.set_charts(charts, self.trend_width(), keep_scroll=keep_scroll)
+        self.sheet_preview.set_charts(charts, self.trend_width(), match_width_cm=self.match_width(),
+                                      keep_scroll=keep_scroll)
+
+    def match_width(self):
+        if hasattr(self, 'custom_match_width') and self.custom_match_width.isChecked():
+            return self.match_width_cm.value()
+        return None
 
     def trend_width(self):
         if hasattr(self, 'custom_width') and self.custom_width.isChecked():
@@ -367,7 +390,8 @@ def choose_export_sheets(parent, names, *, charts=None, bias_percent=None):
     try:
         if dialog.exec() == QDialog.DialogCode.Accepted:
             dpi = dialog.image_dpi.currentData() if hasattr(dialog, 'image_dpi') else None
-            return dialog.selected_sheets(), dialog.trend_width(), dialog.include_bias_percent(), dpi
+            return (dialog.selected_sheets(), dialog.trend_width(), dialog.include_bias_percent(), dpi,
+                    dialog.match_width())
         return None
     finally:
         dialog.deleteLater()

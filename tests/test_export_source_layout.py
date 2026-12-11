@@ -37,10 +37,11 @@ class ExportSourceLayoutTests(unittest.TestCase):
                 try:
                     original = book['Match Original (WO Card)']
                     self.assertFalse(any('Reference (NOVA)' in str(c.value) for c in original[1]))
-                    self.assertEqual([original.cell(r, 5).value for r in range(4, 8)], [3., '=""', 7., '=""'])
+                    self.assertEqual([original.cell(r, 5).value for r in range(4, 8)], [3., None, 7., None])
                     wafer = book['Match Wafer (WO Card)']
                     self.assertEqual(wafer['E4'].value, "='Match Original (WO Card)'!$E$4")
                     self.assertEqual(wafer['E6'].value, "='Match Original (WO Card)'!$E$6")
+                    self.assertEqual([wafer.cell(r, c).value for r in (5, 7) for c in (5, 6, 7)], [None] * 6)
                     self.assertNotIn('_Plot data', book.sheetnames)
                     if native:
                         match, trend, _bias = original._charts

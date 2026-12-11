@@ -36,7 +36,7 @@ def plot_coordinates(spec):
         if bars:
             count = len(spec['series'])
             centers = np.arange(len(data))
-            x = centers + (index - (count - 1) / 2) * .8 / count
+            x = centers + (index - (count - 1) / 2) * spec.get('bar_step', .8 / count)
             ticks = list(zip(centers, data['X'].astype(str)))
         else:
             x = data['X'].to_numpy(float)

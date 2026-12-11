@@ -1042,7 +1042,7 @@ class ExcelReportLayoutTests(unittest.TestCase):
                 self.assertGreater(panel_cells[2][1], panel_cells[1][1])
                 widths.append(panels[1].anchor.ext.cx / 360000)
                 self.assertGreater(widths[-1], 0)
-                self.assertLess(widths[-1], 25, "Small wafer sheets must stay tight")
+                self.assertEqual(panels[1].anchor.ext.cx, original_panels[1].anchor.ext.cx)
                 if native:
                     categories = panels[1].series[0].cat.multiLvlStrRef
                     self.assertEqual(categories.f,
@@ -1056,6 +1056,9 @@ class ExcelReportLayoutTests(unittest.TestCase):
             pd.testing.assert_frame_equal(before.frames[name], after.frames[name])
 
     def test_group_and_wafer_trend_widths_match_between_export_renderers(self):
+        from metrology_app.export_preview import preview_charts
+        from metrology_app.export_sheets import export_sheet_contents
+
         raw = pd.DataFrame({
             "Wafer ID": ["W1", "W2", "W2", "W3", "W3"],
             "Die Seq": [1, 1, 2, 1, 2],
@@ -1072,20 +1075,27 @@ class ExcelReportLayoutTests(unittest.TestCase):
             pd.DataFrame({"TestFlag": [0, 1, 1, 1, 1]}))
         self.window.group_controls.apply_button.click()
         widths = {}
+        snapshot = self.window.excel_export_snapshot()
+        prefixes = ('Match Original', 'Match Group', 'Match Group show Wafer', 'Match Wafer', 'Match A')
         with tempfile.TemporaryDirectory() as folder:
             for native in (True, False):
                 book = load_workbook(
                     self.window.export_excel(
                         Path(folder) / f"widths-{native}.xlsx", native=native))
-                for prefix in ("Match Group", "Match Wafer"):
-                    sheet = book[f"{prefix} (WO Card)"]
+                previews = preview_charts(export_sheet_contents(snapshot, matching=True), native=native)
+                for prefix in prefixes:
+                    title = f'{prefix} (WO Card)' if prefix != 'Match Group show Wafer' else 'Match Group show Wafer(WO Card)'
+                    sheet = book[title]
                     panels = sheet._charts if native else sheet._images
                     self.assertEqual(panels[1].anchor.ext.cx, panels[2].anchor.ext.cx)
                     widths[(prefix, native)] = panels[1].anchor.ext.cx
-        for prefix in ("Match Group", "Match Wafer"):
-            self.assertEqual(widths[(prefix, True)], widths[(prefix, False)])
-        self.assertNotEqual(widths[("Match Group", True)],
-                            widths[("Match Wafer", True)])
+                    self.assertAlmostEqual(previews[title][0].render(None)['width_cm'] * 360000,
+                                           widths[(prefix, native)], delta=1)
+                    self.assertEqual(previews[title][1].render(18.)['width_cm'], 18.)
+                book.close()
+        for prefix in prefixes:
+            self.assertEqual(widths[(prefix, True)], widths[("Match Original", True)])
+            self.assertEqual(widths[(prefix, False)], widths[("Match Original", False)])
 
     def test_fullmap_trend_uses_own_data_and_only_mapped_parameters(self):
         self.window.match_type.setCurrentText('TEM')

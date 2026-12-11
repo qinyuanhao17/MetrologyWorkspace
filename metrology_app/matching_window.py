@@ -73,7 +73,7 @@ from PyQt6.QtWidgets import (
 from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE
 from .appearance import (CORRELATION_FIT_COLOR, CORRELATION_POINT_COLOR,
                          fit_window_to_screen, help_title_label)
-from . import dynamic_grr
+from . import dynamic_grr, file_dialogs
 from .analysis_windows import LABELS as WINDOW_LABELS, scope_parts, validate_windows, window_entries, window_metadata
 from .data import inspect_table, trim_trailing_blank_rows
 from .excel_export import write_workbook
@@ -83,6 +83,7 @@ from .matching import MATCH_TYPES, MAX_ROWS, PARAMETER_UNITS, MatchWorkbook, Par
 from .match_groups import copy_group_state, group_state, row_ids, stage_rows_align, trim_match_raw_tail
 from .match_wafer_statistics_page import MatchWaferStatisticsPage
 from .measurements import compare_match_row_order
+from .metadata_locks import is_metadata_column
 from .match_group_ui import (CombinedGroupDialog, GroupControls, GroupPlotPage, ProjectedSheetModel,
                              draw_group_trend, refresh_group_wafer_labels, set_group_axes)
 from .data_selection import DataSelectionDialog
@@ -946,6 +947,21 @@ class MatchingWindow(QMainWindow):
                 document.baseline = replace(baseline, states={**baseline.states, "match": layout})
                 document.refresh_identity()
 
+    def _input_sheet_models(self):
+        return (("reference", self.reference_model), ("raw", self.raw_model),
+                ("final_match_raw", self.final_raw_model))
+
+    def _restore_input_locks(self, ui):
+        saved = ui.get("metadata_locks", {})
+        if not isinstance(saved, dict):
+            saved = {}
+        for name, model in self._input_sheet_models():
+            columns = saved.get(name)
+            if not isinstance(columns, (list, tuple)):
+                columns = ()
+            model.set_clipboard_locks(column for column in columns
+                                      if isinstance(column, str) and is_metadata_column(column))
+
     def workspace_snapshot(self, *, include_drafts=False, readonly=False, validate=True):
         """Capture document state; read-only views are for immediate GUI-thread comparison only."""
         capture = (lambda value: value) if readonly else deepcopy
@@ -995,6 +1011,10 @@ class MatchingWindow(QMainWindow):
               "statistics": [[list(key), value] for key, value in self._statistics_state.items()]}
         if self._grr_scope is not None:
             ui["grr_scope"] = self._grr_scope
+        locks = {name: sorted(model.clipboard_locks) for name, model in self._input_sheet_models()
+                 if model.clipboard_locks}
+        if locks:
+            ui["metadata_locks"] = locks
         snapshot = WorkspaceSnapshot("match_workbook", frames,
                                      {"match": state, "match_ui": ui, **capture(self._workspace_states)})
         if validate and not state["draft"]:
@@ -1184,8 +1204,7 @@ class MatchingWindow(QMainWindow):
         self._clear_plot_groups()
         self._loading_input_sheets = True
         try:
-            for name, model in (("reference", self.reference_model), ("raw", self.raw_model),
-                                ("final_match_raw", self.final_raw_model)):
+            for name, model in self._input_sheet_models():
                 frame = snapshot.frames.get(name, pd.DataFrame()).copy()
                 model.load(frame)
                 try:
@@ -1200,6 +1219,7 @@ class MatchingWindow(QMainWindow):
                     analysis_frame = pd.DataFrame()
                 setattr(self, {"reference": "reference_frame", "raw": "raw_frame",
                                "final_match_raw": "final_match_frame"}[name], analysis_frame)
+            self._restore_input_locks(snapshot.states.get("match_ui", {}))
             for name, attribute in (("preview_raw", "preview_frame"), ("final_raw", "final_frame"),
                                      ("preview_map", "preview_map_frame"), ("final_map", "final_map_frame"),
                                      ("preview_dynamic", "preview_dynamic_frame"), ("final_dynamic", "final_dynamic_frame")):
@@ -2058,12 +2078,18 @@ class MatchingWindow(QMainWindow):
         guidance = subtitle
         if isinstance(model, SheetModel):
             guidance += ("\nRow 1 = headers · Ctrl+V paste · Ctrl+Shift+V replace table"
-                         " · Ctrl+Z undo.")
+                         " · Ctrl+Z undo.\nClick a metadata lock icon or press Ctrl+L to toggle protection.")
         heading.addWidget(help_title_label(title, guidance))
         heading.addStretch()
         layout.addLayout(heading)
         if isinstance(model, SheetModel):
-            view = SheetView(model)
+            view = SheetView(model, metadata_locks=True)
+            view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            for surface in (view, view.horizontalHeader()):
+                surface.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                surface.customContextMenuRequested.connect(
+                    lambda point, target=surface: self._sheet_correlation_menu(
+                        view, target.viewport().mapToGlobal(point)))
             duplicate_banner = DuplicateHeaderBanner(model)
             layout.addWidget(duplicate_banner)
         else:
@@ -2083,6 +2109,43 @@ class MatchingWindow(QMainWindow):
         footer.addStretch()
         layout.addLayout(footer)
         return card, view, source, duplicate_banner
+
+    def _sheet_correlation_menu(self, view, position):
+        model = view.model()
+        ranges = view.selectionModel().selection()
+        columns = {column for selected in ranges for column in range(selected.left(), selected.right() + 1)}
+        if len(columns) != 2:
+            return
+        menu = QMenu(self)
+        draw = menu.addAction("Draw Correlation")
+        chosen = menu.exec(position)
+        menu.deleteLater()
+        if chosen == draw and view.model() is model and view.selectionModel().selection() == ranges:
+            ordered = sorted(columns, key=view.horizontalHeader().visualIndex)
+            self._draw_sheet_correlation(model, ranges, ordered)
+
+    def _draw_sheet_correlation(self, model, ranges, columns):
+        from .correlation_page import fit_numeric_pair, show_pair_correlation
+
+        height, _ = model.selection_extent()
+        selected_rows = np.zeros((2, height), dtype=bool)
+        for selected in ranges:
+            for index, column in enumerate(columns):
+                if selected.left() <= column <= selected.right():
+                    selected_rows[index, max(1, selected.top()):selected.bottom() + 1] = True
+        rows = np.flatnonzero(selected_rows[0] & selected_rows[1])
+        labels = [model.data(model.index(0, column)) or f"Column {column_letter(column)}"
+                  for column in columns]
+        if labels[0] == labels[1]:
+            labels = [f"{label} ({column_letter(column)})" for label, column in zip(labels, columns)]
+        data = pd.DataFrame({label: [model.data(model.index(int(row), column)) for row in rows]
+                             for label, column in zip(labels, columns)})
+        try:
+            fit = fit_numeric_pair(data, *labels)
+        except ValueError as error:
+            QMessageBox.warning(self, "Cannot draw correlation", str(error))
+            return
+        show_pair_correlation(self, fit)
 
     def _build_results_panel(self):
         panel = QFrame(objectName="panel")
@@ -2345,14 +2408,16 @@ class MatchingWindow(QMainWindow):
 
     def paste_reference(self):
         try:
-            self.set_reference_frame(clipboard_frame(QApplication.clipboard().text()), "Clipboard")
+            frame = clipboard_frame(QApplication.clipboard().text())
+            self.set_reference_frame(self.reference_model.merge_clipboard_frame(frame), "Clipboard")
         except Exception as error:
             QMessageBox.warning(self, "Reference", str(error))
 
     def paste_raw(self):
         try:
-            self.set_raw_frame(clipboard_frame(QApplication.clipboard().text()), "Clipboard",
-                               report_paste=True)
+            frame = clipboard_frame(QApplication.clipboard().text())
+            model = self.final_raw_model if self.result_mode.currentText() == "Final" else self.raw_model
+            self.set_raw_frame(model.merge_clipboard_frame(frame), "Clipboard", report_paste=True)
         except Exception as error:
             QMessageBox.warning(self, "Raw Data", str(error))
 
@@ -2863,6 +2928,13 @@ class MatchingWindow(QMainWindow):
 
     def _import_group_frames(self, reference, raw, flags):
         # One explicit column-assignment import; never infer duplicate Ref/Raw columns.
+        model = self.final_raw_model if self.result_mode.currentText() == "Final" else self.raw_model
+        try:
+            reference = self.reference_model.merge_clipboard_frame(reference)
+            raw = model.merge_clipboard_frame(raw)
+        except ValueError as error:
+            QMessageBox.warning(self, "Import combined", str(error))
+            return
         self._auto_run_pending = False
         self.set_reference_frame(reference, "Combined clipboard")
         self.set_raw_frame(raw, "Combined clipboard", report_paste=True)
@@ -6757,7 +6829,7 @@ class MatchingWindow(QMainWindow):
             from .export_job import default_export_path, start_export
             fallback = Path.home() / f"matching-{self.workbook.result_mode if self.workbook else 'result'}.xlsx"
             default = default_export_path(self, str(fallback))
-            path, _ = QFileDialog.getSaveFileName(self, "Export Excel", default, "Excel Workbook (*.xlsx)")
+            path = file_dialogs.choose_save_file(self, "Export Excel", default, "Excel Workbook (*.xlsx)", suffix=".xlsx")
             if path:
                 start_export(self, path, self.excel_export_snapshot, matching=True)
         except Exception as error:
@@ -6771,7 +6843,7 @@ class MatchingWindow(QMainWindow):
         try:
             from .export_job import default_export_path, start_export
             default = default_export_path(self, 'matching-matplotlib.xlsx')
-            path, _ = QFileDialog.getSaveFileName(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)")
+            path = file_dialogs.choose_save_file(self, "Export Matplotlib", default, "Excel Workbook (*.xlsx)", suffix=".xlsx")
             if path:
                 start_export(self, path, self.excel_export_snapshot, matching=True, native=False)
         except Exception as error:
@@ -7036,11 +7108,12 @@ class MatchingWindow(QMainWindow):
             filename, fields = naming
             directory = self.workbook_path.parent if self.workbook_path is not None else Path.home()
             default = str(directory / filename)
-            path, _ = QFileDialog.getSaveFileName(
+            path = file_dialogs.choose_save_file(
                 self,
                 "Save Matching Workbook As",
                 default,
                 "Matching Workbook (*.mwkb)",
+                suffix=".mwkb",
             )
             if path:
                 saved = self.save_workbook(path, capture_children=capture_children, child=child, filename_fields=fields)
@@ -7166,6 +7239,7 @@ class MatchingWindow(QMainWindow):
         self._load_input_sheet(self.reference_model, self.reference_frame)
         self._load_input_sheet(self.raw_model, self.raw_frame)
         self._load_input_sheet(self.final_raw_model, self.final_match_frame)
+        self._restore_input_locks(workbook.workspace_states.get("match_ui", {}))
         self.group_controls.restore(workbook.grouping_state, workbook.test_flags)
         self._refresh_group_projection()
         self._input_sheet_errors = {

@@ -1,11 +1,11 @@
-"""Shared file and folder pickers for import workflows."""
+"""Shared file and folder pickers for import and export workflows."""
 from pathlib import Path
 import sys
 
 from PyQt6.QtCore import QDir
 from PyQt6.QtGui import QFileSystemModel
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QLabel, QMessageBox, QTreeView, QVBoxLayout,
+    QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QLabel, QLineEdit, QMessageBox, QTreeView, QVBoxLayout,
 )
 
 from .appearance import fit_window_to_screen
@@ -14,6 +14,40 @@ from .appearance import fit_window_to_screen
 def choose_files(parent, title, name_filter, *, directory=None):
     paths, _ = QFileDialog.getOpenFileNames(parent, title, str(directory or ""), name_filter)
     return tuple(map(Path, paths))
+
+
+class _SaveFileDialog(QFileDialog):
+    def accept(self):
+        field = self.findChild(QLineEdit, "fileNameEdit")
+        name = field.text().strip()
+        if name and name not in (".", "..") and Path(name).name == name:
+            directory = Path(self.directory().absolutePath())
+            if (directory / name).is_dir():
+                suffix = "." + self.defaultSuffix()
+                filename = name if name.lower().endswith(suffix.lower()) else name + suffix
+                if (directory / filename).is_dir():
+                    QMessageBox.warning(self, self.windowTitle(), "A folder already has this file name. Enter a different name.")
+                    return
+                self.selectFile(filename)
+        super().accept()
+
+
+def choose_save_file(parent, title, default, name_filter, *, suffix):
+    dialog = _SaveFileDialog(parent)
+    dialog.setOption(QFileDialog.Option.DontUseNativeDialog)
+    dialog.setWindowTitle(title)
+    dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+    dialog.setFileMode(QFileDialog.FileMode.AnyFile)
+    dialog.setNameFilter(name_filter)
+    dialog.setDefaultSuffix(suffix.lstrip("."))
+    initial = Path(default)
+    if initial.parent != Path("."):
+        dialog.setDirectory(str(initial.parent))
+    dialog.selectFile(initial.name)
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    path = dialog.selectedFiles()[0] if accepted else ""
+    dialog.deleteLater()
+    return path
 
 
 def choose_folders(parent, title, *, directory=None):

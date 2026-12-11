@@ -153,6 +153,88 @@ class GrrInputTests(unittest.TestCase):
 
 
 class DynamicGrrWorkflowTests(unittest.TestCase):
+    def test_excel_export_adds_grr_for_complete_parameters_and_links_pivot_cells(self):
+        from metrology_app.analysis_export import capture_window
+        from metrology_app.dynamic_window import DynamicWindow
+        from metrology_app.excel_export import write_workbook
+        from metrology_app.export_sheets import export_sheet_names
+
+        def merge_fixture(path, source, sheet_name, batches, *, merge):
+            self.assertTrue(merge)
+            template = load_workbook(source)
+            book = load_workbook(path)
+            try:
+                for batch in batches:
+                    sheet = book[batch['name']]
+                    sheet['A1'] = None
+                    sheet['M96'] = template[sheet_name]['M96'].value
+                    for block in batch['blocks']:
+                        for cells, formulas in zip(sheet[block['address']], block['formulas'], strict=True):
+                            for cell, formula in zip(cells, formulas, strict=True):
+                                cell.value = formula
+                book.save(path)
+            finally:
+                template.close()
+                book.close()
+
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            master = template_at(folder / 'grr_template.xlsx')
+            window = DynamicWindow()
+            try:
+                window.set_table(pd.DataFrame([
+                    {'Wafer ID': 'W1', 'Die Seq': die, 'CD': str(cycle * 100 + die),
+                     'EW': '' if (cycle, die) == (1, 1) else '2.000'}
+                    for cycle in range(1, 11) for die in range(1, 15)
+                ]), 'Dynamic')
+                for index in range(window.parameter_list.topLevelItemCount()):
+                    item = window.parameter_list.topLevelItem(index)
+                    if item.text(0) in ('CD', 'EW'):
+                        item.setCheckState(0, Qt.CheckState.Checked)
+                with (patch.object(grr, 'template_path', return_value=master),
+                      patch.object(grr, '_excel_recalculate', side_effect=merge_fixture)):
+                    path = window.export_excel(folder / 'linked.xlsx')
+                    report = capture_window(window)
+                    snapshot = {'reference': pd.DataFrame(), 'stages': [], 'reports': [
+                        ('', dict(report, suffix=' (W Card)')), ('', dict(report, suffix=' (WO Card)')),
+                    ]}
+                    ordered = ['Dynamic (WO Card)', 'CD_GRR (WO Card)', 'Dynamic (W Card)', 'CD_GRR (W Card)']
+                    self.assertEqual(export_sheet_names(snapshot, matching=True), ordered)
+                    combined = folder / 'combined.xlsx'
+                    write_workbook(combined, **snapshot, selected_sheets=ordered)
+                    selected = folder / 'selected.xlsx'
+                    write_workbook(selected, **snapshot, selected_sheets=['CD_GRR (W Card)'])
+                combined_book = load_workbook(combined)
+                try:
+                    self.assertEqual(combined_book.sheetnames, ordered)
+                finally:
+                    combined_book.close()
+                with_selected = load_workbook(selected)
+                try:
+                    self.assertEqual(with_selected.sheetnames, ['Dynamic (W Card)', 'CD_GRR (W Card)'])
+                    self.assertEqual(with_selected['Dynamic (W Card)'].sheet_state, 'hidden')
+                    self.assertEqual(with_selected.active.title, 'CD_GRR (W Card)')
+                    self.assertIn("='Dynamic (W Card)'!", with_selected.active['D12'].value)
+                finally:
+                    with_selected.close()
+                book = load_workbook(path)
+                try:
+                    self.assertEqual(book.sheetnames, ['Dynamic', 'CD_GRR'])
+                    dynamic, grr_sheet = book['Dynamic'], book['CD_GRR']
+                    first = next(cell.column + 1 for cell in dynamic[1] if cell.value == 'CD' and cell.column > 4)
+                    for grr_cell, row, offset in (('D12', 3, 0), ('P12', 3, 12), ('D18', 6, 0), ('P26', 11, 12)):
+                        pivot_cell = dynamic.cell(row, first + offset)
+                        self.assertEqual(grr_sheet[grr_cell].value, f"='Dynamic'!{pivot_cell.coordinate}")
+                        self.assertTrue(pivot_cell.value.startswith('=IFERROR(VALUE('))
+                    self.assertEqual(grr_sheet['M96'].value, '=IF(D12=101,"Excellent","Review")')
+                finally:
+                    book.close()
+            finally:
+                window.document.force_close = True
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
     def test_new_workbook_uses_the_installed_master_even_before_opening_the_dynamic_tab(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

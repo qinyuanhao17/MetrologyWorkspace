@@ -1,5 +1,20 @@
 # Executable examples: tests/test_excel_export.py
 Feature: Export analysis with editable Excel charts or Matplotlib pictures
+  # Automation: ExportSelectionTests.test_preview_width_is_applied_to_exported_match_trend_and_bias
+  Scenario: Set the Match scatter chart width in Export Preview
+    Given the analyst is previewing Match Workbook charts for export
+    When the analyst chooses a Match width of 22 cm and a Trend / Bias width of 47 cm
+    Then the Match scatter chart is 22 cm wide in preview and export
+    And the 47 cm Trend and Bias charts start to its right with a gap
+
+  # Automation: ExcelExportTests.test_partial_reference_export_keeps_raw_rows_and_missing_pair_gaps
+  Scenario: Leave unpaired Reference measurements empty
+    Given four Raw measurements have Reference values of 3, empty, 7 and empty
+    When the analyst exports the Match Workbook
+    Then the second and fourth Reference cells are empty
+    And the corresponding Bias and Bias percent cells are empty
+    And all four Raw measurements remain in the report
+
   # Layout automation: tests.test_excel_report_layout.ExcelReportLayoutTests
   Scenario: Find exported plots immediately after opening a large report
     Given NOVA contains 7731 original measurement rows

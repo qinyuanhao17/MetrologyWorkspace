@@ -84,8 +84,10 @@ class ReleaseExportTests(unittest.TestCase):
                              group._charts[2].anchor.ext.cx)
             self.assertEqual(wafer._charts[1].anchor.ext.cx,
                              wafer._charts[2].anchor.ext.cx)
-            self.assertLess(group._charts[1].anchor.ext.cx,
-                            original._charts[1].anchor.ext.cx)
+            self.assertGreaterEqual(group._charts[1].anchor.ext.cx,
+                                    original._charts[1].anchor.ext.cx)
+            self.assertGreaterEqual(wafer._charts[1].anchor.ext.cx,
+                                    original._charts[1].anchor.ext.cx)
             points, = original._charts[0].series
             self.assertIsNotNone(points.trendline)
             self.assertTrue(points.xVal.numRef.f.startswith("'Match Original (WO Card)'!"))
@@ -144,7 +146,7 @@ class ReleaseExportTests(unittest.TestCase):
                     width = panel.width if native else panel.width * 2.54 / 96
                     self.assertAlmostEqual(width, 18, places=2)
                 formulas = [cell.value for cells in sheet for cell in cells if cell.data_type == 'f']
-                self.assertIn('=IF(C2="","",IFERROR(C2*1,""))', formulas)
+                self.assertIn('=IFERROR(VALUE(C2&""),"")', formulas)
                 self.assertTrue(any('3*STDEV(' in formula for formula in formulas))
                 anchors = [panel.anchor for panel in panels]
                 self.assertNotEqual(anchors[0], anchors[1])
@@ -189,7 +191,7 @@ class ReleaseExportTests(unittest.TestCase):
             append_report(book, set(), report)
             sheet = book['Dynamic']
             column = get_column_letter(raw.columns.get_loc('DP') + 1)
-            formula = f'=IF({column}8="","",IFERROR({column}8*1,""))'
+            formula = f'=IFERROR(VALUE({column}8&""),"")'
             self.assertEqual(float(report['frames']['Pivot DP'].iloc[0, 1]), 100)
             formulas = [cell.value for row in sheet for cell in row if cell.data_type == 'f']
             self.assertIn(formula, formulas)
