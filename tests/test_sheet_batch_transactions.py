@@ -67,6 +67,48 @@ class SheetBatchTransactionTests(unittest.TestCase):
         self.assert_frame(self.edited)
         self.assertEqual(report.changes[(17, 2)][1], self.edited.iat[16, 2])
 
+    def test_repeated_pastes_release_old_versions_and_round_trip_all_literals(self):
+        frames = [self.original]
+        for step in range(5):
+            frame = self.edited.copy()
+            for name in frame.columns[2:]:
+                frame[name] = [f'{step}e-00123 {row}.00000000000000001' for row in range(len(frame))]
+            frame.iat[2, 6] = 'a\x00b\t\n\u00b5'
+            frame.iat[3, 7] = frames[-1].iat[3, 7]  # One non-contiguous column.
+            self.assertTrue(self.model._paste_value_matrix(frame.iloc[:, 2:].values.tolist(), 1, 2))
+            frames.append(frame)
+        self.assertEqual(self.model.undo.count(), 5)
+        for index in range(4):
+            command = self.model.undo.command(index)
+            self.assertIsNone(command.before_version)
+            self.assertIsNone(command.after_version)
+            self.assertEqual(command.before[(1, 3)], frames[index].iat[0, 3])
+            self.assertEqual(command.after[(1, 3)], frames[index + 1].iat[0, 3])
+        for frame in reversed(frames[:-1]):
+            self.model.undo.undo()
+            self.assert_frame(frame)
+            self.assertIsNotNone(self.model.literal_version)
+        self.assertTrue(self.model.undo.isClean())
+        for frame in frames[1:]:
+            self.model.undo.redo()
+            self.assert_frame(frame)
+            self.assertIsNotNone(self.model.literal_version)
+
+    def test_older_batch_undo_preserves_external_edits_and_replaces_redo_branch(self):
+        self.paste(self.edited)
+        self.model.edit({(1, 4): 'interleaved'})
+        self.paste(self.original)
+        self.model.undo.undo()
+        self.assertEqual(self.model.cells[(1, 4)], 'interleaved')
+        self.model.undo.undo()
+        self.model.cells[(3, 1)] = 'external'
+        self.model.undo.undo()
+        expected = self.original.copy()
+        expected.iat[2, 1] = 'external'
+        self.assert_frame(expected)
+        self.model.edit({(7, 4): 'branch'})
+        self.assertFalse(self.model.undo.canRedo())
+
     def test_callbacks_observe_the_complete_edit_and_detached_change_context(self):
         observed, contexts = [], []
         def observe(*_):

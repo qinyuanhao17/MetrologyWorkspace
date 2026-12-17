@@ -9,6 +9,19 @@ from metrology_app.correlation_page import (
 )
 
 class CorrelationBatchOlsTests(unittest.TestCase):
+    def test_cached_literals_reparse_edits_and_keep_exact_row_pairing(self):
+        frame = pd.DataFrame({'X': np.arange(200), 'Y': np.arange(200)**2, 'Z': np.arange(200)+2}).astype(str)
+        cache = {}
+        pairwise_linear_fits(frame, list(frame), numeric_cache=cache)
+        frame.at[2, 'X'] = 'NA'
+        frame.at[10, 'Y'] = '123.000000000001'
+        current, errors = pairwise_linear_fits(frame, ['X', 'Y'], numeric_cache=cache)
+        expected, _ = pairwise_linear_fits(frame, ['X', 'Y'])
+        self.assertFalse(errors)
+        self.assertEqual(set(cache), {'X', 'Y'})
+        for field in ('x', 'y', 'row_positions', 'predicted'):
+            np.testing.assert_array_equal(getattr(current[0], field), getattr(expected[0], field))
+
     def test_many_well_scaled_pairs_do_not_restart_an_iterative_solver(self):
         rng=np.random.default_rng(6327)
         x=rng.normal(size=(128,50))

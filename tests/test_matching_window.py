@@ -3499,6 +3499,8 @@ class MatchingWindowTests(unittest.TestCase):
         def select():
             dialog = APP.activeModalWidget()
             try:
+                product = dialog.findChild(QLineEdit, "Project")
+                self.assertEqual(dialog.layout().labelForField(product).text(), "Product")
                 date = dialog.findChild(QDateEdit, "workbookDateInput")
                 time = dialog.findChild(QTimeEdit, "workbookTimeInput")
                 self.assertIsNotNone(date)
@@ -4365,6 +4367,44 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertIsNone(model.data(model.index(0, 1), Qt.ItemDataRole.BackgroundRole))
         self.assertIsNotNone(model.data(model.index(1, 1), Qt.ItemDataRole.BackgroundRole))
 
+    def test_trend_legend_visibility_survives_data_refresh(self):
+        from unittest.mock import Mock
+
+        window = self.window
+        window.set_reference_frame(self.reference(), "Clipboard")
+        window.set_raw_frame(self.raw(), "Clipboard")
+        configure_match_fixture(window)
+        window.match_type.setCurrentText("TEM")
+        window.run_analysis()
+
+        def trend(parameter="CD_Bot"):
+            return window.plot_groups[parameter]["plots"]["trend"]
+
+        def sample(name, parameter="CD_Bot"):
+            return next(s for s, _ in trend(parameter).getPlotItem().legend.items
+                        if s.item.name() == name)
+
+        click = Mock()
+        click.button.return_value = Qt.MouseButton.LeftButton
+        sample("PMISH").mouseClickEvent(click)
+        self.assertFalse(sample("PMISH").item.isVisible())
+        window.raw_model.edit({(1, 1): ""})
+        window.run_analysis()
+        self.assertFalse(sample("PMISH").item.isVisible())
+        self.assertTrue(sample("TEM").item.isVisible())
+        self.assertTrue(sample("PMISH", "SPA").item.isVisible())
+
+        window.raw_model.edit({(1, 1): "1.5"})
+        window.run_analysis()
+        trend().card_checkbox.setChecked(False)
+        self.assertFalse(sample("PMISH").item.isVisible())
+        sample("PMISH").mouseClickEvent(click)
+        self.assertEqual(sample("PMISH").item.yData.tolist(), [1.5, 2., 3.])
+        sample("TEM").mouseClickEvent(click)
+        trend().card_checkbox.setChecked(True)
+        self.assertTrue(sample("PMISH").item.isVisible())
+        self.assertFalse(sample("TEM").item.isVisible())
+
     def test_trend_and_bias_use_visible_point_lines(self):
         self.window.set_reference_frame(self.reference(), "Clipboard")
         self.window.set_raw_frame(self.raw(), "Clipboard")
@@ -4548,6 +4588,7 @@ class MatchingWindowTests(unittest.TestCase):
             QCheckBox, "trendCardToggle"
         )
         self.assertIsNotNone(checkbox)
+        self.assertEqual(checkbox.text(), "Calibration")
         self.assertTrue(checkbox.isChecked())
         pmish = {
             item.name(): item for item in group["plots"]["trend"].listDataItems()

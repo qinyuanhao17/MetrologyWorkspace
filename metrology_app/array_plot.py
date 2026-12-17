@@ -208,6 +208,12 @@ def prepare_edited_maps(requests, cancelled):
     return updated
 
 
+def wafer_grid_shape(wafers, metrics, per_row):
+    """Keep each wafer's parameters together, wrapping at the page edge."""
+    across = max(1, min(wafers, per_row))
+    return (wafers + across - 1) // across, metrics * across
+
+
 def drawn_axes(wafers, metrics, cells):
     """Keep only the array rows and columns that contain at least one drawn cell.
 
@@ -247,6 +253,9 @@ def draw_array(figure, result, font_size=10):
                            # of the row above (visible in exported copies).
                            wspace=.42 + .02 * grow, hspace=.28 + .055 * grow)
     artists = []
+    # A partial final row has no scenes for its unused wafer slots.
+    for ax in axes.flat[len(result["scenes"]):]:
+        ax.set_axis_off()
     for ax, scene in zip(axes.flat, result["scenes"]):
         if scene.get("skip"):
             ax.set_axis_off()

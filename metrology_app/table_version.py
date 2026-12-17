@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from itertools import chain, product
 from math import isfinite
 from operator import index
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -32,6 +33,19 @@ def _thaw(value):
     if kind == 'dict':
         return {key: _thaw(item) for key, item in items}
     return (list if kind == 'list' else tuple)(map(_thaw, items))
+
+
+def pack_literals(values):
+    text = '\0'.join(values)
+    if text.count('\0') != len(values) - 1:
+        return values  # Preserve embedded NULs without any escaping ambiguity.
+    return zlib.compress(text.encode('utf-8', 'surrogatepass'), level=1)
+
+
+def unpack_literals(values):
+    if isinstance(values, tuple):
+        return values
+    return tuple(zlib.decompress(values).decode('utf-8', 'surrogatepass').split('\0'))
 
 
 def _strings(values):
@@ -167,6 +181,22 @@ class LiteralTableVersion:
                 values = grouped[column] = list(self.columns[column])
             values[row - 1] = value
         return self.replace_columns(grouped)
+
+
+@dataclass(frozen=True, slots=True)
+class PackedTableVersion:
+    """A dense replacement retained for Undo, including its frozen metadata."""
+    headers: tuple[str, ...]
+    columns: tuple[bytes | tuple[str, ...], ...]
+    _attributes: object = field(repr=False)
+
+    @classmethod
+    def pack(cls, version):
+        return cls(version.headers, tuple(map(pack_literals, version.columns)), version._attributes)
+
+    def unpack(self):
+        return LiteralTableVersion(self.headers, tuple(map(unpack_literals, self.columns)),
+                                   _thaw(self._attributes))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

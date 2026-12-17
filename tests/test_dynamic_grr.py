@@ -53,6 +53,24 @@ def recalculate_fixture(path, _source, sheet_name, batches):
 
 
 class GrrInputTests(unittest.TestCase):
+    def test_saved_rating_requires_matching_measurements(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "report.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "CD_GRR"
+            sheet["M96"] = "Excellent"
+            for row in grr.INPUT_ROWS:
+                for column in range(4, 17):
+                    sheet.cell(row, column, 1)
+            book.save(path)
+            book.close()
+            values = [[1.] * 13 for _ in range(9)]
+            self.assertEqual(grr.saved_ratings(path, {"CD": grr._validated_values(values)}),
+                             {"CD": "Excellent"})
+            values[-1][-1] = 2.
+            self.assertEqual(grr.saved_ratings(path, {"CD": grr._validated_values(values)}), {})
+
     def test_open_dynamic_sessions_can_share_excel_until_the_last_one_closes(self):
         from unittest.mock import Mock
 
@@ -194,6 +212,22 @@ class DynamicGrrWorkflowTests(unittest.TestCase):
                 with (patch.object(grr, 'template_path', return_value=master),
                       patch.object(grr, '_excel_recalculate', side_effect=merge_fixture)):
                     path = window.export_excel(folder / 'linked.xlsx')
+                    page = window.dynamic_page
+                    page.set_grr_report_path(path)
+                    next(a for a in window.detrend_methods.actions() if a.data() == 'drift').trigger()
+                    self.assertNotEqual(page._grr_display_path, path)
+                    self.assertEqual(page._grr_measurements()[0]['CD'][8][12], 113.)
+                    self.assertEqual(page.grr_state()['parameters'][0][1][8][12], 113.)
+                    corrected = window.export_excel(folder / 'corrected.xlsx')
+                    with_corrected = load_workbook(corrected)
+                    try:
+                        sheet = with_corrected['Dynamic']
+                        link = with_corrected['CD_GRR']['P26'].value
+                        self.assertEqual(sheet[link.split('!')[1]].value, 113.)
+                    finally:
+                        with_corrected.close()
+                    next(a for a in window.detrend_methods.actions() if a.data() == 'raw').trigger()
+                    self.assertEqual(page._grr_measurements()[0]['CD'][8][12], 913.)
                     report = capture_window(window)
                     snapshot = {'reference': pd.DataFrame(), 'stages': [], 'reports': [
                         ('', dict(report, suffix=' (W Card)')), ('', dict(report, suffix=' (WO Card)')),

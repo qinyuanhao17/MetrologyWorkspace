@@ -55,6 +55,38 @@ class StaticRadiusTests(unittest.TestCase):
         self.assertGreater(page.scroll.transform().m11(), transform.m11())
         np.testing.assert_array_equal(before, page.radius_grid.panels[0].source["radius"])
 
+    def test_wafer_columns_reflow_without_recomputing_or_resetting_axes(self):
+        page, frame = self.page()
+        wafers = [f"W{i}" for i in range(5)]
+        frame = pd.concat([frame.assign(**{"Wafer ID": w}, Q=2, R=3) for w in wafers],
+                          ignore_index=True)
+        page.set_input(frame, {"wafers": wafers, "metrics": ["P", "Q", "R"], "wafer_column": "Wafer ID"})
+        page.page_size.setValue(4)
+        page.selector.selectAll()
+        page.draw_plot()
+        self.assertEqual(page.wafers_per_column.value(), 1)
+        self.assertEqual(page._shape, (4, 3))
+        panels = list(page.radius_grid.panels)
+        panels[0].manual_limits["X"] = (-7., 7.)
+        with patch("metrology_app.radius_page.signed_radius", side_effect=AssertionError("Recomputed")):
+            page.wafers_per_column.setValue(2)
+            self.assertEqual(page._shape, (2, 6))
+            self.assertEqual(page.radius_grid.panels, panels)
+            self.assertEqual(panels[0].box.top(), panels[5].box.top())
+            self.assertGreater(panels[6].box.top(), panels[5].box.top())
+            self.assertEqual(page.radius_grid.boundingRect().width(), 6 * 460)
+            page.wafers_per_column.setValue(3)
+            self.assertEqual(page._shape, (2, 9))
+            self.assertEqual(page.figure.axes[0].get_xlim(), (-7., 7.))
+            self.assertTrue(all(not ax.axison for ax in page.figure.axes[12:]))
+        page.page_next.click()
+        self.assertEqual(page._shape, (1, 3))
+        self.assertEqual(page.plot_sources[0]["wafer"], "W4")
+        page.wafers_per_column.setValue(1)
+        self.assertEqual(page.page_index, 1)
+        page.page_back.click()
+        self.assertEqual(page._shape, (4, 3))
+
     def test_draw_all_paginates_more_than_120_selected_radius_plots(self):
         page, _frame = self.page()
         wafers = ["W1", "W2", "W3"]

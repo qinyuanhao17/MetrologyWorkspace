@@ -306,6 +306,9 @@ class WorkbookCopyDataTests(unittest.TestCase):
         parent.raw_model.edit({(1, column): "1.123456789"})
         parent.run_analysis()
         APP.processEvents()
+        for page in (child.correlation_page, child.sequence_page):
+            child.tabs.setCurrentWidget(page)
+            page.finish_background_draw()
         fit = child.correlation_page.all_fits[0]
         self.assertEqual(fit.sources[0].fit.x.tolist(), [1.123456789, 2., 3., 4.])
         trend = child.sequence_page
@@ -314,8 +317,10 @@ class WorkbookCopyDataTests(unittest.TestCase):
         parent.raw_model.edit({(0, column): "CD Updated"})
         parent.run_analysis()
         APP.processEvents()
-        self.assertTrue(child.correlation_page.ready, child.correlation_page.status.text())
-        self.assertTrue(child.sequence_page.ready, child.sequence_page.status.text())
+        for page in (child.correlation_page, child.sequence_page):
+            child.tabs.setCurrentWidget(page)
+            page.finish_background_draw()
+            self.assertTrue(page.ready, page.status.text())
         self.assertIn(("Raw Data", "CD Updated"), child.correlation_page.all_fits[0].parameter_keys)
         self.assertEqual({panel["metric"] for panel in child.sequence_page.panel_specs}, {"CD Updated", "Depth"})
 

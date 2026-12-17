@@ -169,25 +169,28 @@ class DynamicTrendPage(QWidget):
         layout.addWidget(self.status)
         self.invalidate()
 
-    def set_input(self, frame, selection, detrend_results=None):
+    def set_input(self, frame, selection, detrend_results=None, *, raw_pivots=None):
         changed = changed_dynamic_parameters(self.frame, frame, self.selection, selection)
         self.frame = pd.DataFrame(frame).copy()
         self.selection = dict(selection)
         self.detrend_results = detrend_results or {}
-        if changed is not None and self.ready and self._update_parameters(changed):
+        if changed is not None and self.ready and self._update_parameters(changed, raw_pivots):
             return
-        self.refresh()
+        self.refresh(raw_pivots=raw_pivots)
 
-    def _update_parameters(self, changed):
+    def _update_parameters(self, changed, raw_pivots):
         if not changed:
             return True
-        try:
-            rows = selected_measurement_rows(self.frame, self.selection)
-            die_column = self.selection.get("die_column") or die_sequence_column(rows.columns)
-            prepared = prepare_dynamic_frame(rows, die_column=die_column)
-            series = {parameter: cycle_trend(prepared, parameter, die_column=die_column) for parameter in changed}
-        except ValueError:
-            return False
+        if raw_pivots:
+            series = {parameter: raw_pivots[parameter].iloc[:-1] for parameter in changed}
+        else:
+            try:
+                rows = selected_measurement_rows(self.frame, self.selection)
+                die_column = self.selection.get("die_column") or die_sequence_column(rows.columns)
+                prepared = prepare_dynamic_frame(rows, die_column=die_column)
+                series = {name: cycle_trend(prepared, name, die_column=die_column) for name in changed}
+            except ValueError:
+                return False
         if any(not table.index.equals(self.panel_tables[parameter].index)
                or not table.columns.equals(self.panel_tables[parameter].columns)
                for parameter, table in series.items()):
@@ -210,7 +213,7 @@ class DynamicTrendPage(QWidget):
         self._copy_dpi = None
         return True
 
-    def refresh(self, *_args):
+    def refresh(self, *_args, raw_pivots=None):
         parameters = list(self.selection.get("metrics", ()))
         try:
             if not parameters:
@@ -222,7 +225,8 @@ class DynamicTrendPage(QWidget):
             die_column = self.selection.get("die_column") or die_sequence_column(rows.columns)
             prepared = prepare_dynamic_frame(rows, die_column=die_column)
             series = {
-                parameter: cycle_trend(prepared, parameter, die_column=die_column)
+                parameter: (raw_pivots[parameter].iloc[:-1] if raw_pivots else
+                            cycle_trend(prepared, parameter, die_column=die_column))
                 for parameter in parameters
             }
             dies = prepared[die_column]

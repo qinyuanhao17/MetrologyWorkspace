@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
-from itertools import groupby
-import re
-
-import numpy as np
 import pandas as pd
 
 from .data import die_sequence_column
-
-_DYNAMIC_RUN = re.compile(r"(?:^|[\\/])dynamic[\\/]([^\\/]+)", re.IGNORECASE)
 
 
 def _is_report_separator(column):
@@ -18,57 +12,14 @@ def _is_report_separator(column):
     return not text or text.lower() == "nan" or text.lower().startswith("unnamed:")
 
 
-def _cycle_from_run_paths(frame, path_column):
-    if path_column not in frame or frame.empty:
-        return None
-    tokens = frame[path_column].fillna("").astype(str).map(
-        lambda value: (_DYNAMIC_RUN.search(value).group(1)
-                       if _DYNAMIC_RUN.search(value) else "")
-    )
-    if not tokens.ne("").all():
-        return None
-    order = {}
-    return tokens.map(lambda token: order.setdefault(token, len(order) + 1)).astype(int)
-
-
-def _cycle_from_die_order(frame, die_column):
-    if die_column not in frame:
-        raise ValueError(f"Dynamic data requires a {die_column!r} column.")
-    die_keys = [
-        str(value).strip() if not pd.isna(value) else f"<missing:{position}>"
-        for position, value in enumerate(frame[die_column])
-    ]
-    block_cycles = []
-    completed_dies = set()
-    for die, block in groupby(die_keys):
-        if die in completed_dies:
-            break
-        completed_dies.add(die)
-        block_cycles.extend(number for number, _ in enumerate(block, start=1))
-    else:
-        # Each die occupies one block: align its nth observation with cycle n.
-        return pd.Series(block_cycles, index=frame.index, dtype=int)
-
-    cycle = 1
-    seen = set()
-    result = []
-    for key in die_keys:
-        if key in seen:
-            cycle += 1
-            seen.clear()
-        seen.add(key)
-        result.append(cycle)
-    return pd.Series(result, index=frame.index, dtype=int)
-
-
 def prepare_dynamic_frame(
     frame,
     *,
     die_column="Die Seq",
-    path_column="Cur SME File Path",
+    path_column="Cur SME File Path",  # Retained for callers. Paths no longer define cycles.
     cycle_column="Cycle",
 ):
-    """Return source measurement columns plus an inferred one-based Cycle.
+    """Number observations for each Die independently in source row order.
 
     Old pasted pivot reports are commonly separated from the raw columns by an
     empty Excel column. Everything from that separator onward is deliberately
@@ -89,9 +40,11 @@ def prepare_dynamic_frame(
         raise ValueError("Select a Die column in Wafers.")
     if cycle_column in prepared:
         prepared = prepared.drop(columns=[cycle_column])
-    cycles = _cycle_from_run_paths(prepared, path_column)
-    if cycles is None:
-        cycles = _cycle_from_die_order(prepared, die_column)
+    # Count rows, including measurements whose individual parameter is blank.
+    # Keep the original Die labels and row positions for editing and export.
+    dies = prepared[die_column]
+    keys = dies.mask(dies.astype(str).str.strip().eq(""))
+    cycles = keys.groupby(keys, sort=False).cumcount() + 1
     die_position = prepared.columns.get_loc(die_column)
     prepared.insert(die_position + 1, cycle_column, cycles.to_numpy())
     return prepared.reset_index(drop=True)
@@ -122,13 +75,13 @@ def dynamic_pivot(
         raise ValueError(f"Dynamic data is missing: {', '.join(missing)}")
     values = frame.loc[:, required].copy()
     values[parameter] = pd.to_numeric(values[parameter], errors="coerce")
-    values = values.dropna(subset=[cycle_column, die_column, parameter])
+    values = values.dropna(subset=[cycle_column, die_column])
     if values.duplicated([cycle_column, die_column]).any():
         raise ValueError(
             "Dynamic data contains a duplicate Cycle / Die Seq pair; "
             "split the measurement set instead of averaging it."
         )
-    if values.empty:
+    if not values[parameter].notna().any():
         raise ValueError(f"{parameter} has no numeric Dynamic values.")
     pivot = values.pivot(index=cycle_column, columns=die_column, values=parameter)
     pivot = pivot.reindex(
@@ -179,24 +132,35 @@ def selected_measurement_rows(frame, selection):
 def changed_dynamic_parameters(before, after, old_selection, selection):
     """Return value-only changed parameters, or None when layout must rebuild.
 
-    Selection, row positions, headers and Cycle/Die inference inputs must stay
-    identical before an existing editable pivot can safely keep its row map.
-    Unselected measurement columns do not affect the displayed results.
+    A replacement paste may omit the generated Cycle column. Its source
+    column offsets can change while the plotted data and row map stay valid.
     """
-    if (old_selection != selection or before.shape != after.shape
-            or not before.columns.equals(after.columns)
-            or not before.index.equals(after.index)):
+    if not before.index.equals(after.index):
         return None
+    if not before.columns.equals(after.columns):
+        if not before.columns.drop("Cycle", errors="ignore").equals(
+                after.columns.drop("Cycle", errors="ignore")):
+            return None
     die_column = selection.get("die_column") or die_sequence_column(after.columns)
-    structural = [column for column in ("Cur SME File Path", die_column, "Cycle")
-                  if column in after]
-    if not before[structural].equals(after[structural]):
+    # A different group label can still select exactly the same source rows.
+    if old_selection != selection:
+        if any(old_selection.get(key) != selection.get(key) for key in ("metrics", "die_column")):
+            return None
+        try:
+            old_rows = selected_measurement_rows(before, old_selection)
+            new_rows = selected_measurement_rows(after, selection)
+        except ValueError:
+            return None
+        if not old_rows.index.equals(new_rows.index):
+            return None
+    if die_column not in before or die_column not in after or not before[die_column].equals(after[die_column]):
         return None
     parameters = list(selection.get("metrics", ()))
-    if any(parameter not in before for parameter in parameters):
+    if any(parameter not in before or parameter not in after for parameter in parameters):
         return None
     return [parameter for parameter in parameters
-            if not before[parameter].equals(after[parameter])]
+            if before.columns.get_loc(parameter) != after.columns.get_loc(parameter)
+            or not before[parameter].equals(after[parameter])]
 
 
 __all__ = [

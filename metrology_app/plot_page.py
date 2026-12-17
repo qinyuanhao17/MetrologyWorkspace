@@ -19,17 +19,17 @@ from matplotlib import colormaps
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
     QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QBoxLayout, QSizePolicy, QToolButton, QWidget,
 )
 
-from .array_plot import ArrayOptions, MAX_ARRAY_MAPS, draw_array, drawn_axes, prepare_array, prepare_edited_maps
+from .array_plot import ArrayOptions, MAX_ARRAY_MAPS, draw_array, drawn_axes, prepare_array, prepare_edited_maps, wafer_grid_shape
 from .background_task import LatestTask
 from .appearance import (COLOR_MAP_OPTIONS, MAX_COPY_PIXELS, MAX_EXPORT_PIXELS,
                          configure_resolution_combo, export_dpi, resolution_settings,
                          screen_render_scale)
 from .color_range_bar import ColorRangeBar
 from .data import coordinate_columns
-from .map_selector import MapSelector
+from .map_selector import MapSelector, wafer_column_control
 from .plot import auto_cmap_range
 from .settings import get_settings, save_settings
 from .plotting.identity_labels import measurement_caption
@@ -125,15 +125,11 @@ class PlotPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 12, 10, 10)
         layout.setSpacing(10)
-        header = QVBoxLayout()
-        header.setSpacing(8)
-        toolbar = QHBoxLayout()
         self.select_button = QPushButton("Select maps")
         self.select_button.setToolTip(
             "Drag to select maps · Ctrl to add / remove · Shift to extend"
         )
         self.select_button.clicked.connect(self.show_selector)
-        toolbar.addWidget(self.select_button)
         self.draw_button = QPushButton("Draw selected", objectName="primary")
         self.draw_button.clicked.connect(self.draw_maps)
         self.export_button = QPushButton("Export…")
@@ -145,35 +141,21 @@ class PlotPage(QWidget):
         self.copy_button = QPushButton("Copy PNG")
         self.copy_button.clicked.connect(self.copy_png)
         self.copy_button.setEnabled(False)
-        toolbar.addWidget(self.draw_button)
-        toolbar.addWidget(self.export_button)
-        toolbar.addWidget(self.copy_button)
-        toolbar.addStretch()
         self.summary = QLabel("0 × 0", objectName="accent")
-        toolbar.addWidget(self.summary)
-        header.addLayout(toolbar)
-        appearance = QHBoxLayout()
         self.zoom = QComboBox()
         self.zoom.addItems(["Fit width", *(f"{value}%" for value in PAGE_ZOOM_PERCENTAGES)])
         self.zoom.currentTextChanged.connect(self.resize_canvas)
         self.zoom.setToolTip("Ctrl+wheel scales the entire grid, not the coordinates inside an individual map.")
-        toolbar.insertWidget(toolbar.indexOf(self.copy_button) + 1, QLabel("View", objectName="muted"))
-        toolbar.insertWidget(toolbar.indexOf(self.copy_button) + 2, self.zoom)
-        appearance.addWidget(QLabel("Font", objectName="muted"))
         self.font_size = QComboBox()
         self.font_size.addItems(["4", "5", "6", "7", "8", "9", "10", "11", "12", "14", "16"])
         self.font_size.setCurrentText(str(prefs.get("font_size", 10)))
         self.font_size.setFixedWidth(58)
         self.font_size.setToolTip("Base plot font size; tick labels stay two points smaller.")
         self.font_size.currentTextChanged.connect(self.redraw_style)
-        appearance.addWidget(self.font_size)
-        appearance.addWidget(QLabel("Resolution", objectName="muted"))
         self.resolution = QComboBox()
         configure_resolution_combo(self.resolution)
         self.resolution.setCurrentIndex(max(0, self.resolution.findText(prefs.get("resolution", "High"))))
         self.resolution.currentIndexChanged.connect(self.change_resolution)
-        appearance.addWidget(self.resolution)
-        appearance.addWidget(QLabel("Color", objectName="muted"))
         self.color_map = QComboBox()
         for title, name in COLOR_MAP_OPTIONS:
             self.color_map.addItem(title, name)
@@ -181,8 +163,6 @@ class PlotPage(QWidget):
         self.color_map.setFixedWidth(142)
         self.color_map.currentIndexChanged.connect(self.change_colormap)
         self.color_map.activated.connect(lambda *_: self.settings_timer.start())
-        appearance.addWidget(self.color_map)
-        appearance.addWidget(QLabel("Colors", objectName="muted"))
         self.color_range = ColorRangeBar()
         self.color_range.set_colormap(colormaps[self.color_map.currentData()])
         saved_range = (float(prefs.get("color_range_low", 0.0)),
@@ -192,8 +172,6 @@ class PlotPage(QWidget):
         self.color_range.set_range(*saved_range)
         self.color_range.changed.connect(self.color_range_changed)
         self.color_range.setFixedWidth(130)
-        appearance.addWidget(self.color_range)
-        appearance.addWidget(QLabel("Opacity", objectName="muted"))
         self.opacity = QComboBox()
         for percent in (100, 90, 80, 70, 60, 50):
             self.opacity.addItem(f"{percent}%", percent)
@@ -204,8 +182,6 @@ class PlotPage(QWidget):
                                 "Contour lines and measured points stay solid; the colour bar shows "
                                 "the same blended colours as the maps.")
         self.opacity.currentIndexChanged.connect(self.queue_plot_style)
-        appearance.addWidget(self.opacity)
-        appearance.addWidget(QLabel("Decimals", objectName="muted"))
         self.point_decimals = QSpinBox(objectName="pointValueDecimals")
         self.point_decimals.setRange(0, 10)
         self.point_decimals.setValue(prefs.get("point_value_decimals", 2))
@@ -214,30 +190,15 @@ class PlotPage(QWidget):
         self.point_decimals.setKeyboardTracking(False)
         self.point_decimals.valueChanged.connect(self.change_point_precision)
         _PLOT_PAGES.add(self)
-        appearance.addWidget(self.point_decimals)
-        appearance.addStretch()
-        header.addLayout(appearance)
-        layout.addLayout(header)
-        settings = QFrame(objectName="panel")
-        controls = QVBoxLayout(settings)
-        controls.setContentsMargins(12, 10, 12, 10)
-        controls.setSpacing(8)
-        coordinates = QHBoxLayout()
         self.x_column, self.y_column = QComboBox(), QComboBox()
-        for title, widget in (("X", self.x_column), ("Y", self.y_column)):
-            coordinates.addWidget(QLabel(title, objectName="muted"))
-            coordinates.addWidget(widget, 1)
+        for widget in (self.x_column, self.y_column):
             widget.setMinimumContentsLength(8)
             widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        options = coordinates
         self.diameter = QComboBox()
         self.diameter.addItems(["Auto", "100", "200", "300"])
         self.diameter.setEditable(True)
         self.diameter.setFixedWidth(88)
         self.diameter.setToolTip("Auto recognizes 100 / 200 / 300 mm wafers from X(mm) and Y(mm).")
-        options.addWidget(QLabel("Diameter", objectName="muted"))
-        options.addWidget(self.diameter)
-        options.addSpacing(10)
         self.labels = QCheckBox("Point values")
         self.points = QCheckBox("Measurement points")
         self.contour = QCheckBox("Contour lines")
@@ -263,13 +224,11 @@ class PlotPage(QWidget):
         self.point_outline.toggled.connect(self.queue_plot_style)
         self.fill_edge.toggled.connect(self.refresh_fill_edge)
         self.shared.toggled.connect(self.invalidate)
-        for control in (self.labels, self.points, self.contour, self.point_outline, self.fill_edge, self.shared):
-            options.addWidget(control)
         self.scale_bar.setToolTip("Show the color scale beside every wafer map.")
         self.scale_bar.toggled.connect(self.queue_plot_style)
-        options.addWidget(self.scale_bar)
-        options.addSpacing(12)
-        options.addWidget(QLabel("Wafers / page", objectName="muted"))
+
+        self.wafers_per_column = wafer_column_control()
+        self.wafers_per_column.valueChanged.connect(self.redraw_style)
         self.page_size = QSpinBox()
         self.page_size.setRange(1, 99)
         self.page_size.setValue(int(prefs.get("map_page_size", 12)))
@@ -278,21 +237,19 @@ class PlotPage(QWidget):
         self.page_size.setToolTip(
             "Draw one page at a time; every metric of a wafer stays on its page.")
         self.page_size.valueChanged.connect(self._page_size_changed)
-        options.addWidget(self.page_size)
-        self.page_back = QPushButton("◀", objectName="subtle")
-        self.page_back.setFixedWidth(34)
+        self.page_back = QToolButton(objectName="mapPageArrow")
+        self.page_back.setFixedSize(32, 32)
         self.page_back.clicked.connect(lambda: self.change_page(-1))
-        options.addWidget(self.page_back)
         self.page_label = QLabel("Page 1 / 1", objectName="hint")
-        options.addWidget(self.page_label)
-        self.page_next = QPushButton("▶", objectName="subtle")
-        self.page_next.setFixedWidth(34)
+        self.page_next = QToolButton(objectName="mapPageArrow")
+        self.page_next.setFixedSize(32, 32)
         self.page_next.clicked.connect(lambda: self.change_page(1))
-        options.addWidget(self.page_next)
         self.page_index = 0
-        options.addStretch()
-        controls.addLayout(options)
-        layout.addWidget(settings)
+        self.page_back.setAccessibleName("Previous page")
+        self.page_next.setAccessibleName("Next page")
+        self.page_back.setArrowType(Qt.ArrowType.LeftArrow)
+        self.page_next.setArrowType(Qt.ArrowType.RightArrow)
+        self._layout_toolbar(layout)
         self.stack = QStackedWidget()
         self.empty = QLabel(objectName="subtitle")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -343,6 +300,76 @@ class PlotPage(QWidget):
         self.selector.changed.connect(self.selector_changed)
         self.diameter.currentTextChanged.connect(self.invalidate)
         self.invalidate()
+
+    def _layout_toolbar(self, layout):
+        def field(row, text, widget, stretch=0):
+            label = QLabel(text, objectName="muted")
+            label.setBuddy(widget)
+            row.addWidget(label)
+            row.addWidget(widget, stretch)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        for button in (self.select_button, self.draw_button, self.export_button, self.copy_button):
+            actions.addWidget(button)
+        actions.addSpacing(12)
+        field(actions, "View", self.zoom)
+        field(actions, "Font", self.font_size)
+        field(actions, "Resolution", self.resolution)
+        actions.addStretch()
+        actions.addWidget(self.summary)
+        layout.addLayout(actions)
+
+        settings = QFrame(objectName="panel")
+        controls = QVBoxLayout(settings)
+        controls.setContentsMargins(12, 10, 12, 10)
+        controls.setSpacing(10)
+        fields = QHBoxLayout()
+        fields.setSpacing(7)
+        field(fields, "X", self.x_column, 1)
+        field(fields, "Y", self.y_column, 1)
+        field(fields, "Diameter", self.diameter)
+        fields.addSpacing(12)
+        field(fields, "Palette", self.color_map)
+        field(fields, "Range", self.color_range)
+        field(fields, "Opacity", self.opacity)
+        field(fields, "Decimals", self.point_decimals)
+        controls.addLayout(fields)
+
+        # Let the entire pager wrap without imposing its combined width on
+        # the window. Keep the two groups intact at different font scales.
+        bottom = self._toolbar_bottom = QWidget()
+        bottom.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._display_row = QBoxLayout(QBoxLayout.Direction.TopToBottom, bottom)
+        self._display_row.setContentsMargins(0, 0, 0, 0)
+        self._display_row.setSpacing(10)
+        self._overlays = QHBoxLayout()
+        self._overlays.setSpacing(12)
+        for control in (self.labels, self.points, self.point_outline, self.contour,
+                        self.fill_edge, self.shared, self.scale_bar):
+            self._overlays.addWidget(control)
+        self._overlays.addStretch()
+        self._display_row.addLayout(self._overlays, 1)
+        self._pager = QHBoxLayout()
+        self._pager.setSpacing(7)
+        field(self._pager, "Wafers / column", self.wafers_per_column)
+        self._pager.addSpacing(5)
+        field(self._pager, "Wafers / page", self.page_size)
+        self._pager.addSpacing(5)
+        self._pager.addWidget(self.page_back)
+        self._pager.addWidget(self.page_label)
+        self._pager.addWidget(self.page_next)
+        self._display_row.addLayout(self._pager)
+        self._display_row.setAlignment(self._pager, Qt.AlignmentFlag.AlignLeft)
+        bottom.installEventFilter(self)
+        controls.addWidget(bottom)
+        layout.addWidget(settings)
+
+    def _fit_toolbar(self):
+        required = self._overlays.minimumSize().width() + self._pager.minimumSize().width() + 10
+        available = self._toolbar_bottom.width()
+        self._display_row.setDirection(QBoxLayout.Direction.LeftToRight if available >= required
+                                       else QBoxLayout.Direction.TopToBottom)
 
     @property
     def figure(self):
@@ -635,6 +662,7 @@ class PlotPage(QWidget):
         size = getattr(self,'_effective_page_size',self.page_size.value())
         suffix = f' · {size} wafers/page' if size < self.page_size.value() else ''
         self.page_label.setText(f"Page {index + 1} / {pages}{suffix}")
+        self._fit_toolbar()
         self.page_back.setEnabled(index > 0)
         self.page_next.setEnabled(index < pages - 1)
 
@@ -883,6 +911,12 @@ class PlotPage(QWidget):
         self.status.setText(f"Could not update wafer graphics; current data is not drawn: {message}")
 
     def render_result(self, result):
+        # Scenes already run wafer first, then parameter. Wrap the same
+        # sequence without changing source indices or interpolated surfaces.
+        wafers, metrics = result.get("source_shape", result["shape"])
+        shape = wafer_grid_shape(wafers, metrics, self.wafers_per_column.value())
+        if shape != result["shape"]:
+            result = dict(result, source_shape=(wafers, metrics), shape=shape)
         for source in result['scenes']:
             if not source.get('skip'):
                 source['label'] = self.selection.get('labels',{}).get(source['wafer'],source['label'])
@@ -925,7 +959,9 @@ class PlotPage(QWidget):
                 or state['serial'] != self._render_serial):
             return
         try:
-            saved_view = self.capture_view() if state['preserve_view'] else None
+            refit = (self.zoom.currentText() == "Fit width" and self.result is not None
+                     and self.result["shape"] != result["shape"])
+            saved_view = self.capture_view() if state['preserve_view'] and not refit else None
             self.result = result
             self._pending_render = None
             self._update_captions()
@@ -1179,6 +1215,8 @@ class PlotPage(QWidget):
         self._submit_presentation(set())
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self._toolbar_bottom:
+            self._fit_toolbar()
         if event.type() == QEvent.Type.Wheel and self.result is not None:
             delta = event.angleDelta()
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

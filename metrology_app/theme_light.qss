@@ -179,17 +179,22 @@ QFrame#compareControls { background: #fafafa; border: 1px solid #e4e4e7; border-
 QFrame#sheetCard[dropPosition="before"] { border-top: 4px solid #2563eb; }
 QFrame#sheetCard[dropPosition="after"] { border-bottom: 4px solid #2563eb; }
 QFrame#parameterDropIndicator { background: #2563eb; border: none; border-radius: 2px; }
+QWidget#plotPage QSpinBox, QWidget#radiusPage QSpinBox, QToolButton#mapPageArrow { background: #ffffff; color: #18181b; border: 1px solid #d9d9de; border-radius: 5px; }
+QWidget#plotPage QSpinBox, QWidget#radiusPage QSpinBox { min-height: 30px; padding: 1px 5px; }
+QWidget#plotPage QSpinBox:focus, QWidget#radiusPage QSpinBox:focus, QToolButton#mapPageArrow:focus { border-color: #3b82f6; }
+QToolButton#mapPageArrow:hover { background: #f0f3f8; }
+QToolButton#mapPageArrow:disabled { color: #aaaaaf; }
 QLineEdit, QComboBox, QDoubleSpinBox { background: #ffffff; color: #18181b; border: 1px solid #d9d9de; border-radius: 5px; padding: 6px 8px; min-height: 20px; selection-background-color: #2563eb; selection-color: #ffffff; }
 QLineEdit:focus, QComboBox:focus { border-color: #2563eb; }
 QLineEdit:read-only { color: #4b4b53; background: #f7f7f8; }
 QDoubleSpinBox:disabled { color: #9a9aa0; background: #fafafa; border-color: #e9e9ec; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; }
 QComboBox::down-arrow { image: url("__ARROW_DOWN__"); width: 10px; height: 6px; }
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { subcontrol-origin: border; width: 16px; border: none; background: transparent; }
-QDoubleSpinBox::up-button { subcontrol-position: top right; }
-QDoubleSpinBox::down-button { subcontrol-position: bottom right; }
-QDoubleSpinBox::up-arrow { image: url("__ARROW_UP__"); width: 9px; height: 6px; }
-QDoubleSpinBox::down-arrow { image: url("__ARROW_DOWN__"); width: 9px; height: 6px; }
+QWidget#plotPage QSpinBox::up-button, QWidget#radiusPage QSpinBox::up-button, QDoubleSpinBox::up-button, QWidget#plotPage QSpinBox::down-button, QWidget#radiusPage QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-origin: border; width: 16px; border: none; background: transparent; }
+QWidget#plotPage QSpinBox::up-button, QWidget#radiusPage QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; }
+QWidget#plotPage QSpinBox::down-button, QWidget#radiusPage QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; }
+QWidget#plotPage QSpinBox::up-arrow, QWidget#radiusPage QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url("__ARROW_UP__"); width: 9px; height: 6px; }
+QWidget#plotPage QSpinBox::down-arrow, QWidget#radiusPage QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url("__ARROW_DOWN__"); width: 9px; height: 6px; }
 QComboBox QAbstractItemView { color: #18181b; background: #ffffff; selection-background-color: #2563eb; selection-color: #ffffff; border: 1px solid #d9d9de; }
 QTableView { background: #ffffff; alternate-background-color: #fafafa; color: #18181b; gridline-color: #ececef; border: 1px solid #d9d9de; selection-background-color: #e8e8ea; selection-color: #18181b; outline: none; }
 QTableView::item { padding-left: 7px; padding-right: 7px; }

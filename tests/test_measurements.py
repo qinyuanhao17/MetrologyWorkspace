@@ -9,6 +9,18 @@ from metrology_app.measurements import default_identity_columns, detect_measurem
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_reuse_choices_only_for_numeric_edits_outside_identity_and_grouping(self):
+        from metrology_app.input_planning import prepare_measurement_choices, same_measurement_choices
+        raw = pd.DataFrame({"Wafer ID": ["W1", "W1"], "Die Seq": ["1", "2"],
+                            "Group ID": ["1", "2"], "CD": ["3", "4"]})
+        _, metrics, candidates, *_ = prepare_measurement_choices(raw)
+        self.assertTrue(same_measurement_choices(raw, raw.assign(CD=["4.1", "NA"]), metrics, candidates))
+        for column in ("Wafer ID", "Die Seq", "Group ID", "CD"):
+            with self.subTest(column=column):
+                changed = raw.copy()
+                changed[column] = ["NA", "NA"] if column == "CD" else ["2", "3"]
+                self.assertFalse(same_measurement_choices(raw, changed, metrics, candidates))
+
     def test_default_identity_keeps_pad_only_when_it_varies(self):
         constant_pad = pd.DataFrame({"Wafer ID": ["W1", "W1", "W2", "W2"],
                                      "Lot ID": ["L1", "L1", "L2", "L2"],

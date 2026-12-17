@@ -280,9 +280,6 @@ class RadiusGrid(pg.GraphicsObject):
 
     def set_result(self, sources, shape, base, labels):
         previous, self.panels = self.panels, []
-        self.prepareGeometryChange()
-        rows, columns = shape
-        self.rect = QRectF(0, 0, columns*460, rows*420+30)
         for index, source in enumerate(sources):
             panel = previous[index] if index < len(previous) else None
             if panel is not None and panel.update_source(source):
@@ -301,6 +298,10 @@ class RadiusGrid(pg.GraphicsObject):
 
     def relayout(self, shape, base, labels):
         rows, columns = shape
+        rect = QRectF(0, 0, columns*460, rows*420+30)
+        if rect != self.rect:
+            self.prepareGeometryChange()
+            self.rect = rect
         grow = max(0, base-10)
         left, right, top, bottom = 60+7*grow, 30+4*grow, 75+8*grow, 55+6*grow
         wspace, hspace = .32+.02*grow, .48+.055*grow

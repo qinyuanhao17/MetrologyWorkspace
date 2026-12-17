@@ -1,9 +1,21 @@
 """Selectable wafer × parameter boxes, using native spreadsheet selection."""
 from PyQt6.QtCore import QItemSelection, QItemSelectionModel, QSignalBlocker, Qt, pyqtSignal
-from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidgetItem
+from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QSpinBox, QTableWidgetItem
 
 from .table_clipboard import attach_copy_feedback
 from .table_selection import RangeSelectionTableWidget
+
+
+def wafer_column_control():
+    control = QSpinBox()
+    control.setRange(1, 99)
+    control.setValue(1)
+    control.setFixedWidth(58)
+    control.setKeyboardTracking(False)
+    control.setAccessibleName("Wafers per column")
+    control.setToolTip(
+        "Place this many wafers side by side in each row, keeping each wafer's parameters together.")
+    return control
 
 
 class MapSelector(RangeSelectionTableWidget):

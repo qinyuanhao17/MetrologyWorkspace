@@ -296,6 +296,7 @@ class CorrelationRenderBatchTests(unittest.TestCase):
         child._set_checked_values(child.parameter_list, [f'P{i}' for i in range(50)])
         child.update_plan()
         page = child.correlation_page
+        child.tabs.setCurrentWidget(page)
         page.selector.selectAll()
         page.start_draw()
         self.assertIsNotNone(page._batch_state)

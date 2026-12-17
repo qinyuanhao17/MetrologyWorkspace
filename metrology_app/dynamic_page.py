@@ -11,7 +11,7 @@ import pyqtgraph as pg
 from PyQt6.QtCore import (
     QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRectF, Qt, QTimer, QUrl, pyqtSignal,
 )
-from PyQt6.QtGui import QDesktopServices, QFont, QKeySequence
+from PyQt6.QtGui import QDesktopServices, QFont, QFontMetrics, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton,
@@ -22,9 +22,9 @@ from pyqtgraph.graphicsItems.LegendItem import ItemSample, LegendItem
 from . import dynamic_grr
 from .background_task import LatestTask
 from .data import die_sequence_column
-from .dynamic import (_sort_measurement_labels, changed_dynamic_parameters, dynamic_pivot,
+from .dynamic import (changed_dynamic_parameters, dynamic_pivot,
                       prepare_dynamic_frame, selected_measurement_rows)
-from .dynamic_detrend import MIN_R_SQUARED, VALIDATION_HELP, detrend
+from .dynamic_detrend import METHODS, MIN_R_SQUARED, VALIDATION_HELP, detrend
 from .plotting import InteractivePlotWidget
 from .settings import get_settings
 from .sheet import clipboard_rows
@@ -87,6 +87,15 @@ class DynamicPivotModel(QAbstractTableModel):
         self.frame = pd.DataFrame()
         self.cell_sources = {}
         self.edit_callback = None
+        self.raw_columns = set()
+        self.detrended = False
+
+    def set_detrend_columns(self, fits):
+        self.detrended = bool(fits)
+        raw = {die for die, fit in fits.items() if not fit.valid}
+        if self.raw_columns != raw:
+            self.raw_columns = raw
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columnCount() - 1)
 
     def set_frame(self, frame, cell_sources=None, edit_callback=None):
         self.beginResetModel()
@@ -99,13 +108,9 @@ class DynamicPivotModel(QAbstractTableModel):
         """Keep the editor and its selection alive for a same-shape update."""
         old = self.frame
         self.frame = frame.copy()
-        for column in range(len(frame.columns)):
-            changed = ~(old.iloc[:, column].eq(frame.iloc[:, column])
-                        | (old.iloc[:, column].isna() & frame.iloc[:, column].isna()))
-            rows = np.flatnonzero(changed.to_numpy())
-            if len(rows):
-                self.dataChanged.emit(self.index(int(rows[0]), column),
-                                      self.index(int(rows[-1]), column))
+        # ResizeToContents measures the whole table on each signal.
+        if not old.equals(frame):
+            self.dataChanged.emit(self.index(0, 0), self.index(len(frame) - 1, len(frame.columns) - 1))
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.frame)
@@ -113,14 +118,17 @@ class DynamicPivotModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.frame.columns)
 
+    @staticmethod
+    def display_text(value):
+        if pd.isna(value):
+            return ""
+        return f"{float(value):.8g}" if isinstance(value, (float, np.floating)) else str(value)
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         if role == Qt.ItemDataRole.DisplayRole:
-            value = self.frame.iat[index.row(), index.column()]
-            if pd.isna(value):
-                return ""
-            return f"{float(value):.8g}" if isinstance(value, (float, np.floating)) else str(value)
+            return self.display_text(self.frame.iat[index.row(), index.column()])
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignCenter
         if self.frame.index[index.row()] == "3 Sigma":
@@ -137,7 +145,7 @@ class DynamicPivotModel(QAbstractTableModel):
             column = self.frame.columns[section]
             if isinstance(column, tuple) and len(column) >= 2:
                 return f"{column[0]}\nDie {column[1]}"
-            return f"Die {column}"
+            return f"Die {column} (Raw)" if column in self.raw_columns else f"Die {column}"
         return str(self.frame.index[section])
 
     def flags(self, index):
@@ -163,7 +171,9 @@ class DynamicPivotModel(QAbstractTableModel):
         if not targets:
             return False
         self.edit_callback({source: value for source, value in targets.values()})
-        self._show_edits({cell: value for cell, (_source, value) in targets.items()})
+        # A raw edit needs the entire trend recalculated before it can be displayed.
+        if not self.detrended:
+            self._show_edits({cell: value for cell, (_source, value) in targets.items()})
         return True
 
     def _show_edits(self, changes):
@@ -209,6 +219,20 @@ class DynamicPivotView(RangeSelectionTableView):
         model.dataChanged.connect(self.clipboard_outline.clear)
         if history is not None:
             history.changed.connect(self.clipboard_outline.clear)
+
+    def sizeHintForColumn(self, column):
+        # Measure these plain-text cells in one pass instead of querying every
+        # delegate role on every refresh. The summary row uses bold text.
+        model = self.model()
+        if not 0 <= column < model.columnCount():
+            return -1
+        normal = self.fontMetrics()
+        font = self.font()
+        font.setBold(True)
+        bold = QFontMetrics(font)
+        width = max(((bold if row == "3 Sigma" else normal).horizontalAdvance(model.display_text(value))
+                     for row, value in model.frame.iloc[:, column].items()), default=0)
+        return width + 22  # Item padding, focus margins and grid line.
 
     def undo_stack(self):
         """The Data sheet's history, so one Ctrl+Z undoes one edit anywhere."""
@@ -296,7 +320,12 @@ class DynamicPage(QWidget):
         self.parameter_models = {}
         self.parameter_tables = {}
         self.parameter_sections = []
+        self._raw_pivots = {}
+        self._fit_cache = {}
+        self._summary_views = {}
+        self._method_labels = {}
         self.detrend_method = "raw"
+        self.show_raw_bars = True
         self.detrend_r_squared = MIN_R_SQUARED
         self.detrend_results = {}
         self.detrend_models = {}
@@ -424,17 +453,22 @@ class DynamicPage(QWidget):
 
     def set_input(self, frame, selection):
         changed = changed_dynamic_parameters(self.frame, frame, self.selection, selection)
+        columns_changed = not self.frame.columns.equals(frame.columns)
         if not self.isVisible() and (changed is None or changed):
             self._cancel_grr()
         self.frame = pd.DataFrame(frame).copy()
         self.selection = dict(selection)
         if (changed is not None and self.parameter_models
-                and self._update_parameters(changed)):
+                and self._update_parameters(changed, columns_changed)):
             self._refresh_grr()
             return
         self.refresh()
 
-    def _update_parameters(self, changed):
+    @property
+    def raw_pivots(self):
+        return self._raw_pivots
+
+    def _update_parameters(self, changed, columns_changed=False):
         """Recalculate only edited parameters; retain all widgets and zooms."""
         if not changed:
             return True
@@ -449,27 +483,60 @@ class DynamicPage(QWidget):
                or not pivot.columns.equals(self.parameter_models[parameter].frame.columns)
                for parameter, pivot in pivots.items()):
             return False
+        for parameter, pivot in pivots.items():
+            pivot = self._display_pivot(parameter, pivot)
+            model = self.parameter_models[parameter]
+            if columns_changed:
+                model.cell_sources = self._pivot_cell_sources(
+                    prepared, selected.index, pivot, self.frame.columns.get_loc(parameter), die_column)
+            model.update_values(pivot)
+            model.set_detrend_columns(self.detrend_results.get(parameter, {}))
+            if parameter in self.detrend_models:
+                self.detrend_models[parameter].update_values(self._detrend_summary(parameter))
+        self.refresh_bars(pivots)
+        return True
+
+    def refresh_bars(self, changed=None):
         parameters = list(self.parameter_models)
         comparison = len(parameters) > 1
         dies = list(dict.fromkeys(die for model in self.parameter_models.values()
                                   for die in model.frame.columns))
-        for parameter, pivot in pivots.items():
-            self.parameter_models[parameter].update_values(pivot)
-            self._calculate_detrend(parameter, pivot)
-            if parameter in self.detrend_models:
-                self.detrend_models[parameter].update_values(self._detrend_summary(parameter))
-            index = parameters.index(parameter)
+        for index, parameter in enumerate(parameters):
+            if changed is not None and parameter not in changed:
+                continue
+            pivot = self.parameter_models[parameter].frame
             bars = self.bar_items[index + (len(parameters) if comparison else 0)]
             self._update_bars(bars, parameter, pivot, pivot.columns)
             if comparison:
-                offset = (index - (len(parameters) - 1) / 2.0) * .78 / len(parameters)
+                offset = (index - (len(parameters) - 1) / 2.0) * (.78 / len(parameters))
                 self._update_bars(self.bar_items[index], parameter, pivot, dies, offset)
-        return True
+        self._update_sigma_labels()
 
-    def _calculate_detrend(self, parameter, pivot):
-        if self.detrend_method != "raw":
-            self.detrend_results[parameter] = detrend(
-                pivot.iloc[:-1], self.detrend_method, min_r_squared=self.detrend_r_squared)
+    def _update_sigma_labels(self):
+        if self.detrend_method == "raw":
+            return
+        for plot in self.plots:
+            mixed = any(getattr(item, "has_raw_bars", False) for item in plot.getPlotItem().items)
+            label = "Detrended 3 Sigma"
+            if mixed:
+                label = "3 Sigma (faded = raw)" if self.show_raw_bars else "3 Sigma (includes raw)"
+            plot.setLabel("left", label)
+
+    def _display_pivot(self, parameter, pivot):
+        """Use the same full-cycle correction for the grid, bars and GRR inputs."""
+        if self._raw_pivots.get(parameter) is not pivot:
+            self._fit_cache.pop(parameter, None)
+            self._raw_pivots[parameter] = pivot
+        if self.detrend_method == "raw":
+            return pivot
+        pivot = pivot.copy()
+        fits = detrend(pivot.iloc[:-1], self.detrend_method, min_r_squared=self.detrend_r_squared,
+                       fit_cache=self._fit_cache.setdefault(parameter, {}))
+        self.detrend_results[parameter] = fits
+        for die, fit in fits.items():
+            if fit.valid:
+                pivot[die] = np.append(fit.corrected, fit.sigma)
+        return pivot
 
     def _detrend_summary(self, parameter):
         return pd.DataFrame({
@@ -478,16 +545,22 @@ class DynamicPage(QWidget):
             for die, fit in self.detrend_results[parameter].items()
         }, index=["Raw 3 Sigma", "Detrended 3 Sigma", "Trend amplitude", "Fit R²", "Validation", "Fit parameters"])
 
-    def _bar_values(self, parameter, pivot):
-        if self.detrend_method != "raw":
-            return pd.Series({die: fit.sigma for die, fit in self.detrend_results[parameter].items()}, dtype=float)
-        return pivot.loc["3 Sigma"]
-
     def _update_bars(self, bars, parameter, pivot, dies, offset=0):
-        sigma = self._bar_values(parameter, pivot).reindex(dies).to_numpy(float)
+        sigma = pivot.loc["3 Sigma"].reindex(dies).to_numpy(float)
+        brushes = None
+        if self.detrend_method != "raw":
+            fits = self.detrend_results[parameter]
+            fallback = np.array([not fits[die].valid for die in dies]) & np.isfinite(sigma)
+            bars.has_raw_bars = fallback.any()
+            if self.show_raw_bars and bars.has_raw_bars:
+                colour = bars.opts["brush"].color()
+                colour.setAlphaF(.35)
+                faded = pg.mkBrush(colour)
+                brushes = [faded if missing else bars.opts["brush"]
+                           for missing, value in zip(fallback, sigma) if np.isfinite(value)]
         finite = np.isfinite(sigma)
         x = np.arange(1, len(dies) + 1, dtype=float) + offset
-        bars.setOpts(x=x[finite], height=sigma[finite])
+        bars.setOpts(x=x[finite], height=sigma[finite], brushes=brushes)
         bars._selection_rows = [self._die_source_rows.get(str(die), []) for die, valid in zip(dies, finite) if valid]
 
     def set_data_model(self, model):
@@ -568,7 +641,7 @@ class DynamicPage(QWidget):
             self._refresh_grr()
             return
         try:
-            rows = self._selected_rows().drop(columns=["Cycle"], errors="ignore")
+            rows = self._selected_rows()
             die_column = self.selection.get("die_column") or die_sequence_column(rows.columns)
             prepared = prepare_dynamic_frame(rows, die_column=die_column)
             source_rows = list(rows.index)
@@ -583,16 +656,18 @@ class DynamicPage(QWidget):
             self._refresh_grr()
             return
 
-        dies = prepared[die_column]
+        # Every parameter keeps the same axes, including wholly missing rows and columns.
+        first = pivots[parameters[0]]
         self._grr_axes = (
-            _sort_measurement_labels(prepared["Cycle"].dropna().unique())[:dynamic_grr.CYCLE_COUNT],
-            _sort_measurement_labels(dies.dropna().unique())[:dynamic_grr.DIE_COUNT],
+            first.index[:-1][:dynamic_grr.CYCLE_COUNT].tolist(),
+            first.columns[:dynamic_grr.DIE_COUNT].tolist(),
         )
+        dies = prepared[die_column]
         self._die_source_rows = {}
         for die, row in zip(dies, source_rows):
             self._die_source_rows.setdefault(str(die), []).append(int(row))
         for parameter, pivot in pivots.items():
-            self._calculate_detrend(parameter, pivot)
+            pivots[parameter] = self._display_pivot(parameter, pivot)
         if len(parameters) > 1:
             self._add_comparison_plot(parameters, pivots)
         for index, parameter in enumerate(parameters):
@@ -608,6 +683,7 @@ class DynamicPage(QWidget):
                 parameter, pivots[parameter],
                 SERIES_COLOURS[index % len(SERIES_COLOURS)],
             )
+        self._update_sigma_labels()
         self._refresh_grr()
         self.plot = self.plots[0]
         self.pivot_model = self.parameter_models[parameters[0]]
@@ -644,6 +720,10 @@ class DynamicPage(QWidget):
         self.detrend_results = {}
         self.detrend_models = {}
         self.plots = []
+        self._raw_pivots.clear()
+        self._fit_cache.clear()
+        self._summary_views.clear()
+        self._method_labels.clear()
         self._grr_labels.clear()
         self._grr_axes = ((), ())
 
@@ -694,11 +774,14 @@ class DynamicPage(QWidget):
 
         heading = QHBoxLayout()
         heading.addWidget(QLabel(str(parameter), objectName="sectionTitle"))
+        self._method_labels[parameter] = QLabel()
+        heading.addWidget(self._method_labels[parameter])
         heading.addStretch()
         section_layout.addLayout(heading)
 
         model = DynamicPivotModel(section)
         model.set_frame(pivot, cell_sources, self._edit_pivot_cells)
+        model.set_detrend_columns(self.detrend_results.get(parameter, {}))
         table = DynamicPivotView(model, self.data_model)
         table.setObjectName("dynamicParameterTable")
         table.setAccessibleName(f"Dynamic pivot — {parameter}")
@@ -716,29 +799,72 @@ class DynamicPage(QWidget):
             )
         section_layout.addWidget(table)
 
-        if parameter in self.detrend_results:
-            summary = self._detrend_summary(parameter)
-            summary_model = DynamicPivotModel(section)
-            summary_model.set_frame(summary)
-            summary_view = DynamicPivotView(summary_model)
-            summary_view.setAccessibleName(f"Detrend results — {parameter}")
-            summary_view.setToolTip(VALIDATION_HELP)
-            summary_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            summary_view.setFixedHeight(summary_view.horizontalHeader().sizeHint().height() + len(summary) * 28 + 22)
-            section_layout.addWidget(summary_view)
-            self.detrend_models[parameter] = summary_model
-
+        self._update_summary(parameter, section)
         self.parameter_models[parameter] = model
         self.parameter_tables[parameter] = table
         self.parameter_sections.append(section)
         self.table_layout.addWidget(section)
 
+    def _update_summary(self, parameter, section):
+        active = self.detrend_method != "raw"
+        label = self._method_labels[parameter]
+        label.setVisible(active)
+        view = self._summary_views.get(parameter)
+        if not active:
+            if view is not None:
+                view.hide()
+            self.detrend_models.pop(parameter, None)
+            return
+        label.setText(f"{METHODS[self.detrend_method]} · Edits change raw data")
+        summary = self._detrend_summary(parameter)
+        if view is None:
+            model = DynamicPivotModel(section)
+            model.set_frame(summary)
+            view = DynamicPivotView(model)
+            view.setAccessibleName(f"Detrend results — {parameter}")
+            view.setToolTip(VALIDATION_HELP)
+            view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            view.setFixedHeight(view.horizontalHeader().sizeHint().height() + len(summary) * 28 + 22)
+            section.layout().addWidget(view)
+            self._summary_views[parameter] = view
+        else:
+            view.model().update_values(summary)
+            view.show()
+        self.detrend_models[parameter] = view.model()
+
+    def apply_detrend(self, method, threshold):
+        previous = self.detrend_method
+        self.detrend_method = method
+        self.detrend_r_squared = threshold
+        if previous == method and method in ("raw", "drift", "mean_drift"):
+            return
+        self.detrend_results = {}
+        for parameter, section in zip(self.parameter_models, self.parameter_sections):
+            pivot = self._display_pivot(parameter, self._raw_pivots[parameter])
+            model = self.parameter_models[parameter]
+            model.update_values(pivot)
+            model.set_detrend_columns(self.detrend_results.get(parameter, {}))
+            self._update_summary(parameter, section)
+        if (previous == "raw") != (method == "raw"):
+            for plot, (parameter, pivot) in zip(self.plots[-len(self.parameter_models):], self._raw_pivots.items()):
+                plot.setTitle(self._parameter_title(parameter, pivot))
+                if method == "raw":
+                    plot.setLabel("left", "3 Sigma (nm)")
+            if method == "raw" and len(self.parameter_models) > 1:
+                self.plots[0].setLabel("left", "3 Sigma (nm)")
+        self.refresh_bars()
+        self._refresh_grr()
+
     @staticmethod
     def _set_die_ticks(plot, dies):
-        x = np.arange(1, len(dies) + 1, dtype=float)
-        plot.getAxis("bottom").setTicks([
-            [(float(position), str(label)) for position, label in zip(x, dies)]
-        ])
+        count = len(dies)
+        step = max(1, (count + 12) // 13)
+        plot.getAxis("bottom").setTicks([[
+            (float(i + 1), str(dies[i])) for i in range(0, count, step)
+        ]])
+        center = (count + 1) / 2
+        half_span = max(count, 13) / 2
+        plot.setXRange(center - half_span, center + half_span, padding=0)
 
     def _add_comparison_plot(self, parameters, pivots):
         plot = self._new_plot(None)
@@ -780,9 +906,12 @@ class DynamicPage(QWidget):
             legend.addItem(bars, parameter)
             self.bar_items.append(bars)
 
-    def _add_parameter_plot(self, parameter, pivot, colour):
+    def _parameter_title(self, parameter, pivot):
         units = " (nm)" if self.detrend_method == "raw" else ""
-        plot = self._new_plot(f"{max(0, len(pivot.index) - 1)} Cycles Dynamic of {parameter}{units}")
+        return f"{max(0, len(pivot.index) - 1)} Cycles Dynamic of {parameter}{units}"
+
+    def _add_parameter_plot(self, parameter, pivot, colour):
+        plot = self._new_plot(self._parameter_title(parameter, pivot))
         dies = list(pivot.columns)
         self._set_die_ticks(plot, dies)
         bars = pg.BarGraphItem(
@@ -820,14 +949,15 @@ class DynamicPage(QWidget):
 
     def set_grr_report_path(self, path):
         self._saved_grr_report = Path(path) if path is not None else None
-        self._grr_saved_inputs = (self.frame, self.selection) if path is not None else None
+        self._grr_saved_inputs = self._grr_measurements() if path is not None else None
         self._refresh_grr_report_path()
+        if self.isVisible() and not dynamic_grr.cached_template_path().is_file():
+            self._refresh_grr()
 
     def _refresh_grr_report_path(self):
         report = None
         if self._grr_saved_inputs is not None and self._saved_grr_report.is_file():
-            saved_frame, saved_selection = self._grr_saved_inputs
-            if self.selection == saved_selection and (self.frame is saved_frame or self.frame.equals(saved_frame)):
+            if self._grr_measurements() == self._grr_saved_inputs:
                 report = self._saved_grr_report
         if report is None and self._grr_report is not None:
             try:
@@ -937,6 +1067,13 @@ class DynamicPage(QWidget):
         self.grr_status.clear()
         if not installed:
             self._cancel_grr()
+            if self.isVisible() and (self._grr_requested or self._saved_grr_report):
+                valid, errors = self._grr_measurements()
+                ratings = dynamic_grr.saved_ratings(self._saved_grr_report, valid) if self._saved_grr_report else {}
+                self._grr_messages = {name: (error, "") for name, error in errors.items()}
+                self._record_grades(ratings.items())
+                status = "Showing saved GRR ratings." if ratings else "GRR template missing."
+                self.grr_status.setText(f"{status} Use Load GRR to recalculate.")
         elif self.isVisible():
             valid, errors = self._grr_measurements()
             if self.parameter_models and (activate or not self._grr_requested):
@@ -972,8 +1109,12 @@ class DynamicPage(QWidget):
     def _accept_grr(self, report):
         self._grr_report = report
         self._refresh_grr_report_path()
+        self._record_grades(report.results)
+        self._show_grr_results()
+
+    def _record_grades(self, results):
         palette = GRR_COLOURS["dark" if get_settings().get("theme") == "dark" else "light"]
-        for name, text in report.results:
+        for name, text in results:
             grade = text.strip().casefold().rstrip(".!")
             if grade in ("excellent", "excelent", "exellent"):
                 colour = palette[0]
@@ -981,7 +1122,6 @@ class DynamicPage(QWidget):
                 index = self._grr_grades.setdefault(grade, len(self._grr_grades) % (len(palette) - 1))
                 colour = palette[index + 1]
             self._grr_messages[name] = (f"GRR: {text}", colour)
-        self._show_grr_results()
 
     def _fail_grr(self, error):
         for name, _ in self._grr_job.parameters:

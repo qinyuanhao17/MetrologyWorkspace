@@ -88,7 +88,11 @@ def prepare_linked_values(frame, baseline, *, cancelled=None):
     if baseline is None:
         return None
     previous = baseline['document']
-    document = frame.fillna('').astype(str).reset_index(drop=True)
+    if (all(dtype == object for dtype in frame.dtypes)
+            and pd.api.types.infer_dtype(frame.to_numpy(copy=False).ravel('K'), skipna=False) == 'string'):
+        document = frame.reset_index(drop=True)
+    else:
+        document = frame.fillna('').astype(str).reset_index(drop=True)
     document.columns = [str(name) for name in document.columns]
     try:
         same_attributes = (document.attrs == previous.attrs

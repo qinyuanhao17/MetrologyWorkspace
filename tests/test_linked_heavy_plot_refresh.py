@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import pandas as pd
+from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -42,7 +43,7 @@ class SmallSourceGraphicsTests(unittest.TestCase):
             pending = self.parent.linked_updates_pending or self.parent._auto_run_pending
             pending |= self.parent._raw_keyboard_timer.isActive()
             pending |= child.refresh_timer.isActive()
-            for name in ('plot_page', 'correlation_page', 'sequence_page'):
+            for name in ('plot_page', 'correlation_page', 'sequence_page', 'wafer_statistics_page'):
                 page = getattr(child, name, None)
                 pending |= bool(getattr(page, 'background_render_pending', False))
                 pending |= any(getattr(page, timer, None) is not None
@@ -62,6 +63,7 @@ class SmallSourceGraphicsTests(unittest.TestCase):
         child.update_plan()
         self.finish(child)
         page = child.correlation_page
+        child.tabs.setCurrentWidget(page)
         page.min_rsq.setValue(0)
         page.page_size.setCurrentText(str(size))
         page.selector.selectAll()
@@ -89,6 +91,100 @@ class SmallSourceGraphicsTests(unittest.TestCase):
         self.update(child, deferred=True)
         assert_copied_workbook_raw(child.raw_model.document_frame(), self.parent.raw_model.document_frame())
         self.assertEqual(len(child.correlation_page.plot_widgets), 10)
+
+    def test_continuous_raw_edits_publish_once_after_input_stops(self):
+        child = self.correlation(12)
+        self.parent.show()
+        self.parent.activateWindow()
+        view = self.parent.raw_view
+        view.setFocus()
+        QTest.qWait(50)
+        model = self.parent.raw_model
+        column = self.frame.columns.get_loc('P0')
+        with patch.object(self.parent, 'run_analysis', wraps=self.parent.run_analysis) as run, \
+                patch.object(self.parent._linked_task, 'submit', wraps=self.parent._linked_task.submit) as submit:
+            for row in range(1, 5):
+                value = str(100 + row)
+                view.setCurrentIndex(model.index(row, column))
+                QTest.keyClick(view, Qt.Key.Key_F2)
+                editor = APP.focusWidget()
+                self.assertTrue(view.isAncestorOf(editor))
+                editor.selectAll()
+                QTest.keyClicks(editor, value)
+                QTest.qWait(165)  # The preceding cell's debounce expires while typing.
+                QTest.keyClick(editor, Qt.Key.Key_Return)
+                QTest.qWait(15)  # Qt queues the editor's Return commit.
+                self.assertEqual(model.document_frame().iat[row - 1, column], value)
+                run.assert_not_called()
+                submit.assert_not_called()
+            self.finish(child)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(submit.call_count, 1)
+        assert_copied_workbook_raw(child.raw_model.document_frame(), model.document_frame())
+        self.assertTrue(child.correlation_page.ready)
+
+    def test_hidden_plots_wait_for_latest_source_and_export(self):
+        from metrology_app.analysis_export import capture_window
+        child = self.correlation(12)
+        page = child.correlation_page
+        trend = child.sequence_page
+        trend.selector.selectAll()
+        trend.draw_plot()
+        child.tabs.setCurrentIndex(1)
+        column = self.frame.columns.get_loc('P0')
+        for value in ('111', '222'):
+            self.parent.raw_model.edit({(1, column): value})
+            self.finish(child)
+            self.assertFalse(page.ready)
+            self.assertFalse(trend.ready)
+            self.assertEqual(child.raw_model.document_frame().P0.iloc[0], value)
+        child.tabs.setCurrentWidget(page)
+        self.finish(child)
+        self.assertTrue(page.ready, page.status.text())
+        self.assertFalse(trend.ready)
+        fit = next(f.sources[0].fit for f in page.all_fits if f.x_name == 'P0')
+        self.assertEqual(fit.x[0], 222)
+        report = capture_window(child)
+        self.assertTrue(any(plot['sheet'] == 'Trend' for plot in report['plots']))
+        self.assertTrue(trend.ready)
+
+    def test_filtered_trend_releases_hidden_panels_and_draws_latest_on_selection(self):
+        from PyQt6 import sip
+        from PyQt6.QtCore import QEvent
+        child = self.correlation(6)
+        page = child.sequence_page
+        child.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+        page.parameter_filter.set_selection('P1')
+        old = page.panel_hosts[0]
+        self.parent.raw_model.edit({(1, self.frame.columns.get_loc('P0')): '333'})
+        self.finish(child)
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertTrue(sip.isdeleted(old))
+        self.assertEqual(len(page.plot_widgets), 1)
+        self.assertEqual(len(page.panel_specs), 5)
+        page.parameter_filter.set_selection('P0')
+        self.finish(child)
+        self.assertEqual(page.plot_widgets[0].listDataItems()[0].yData[0], 333)
+        page.parameter_filter.set_selection(None)
+        self.finish(child)
+        self.assertEqual(len(page.plot_widgets), 5)
+
+    def test_filtered_statistics_keep_background_refresh_after_first_edit(self):
+        child = self.correlation(6)
+        page = child.wafer_statistics_page
+        child.tabs.setCurrentWidget(page)
+        page.selector.selectAll()
+        page.draw_plot()
+        page.parameter_filter.set_selection("P0")
+        for value in ("99", "100"):
+            with patch.object(self.parent._linked_task, "submit", wraps=self.parent._linked_task.submit) as submit:
+                self.parent.raw_model.edit({(1, self.frame.columns.get_loc("P0")): value})
+                self.finish(child)
+                submit.assert_called()
+            self.assertTrue(page.ready, page.status.text())
+            self.assertEqual(len(page.plot_widgets), 2)
 
     def test_light_correlation_retains_small_source_shortcut(self):
         child = self.correlation(6)

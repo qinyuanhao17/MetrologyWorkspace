@@ -713,12 +713,29 @@ class _TrendPlotWidget(InteractivePlotWidget):
         title_font = self.title_label.font()
         title_font.setPointSizeF(11.0)
         self.title_label.setFont(title_font)
-        self.card_checkbox = QCheckBox("Card", self)
+        self.card_checkbox = QCheckBox("Calibration", self)
         self.card_checkbox.setObjectName("trendCardToggle")
         self.card_checkbox.setToolTip(
-            "Show PMISH after applying the fitted Card; clear to show Raw Data."
+            "Show calibrated values for this parameter. Uncheck to show raw data."
         )
         self.card_checkbox.adjustSize()
+
+    def bind_legend_visibility(self, hidden, key):
+        # Single-wafer and group refreshes can replace the entire plot widget.
+        self._hidden_trends = hidden
+        self._trend_key = key
+        place_legend_above_frame(self).sigSampleClicked.connect(self._legend_clicked)
+
+    def _legend_clicked(self, curve):
+        # Both renderers store raw then reference, regardless of legend order.
+        for role, item in enumerate(self._match_trend_curves):
+            if item is curve:
+                key = (self._trend_key, role)
+                if item.isVisible():
+                    self._hidden_trends.discard(key)
+                else:
+                    self._hidden_trends.add(key)
+                break
 
     def _return_reference_to_primary(self):
         if self._right_curve is not None:
@@ -733,6 +750,9 @@ class _TrendPlotWidget(InteractivePlotWidget):
 
     def set_dual_y_axes(self, enabled, title, labels):
         curves = getattr(self, "_match_trend_curves", ())
+        for role, curve in enumerate(curves):
+            if (self._trend_key, role) in self._hidden_trends:
+                curve.hide()
         if enabled and len(curves) == 2:
             color = "#ed7d31"
             if self.secondary_views:
@@ -844,6 +864,7 @@ class MatchingWindow(QMainWindow):
         self._displayed_raw_mode = "preview"
         self._raw_sources = {"preview": "No data", "final": "No data"}
         self._trend_card_state = {}
+        self._hidden_trends = set()
         self._statistics_state = {}
         self._plot_layout_states = {}
         self._single_wafer_checks = {"preview": {}, "final": {}}
@@ -1119,6 +1140,7 @@ class MatchingWindow(QMainWindow):
             close_children(self)
         self._close_stage_workspaces(tuple(self._stage_windows))
         self._clear_plot_groups()
+        self._hidden_trends.clear()
         with QSignalBlocker(self.trend_dual_y_axes_action):
             self.trend_dual_y_axes_action.setChecked(dual_y_axes)
         self._filename_fields = dict(filename_fields)
@@ -2402,7 +2424,7 @@ class MatchingWindow(QMainWindow):
         for label in plot.findChildren(QLabel):
             label.setStyleSheet("color: #20242a; background: transparent;")
         for check in plot.findChildren(QCheckBox):
-            check.setStyleSheet("color: #20242a; background: transparent;")
+            check.setStyleSheet("QCheckBox { color: #20242a; background: transparent; }")
         plain_y_axes(plot)
         return plot
 
@@ -2683,16 +2705,20 @@ class MatchingWindow(QMainWindow):
         self._selection_columns_missing = used - available
 
     def _refresh_match_wafer_choices(self, raw):
-        from .input_planning import prepare_measurement_choices
+        from .input_planning import prepare_measurement_choices, same_measurement_choices
 
         panel = self.wafer_panel
         stage = self.result_mode.currentText().lower()
         state = self._wafer_panel_states[stage]
         groups = state.get("group_columns")
         choice = (stage, None if groups is None else tuple(groups))
+        if (choice == self._wafer_panel_choice and raw is not self._wafer_panel_source
+                and same_measurement_choices(self._wafer_panel_source, raw,
+                                             self._wafer_panel_metrics, self._wafer_panel_actions)):
+            self._wafer_panel_source = raw
         if raw is not self._wafer_panel_source or choice != self._wafer_panel_choice:
             panel.die_picker.set_columns(raw.columns)
-            counts, _, candidates, selected, primary, measurements = prepare_measurement_choices(
+            counts, self._wafer_panel_metrics, candidates, selected, primary, measurements = prepare_measurement_choices(
                 raw, groups is None, groups or (),
             )
             if list(self._wafer_panel_actions) != candidates:
@@ -2999,7 +3025,11 @@ class MatchingWindow(QMainWindow):
         """Coalesce valid post-run edits into one layout-preserving analysis."""
         if not self._auto_run_enabled or self.group_controls.pending:
             return
-        if self.raw_view.keyboard_editing:
+        # Cell editor commits arrive outside the view's paste/undo key handler.
+        # Give consecutive edits the same quiet period on costly linked workbooks.
+        linked_edit = (self._stage_windows and self.raw_view.model().changed_cells is not None
+                       and (self._active_raw_frame().size >= 8192 or self._heavy_linked_graphics()))
+        if self.raw_view.keyboard_editing or linked_edit:
             self._auto_run_pending = True
             self._raw_keyboard_timer.start()
             return
@@ -3014,11 +3044,13 @@ class MatchingWindow(QMainWindow):
     def _run_paste_analysis(self):
         if self._raw_keyboard_timer.isActive():
             return  # An older zero-delay callback cannot bypass the latest keys.
-        if self.raw_view.keyboard_editing:
-            self._raw_keyboard_timer.start()  # A modal paste-size decision is still open.
-            return
         if not self._auto_run_pending:
             return  # An explicit analysis/export already covered this request.
+        if (self.raw_view.keyboard_editing or
+                (self._stage_windows and self.raw_view.state() == self.raw_view.State.EditingState)):
+            # A modal paste decision or the next cell editor is still open.
+            self._raw_keyboard_timer.start()
+            return
         self._auto_run_pending = False
         view_state = self._pending_auto_view_state
         self._pending_auto_view_state = None
@@ -3813,7 +3845,11 @@ class MatchingWindow(QMainWindow):
     @staticmethod
     def _default_correlation_window_factory():
         from .correlation_window import CorrelationWindow
-        return CorrelationWindow()
+        window = CorrelationWindow()
+        # The owner creates a new instance on reopen. Release the old Qt
+        # widget tree on accepted close, even while Python cycles remain.
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        return window
 
     def _configure_window_button(self, button, kind, stage):
         button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -4393,9 +4429,13 @@ class MatchingWindow(QMainWindow):
                 continue
             kind, _stage = context
             if kind == 'correlation':
-                if any(len(getattr(getattr(child, name, None), 'plot_widgets', ())) > 6
-                       for name in ('correlation_page', 'sequence_page')):
-                    return True
+                # Filtered Trend grids own only the displayed widgets, but
+                # preparing the source still covers the full selection.
+                for name in ('correlation_page', 'sequence_page', 'wafer_statistics_page'):
+                    page = getattr(child, name, None)
+                    if max(len(getattr(page, 'plot_widgets', ())),
+                           len(getattr(page, 'panel_specs', ()))) > 6:
+                        return True
             elif kind == 'map' and (self._workspace_data_follows_workbook()
                                    or getattr(child, '_copy_from_wkb', False)):
                 page = getattr(child, 'plot_page', None)
@@ -4408,9 +4448,13 @@ class MatchingWindow(QMainWindow):
         """Prepare one owned source version; newer edits replace its request."""
         if not self._stage_windows or self._syncing_stage_windows:
             return
-        if self._main_plot_refresh is not None:
-            # Finish the bounded main-plot steps before the child data worker
-            # competes with them for Python execution and large array copies.
+        model = self.final_raw_model if self.result_mode.currentText().lower() == 'final' else self.raw_model
+        hint = getattr(self, '_linked_value_hint', None)
+        sparse = (hint is not None and hint[:2] == (id(model), model.revision)
+                  and hint[2] * 4 < self._active_raw_frame().size)
+        # Only overlap small edits with the main plots. Bulk replacements
+        # compete with those plots for both Python time and array copies.
+        if self._main_plot_refresh is not None and (book is None or not sparse):
             self._linked_prepare_timer.start()
             return
         if any(not isinstance(child, QWidget) for child in self._stage_windows):
@@ -4452,25 +4496,20 @@ class MatchingWindow(QMainWindow):
                 options["reference"] = child.reference_model.frame().copy(deep=True)
                 options["trend_groups"] = deepcopy(child.selection.get("groups", {}))
                 baseline = getattr(child, 'linked_value_baseline', None)
-                model = self.final_raw_model if self.result_mode.currentText().lower() == 'final' else self.raw_model
-                hint = getattr(self, '_linked_value_hint', None)
-                sparse = (hint is not None and hint[:2] == (id(model), model.revision)
-                          and hint[2] * 4 < inputs[1].size)
                 options['value_baseline'] = baseline() if follows and sparse and callable(baseline) else None
             descriptors.append((id(child), kind, stage, follows,
                                 bool(getattr(child.model, "clipboard_locks", ())), options))
             if follows or getattr(child, "_copy_reference_from_wkb", False):
                 self._set_child_refresh_pending(child, True)
                 child.statusBar().showMessage("Updating from Match Workbook…")
+        self._linked_prepare_timer.stop()
         self._linked_update_pending = True
         self._queued_stage_inputs = inputs
-        source_model = (self.final_raw_model if self.result_mode.currentText().lower() == 'final'
-                        else self.raw_model)
-        source = source_model._literal_source(inputs[1])
+        source = model._literal_source(inputs[1])
         from .linked_refresh import copy_linked_workbook
         self._linked_task.submit({"generation": self._linked_generation,
             "inputs": inputs, "book": copy_linked_workbook(book) if book is not None else None, "raw": inputs[1],
-            "raw_version": source_model.literal_version, "raw_source": source,
+            "raw_version": model.literal_version, "raw_source": source,
             "children": tuple(descriptors)})
 
     def _publish_linked_refresh(self, result):
@@ -4540,13 +4579,19 @@ class MatchingWindow(QMainWindow):
     def _set_child_refresh_pending(child, pending):
         was_pending = getattr(child, "_source_refresh_pending", False)
         child._source_refresh_pending = pending
-        for name in ("plot_page", "radius_page", "correlation_page", "sequence_page"):
+        for name in ("plot_page", "radius_page", "correlation_page", "sequence_page", "wafer_statistics_page"):
             page = getattr(child, name, None)
             if page is None:
                 continue
             if pending:
                 if not was_pending:
                     page._linked_was_enabled = page.isEnabled()
+                    # Keep the last complete canvas during the source handoff.
+                    # The controls still disable immediately, including export.
+                    scroll = getattr(page, "interactive_scroll", None)
+                    page._linked_pause_paint = scroll is not None and scroll.isVisible() and scroll.updatesEnabled()
+                    if page._linked_pause_paint:
+                        scroll.setUpdatesEnabled(False)
                 page.setEnabled(False)
                 page.input_refresh_timer.stop()
                 if hasattr(page, "pending_input_refresh"):
@@ -4560,6 +4605,9 @@ class MatchingWindow(QMainWindow):
                     cancel()
             elif was_pending:
                 page.setEnabled(getattr(page, "_linked_was_enabled", True))
+                if getattr(page, "_linked_pause_paint", False):
+                    page.interactive_scroll.setUpdatesEnabled(True)
+                    page._linked_pause_paint = False
             available = (getattr(page, "ready", False) or
                          (getattr(page, "result", None) is not None and not getattr(page, "dirty", True)))
             available = available and not pending and not getattr(page, "background_render_pending", False)
@@ -5053,7 +5101,7 @@ class MatchingWindow(QMainWindow):
         """Stacked sub-pages (curve boxes versus drawn plots) to keep visible."""
         pages = []
         for name in ("plot_page", "radius_page", "correlation_page",
-                     "sequence_page"):
+                     "sequence_page", "wafer_statistics_page"):
             page = getattr(workspace, name, None)
             stack = getattr(page, "stack", None)
             if stack is None or not hasattr(stack, "setCurrentWidget"):
@@ -5793,14 +5841,12 @@ class MatchingWindow(QMainWindow):
         match_formula = plots["match"].formula_label
         mode = self.result_mode.currentText().lower()
         trend_card_key = (mode, storage_key)
+        plots["trend"].bind_legend_visibility(self._hidden_trends, trend_card_key)
         trend_card_enabled = self._trend_card_state.get(
             trend_card_key, mode == "preview"
         )
         self._trend_card_state[trend_card_key] = trend_card_enabled
         trend_checkbox = plots["trend"].card_checkbox
-        trend_checkbox.setToolTip(
-            "Use this parameter's overall Match Card; Group plots selects its own Card source."
-        )
         trend_checkbox.setChecked(trend_card_enabled)
         trend_checkbox.toggled.connect(
             lambda checked, name=parameter:
@@ -7364,10 +7410,11 @@ def _match_save_filename(parent):
     form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
     fields = []
     defaults = parent._filename_fields or _legacy_workbook_name_fields(parent.workbook_path)
-    for label in WORKBOOK_NAME_FIELDS:
-        field = QLineEdit(defaults.get(label, ""), dialog)
-        field.setObjectName(label)
-        form.addRow(label, field)
+    # Keep the Project key for existing workbooks and saved filenames.
+    for key in WORKBOOK_NAME_FIELDS:
+        field = QLineEdit(defaults.get(key, ""), dialog)
+        field.setObjectName(key)
+        form.addRow("Product" if key == "Project" else key, field)
         fields.append(field)
 
     now = QDateTime.currentDateTime()
@@ -7409,7 +7456,7 @@ def _match_save_filename(parent):
         filename = "_".join([*parts, *timestamp]) + EXTENSIONS["match_workbook"]
         message = ""
         if not all(parts):
-            message = "Enter Project, Layer, Site and Version."
+            message = "Enter Product, Layer, Site and Version."
         elif any(re.search(r'[<>:"/\\|?*\x00-\x1f]', part) for part in parts):
             message = "Remove characters that Windows does not allow in file names."
         elif PureWindowsPath(filename).is_reserved():

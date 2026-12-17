@@ -1,5 +1,4 @@
 """Workbook classification preparation without Qt models or widgets."""
-from copy import deepcopy
 from collections import Counter
 import pandas as pd
 from .match_groups import row_ids, participation_source_keys, GroupPlan, copy_group_state
@@ -65,7 +64,7 @@ def prepare_group_result(book, raw, reference, applies):
                              context["grouping"], reference)
         except ValueError as failure:
             error = str(failure)
-    return {"context": context, "comparison": deepcopy(context), "plan": plan, "error": error,
+    return {"context": context, "comparison": copy_group_state(context) if context else None, "plan": plan, "error": error,
             "raw": raw, "reference": reference, "applies": applies, "book_state": book.grouping_state}
 
 

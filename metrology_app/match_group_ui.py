@@ -2087,7 +2087,8 @@ class GroupPlotPage(QWidget):
             checkbox.blockSignals(True)
             checkbox.setChecked(trend_card)
             owner._trend_card_state[card_key] = trend_card
-            checkbox.setToolTip(f"Apply the {'Group' if mode == 'group' else 'All parameter plots'} Card to Trend.")
+            source = "this group" if mode == "group" else "All parameter plots"
+            checkbox.setToolTip(f"Apply calibration from {source}. Uncheck to show raw data.")
             checkbox.blockSignals(False)
             owner._draw_parameter_group(parameter, block)
             wafers = [measurement.label.replace("\n", " / ") for measurement in scoped.group_plan.measurements

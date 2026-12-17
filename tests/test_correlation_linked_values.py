@@ -1,4 +1,4 @@
-"""Linked value commits preserve drafts and refresh plots even on a Data tab."""
+"""Linked edits preserve drafts and refresh plots when shown."""
 import unittest
 from unittest.mock import patch
 
@@ -37,10 +37,13 @@ class PreparedLinkedValueTests(unittest.TestCase):
         self.assertIsNotNone(prepared)
         resets = QSignalSpy(self.model.modelReset)
         old = self.model.document_frame()
+        version = self.model.literal_version
         observations = []
         self.model.changed.connect(lambda: observations.append(self.model.frame()))
         self.assertTrue(self.model.apply_linked_values(prepared, incoming))
         self.assertEqual(len(resets), 0)
+        self.assertIs(version.columns[0], self.model.literal_version.columns[0])
+        pd.testing.assert_frame_equal(self.model.literal_version.to_frame(), incoming)
         pd.testing.assert_frame_equal(observations[0], incoming)
         pd.testing.assert_frame_equal(self.model.document_frame(), incoming)
         pd.testing.assert_frame_equal(old, self.frame)
@@ -48,6 +51,19 @@ class PreparedLinkedValueTests(unittest.TestCase):
         self.assertTrue(self.model.undo.isClean())
         prepared['document'].iat[0, 6] = 'corrupt external result'
         prepared['analysis'].iat[0, 6] = 'corrupt external result'
+        pd.testing.assert_frame_equal(self.model.frame(), incoming)
+
+    def test_internal_views_survive_manual_edit_after_linked_delta(self):
+        incoming = self.changed()
+        prepared = prepare_linked_values(incoming, self.baseline)
+        self.assertTrue(self.model.apply_linked_values(prepared, incoming))
+        views = self.model._document_view(), self.model._analysis_view()
+        self.model.edit({(1, 6): '987.654'})
+        for view in views:
+            self.assertFalse(view.to_numpy(copy=False).flags.writeable)
+            pd.testing.assert_frame_equal(view, incoming)
+        self.assertEqual(self.model.frame().iat[0, 6], '987.654')
+        self.model.undo.undo()
         pd.testing.assert_frame_equal(self.model.frame(), incoming)
 
     def test_changed_live_child_is_rejected_without_touching_its_draft(self):
@@ -113,13 +129,20 @@ class LinkedCorrelationValueTests(unittest.TestCase):
         window.deleteLater()
         APP.processEvents()
 
+    def check_draws_on_visit(self):
+        for page in (self.child.correlation_page, self.child.sequence_page):
+            self.assertFalse(page.ready)
+            self.child.tabs.setCurrentWidget(page)
+            settle(APP, [self.parent, self.child])
+            self.assertTrue(page.ready, page.status.text())
+        self.child.tabs.setCurrentWidget(self.child.reference_page)
+
     def assert_current(self):
         settle(APP, [self.parent, self.child])
         expected = self.parent.raw_model.document_frame()
         assert_copied_workbook_raw(self.child.raw_model.document_frame(), expected)
         self.assertIs(self.child.tabs.currentWidget(), self.child.reference_page)
-        self.assertTrue(self.child.correlation_page.ready)
-        self.assertTrue(self.child.sequence_page.ready)
+        self.check_draws_on_visit()
         values = self.child.correlation_page.all_fits[0].sources[0].fit
         np.testing.assert_array_equal(values.x, expected[values.x_name].astype(float))
         np.testing.assert_array_equal(values.y, expected[values.y_name].astype(float))
@@ -208,8 +231,7 @@ class LinkedCorrelationValueTests(unittest.TestCase):
                 self.assertEqual(linked.at[16, "P0 Bias %"], "")
             snapshots.append((snapshot, linked))
             self.assertIs(self.child.tabs.currentWidget(), self.child.reference_page)
-            self.assertTrue(self.child.correlation_page.ready)
-            self.assertTrue(self.child.sequence_page.ready)
+            self.check_draws_on_visit()
             values = self.child.correlation_page.all_fits[0].sources[0].fit
             x, y = (pd.to_numeric(expected[name], errors='coerce').to_numpy(float)
                     for name in (values.x_name, values.y_name))

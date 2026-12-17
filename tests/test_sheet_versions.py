@@ -29,6 +29,27 @@ class SheetVersionTests(unittest.TestCase):
         with patch.object(APP.clipboard(), 'text', return_value=self.edited.to_csv(sep='\t', index=False)):
             self.view.paste()
 
+    def test_older_table_replacements_share_history_and_restore_exact_rows(self):
+        self.original.attrs['source'] = {'rows': (1, 3, 5)}
+        self.model.load(self.original)
+        frames = [self.original, self.edited, self.edited.iloc[:-1].copy(),
+                  self.edited.rename(columns={'P0': 'Renamed'})]
+        for frame in frames[1:]:
+            self.model.replace_matrix([list(frame.columns), *frame.values.tolist()], report_paste=True)
+            pd.testing.assert_frame_equal(self.model.document_frame(), frame)
+        first = self.model.undo.command(0)
+        second = self.model.undo.command(1)
+        self.assertNotIsInstance(first.before[0], VersionCells)
+        self.assertIs(first.after[0], second.before[0])
+        for frame in reversed(frames[:-1]):
+            self.model.undo.undo()
+            restored = self.model.document_frame()
+            pd.testing.assert_frame_equal(restored, frame)
+            self.assertEqual(restored.attrs, frame.attrs)
+        for frame in frames[1:]:
+            self.model.undo.redo()
+            pd.testing.assert_frame_equal(self.model.document_frame(), frame)
+
     def test_batch_and_undo_swap_immutable_versions_before_notifying(self):
         seen = []
         self.model.changed.connect(lambda: seen.append(self.model.document_frame()))
@@ -47,6 +68,17 @@ class SheetVersionTests(unittest.TestCase):
         self.assertEqual(snapshot[0][(1, 1)], self.edited.iat[0, 1])
         self.assertEqual(before.cell(1, 1), self.original.iat[0, 1])
         self.assertFalse(any(isinstance(item, pd.DataFrame) for item in (before.columns, after.columns)))
+
+    def test_single_value_edit_shares_untouched_columns_and_preserves_readers(self):
+        self.paste()
+        before = self.model.literal_version
+        old = self.model._document_view()
+        self.model.edit({(1, 1): '001.00200'})
+        self.assertIs(self.model.literal_version.columns[2], before.columns[2])
+        self.assertEqual(self.model.frame().iat[0, 1], '001.00200')
+        pd.testing.assert_frame_equal(old, self.edited)
+        self.model.undo.undo()
+        pd.testing.assert_frame_equal(self.model.document_frame(), self.edited)
 
     def test_direct_mutation_invalidates_without_requiring_changed_signal(self):
         for versioned in (False, True):

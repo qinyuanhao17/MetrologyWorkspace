@@ -38,6 +38,8 @@ class CommonPopulationFitTests(unittest.TestCase):
         self.assertEqual([fit.rsquared for fit in fits], sorted((fit.rsquared for fit in fits), reverse=True))
         for fit in fits:
             self.check(fit, frame)
+            np.testing.assert_array_equal(fit.predicted, fit.slope * fit.x + fit.intercept)
+            self.assertIsNone(fit._predicted)
         pd.testing.assert_frame_equal(frame, original)
 
     def test_shared_selected_rows_keep_duplicates_and_source_order(self):

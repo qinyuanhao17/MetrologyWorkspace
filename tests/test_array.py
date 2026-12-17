@@ -316,6 +316,25 @@ class PlotWorkspaceTests(unittest.TestCase):
                 self.assertGreaterEqual(page.summary.geometry().width(), page.summary.sizeHint().width(),
                                         f"{page.objectName()} clipped its summary")
 
+    def test_map_pager_wraps_as_a_group_and_returns_to_the_right(self):
+        page = self.window.plot_page
+        self.window.tabs.setCurrentWidget(page)
+        page._effective_page_size = 5
+        page._update_page_controls(0, 3)
+        for width, wrapped in ((1600, False), (1180, True), (1600, False)):
+            self.window.resize(width, 810)
+            QTest.qWait(50)  # Let the parent adjust to the wrapped row's new height.
+            pager = [page.wafers_per_column, page.page_size, page.page_back,
+                     page.page_label, page.page_next]
+            self.assertEqual(len({control.geometry().center().y() for control in pager}), 1)
+            self.assertLess(page.page_next.geometry().right(), page.page_next.parentWidget().width())
+            if wrapped:
+                self.assertGreater(pager[0].geometry().top(), page.labels.geometry().bottom())
+            else:
+                self.assertLess(page.scale_bar.geometry().right(), pager[0].geometry().left())
+                self.assertLessEqual(abs(page.labels.geometry().center().y()
+                                         - pager[0].geometry().center().y()), 1)
+
     def test_row_titles_do_not_collide_at_large_fonts(self):
         """A row's three-line title must stay clear of the row above's axis label."""
         for size in ("12", "14", "16"):
@@ -864,6 +883,41 @@ class PlotWorkspaceTests(unittest.TestCase):
         boxes.clearSelection()
         page.draw_maps()
         self.assertIn("Select at least one map", page.empty.text())
+
+    def test_wafer_columns_reflow_existing_maps_and_keep_pages_and_export_aligned(self):
+        from metrology_app.workspace_document import analysis_state
+        page = self.window.plot_page
+        self.select_metrics("OCD_H1", "OCD_H2", "OCD_H3")
+        self.window.tabs.setCurrentWidget(page)
+        self.assertEqual(page.wafers_per_column.value(), 1)
+        page.page_size.setValue(4)
+        page.draw_maps()
+        self.wait_render()
+        self.assertEqual(page.result["shape"], (4, 3))
+        surfaces = [s["surface"] for s in page.result["scenes"]]
+        with patch("metrology_app.plot_page.prepare_array") as interpolate:
+            page.wafers_per_column.setValue(2)
+            self.wait_render()
+            interpolate.assert_not_called()
+        self.assertEqual(page.result["shape"], (2, 6))
+        self.assertEqual(page.result["selected_count"], 12)
+        for surface, panel in zip(surfaces, page.map_grid.panels):
+            self.assertIs(surface, panel.source["surface"])
+        controls = analysis_state(self.window)["pages"]["plot_page"]["controls"]
+        self.assertEqual(controls["wafers_per_column"], 2)
+        page.wafers_per_column.setValue(3)
+        self.wait_render()
+        self.assertEqual(page.result["shape"], (2, 9))
+        self.assertEqual(len(page.map_grid.panels), 12)
+        self.assertEqual(len(page.artists), 12)
+        self.assertTrue(all(not ax.axison for ax in page.figure.axes[12:18]))
+        page.change_page(1)
+        self.wait_render()
+        self.assertEqual(page.result["shape"], (1, 6))
+        page.wafers_per_column.setValue(1)
+        self.wait_render()
+        self.assertEqual(page.page_index, 1)
+        self.assertEqual(page.result["shape"], (2, 3))
 
     def test_real_csv_auto_groups_all_measurements(self):
         page = self.window.plot_page

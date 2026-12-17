@@ -138,6 +138,7 @@ class SequencePage(QWidget):
         self.frame = pd.DataFrame()
         self.selection = {}
         self.identity_labels = {"pad": True, "lot": True}
+        self._draw_on_show = False
         self.ready = False
         self.has_drawn_once = False
         self.groups = []
@@ -317,6 +318,8 @@ class SequencePage(QWidget):
     def showEvent(self, event):
         self._apply_waiting_input()
         super().showEvent(event)
+        if self._draw_on_show and self.stack.currentWidget() is not self.selector_panel:
+            self.request_background_draw(deferred=True)
 
     def selector_state(self):
         if not self._selector_waiting:
@@ -334,7 +337,7 @@ class SequencePage(QWidget):
             "cells": tuple(sorted(cells)),
         }
 
-    def restore_draw_state(self, state, *, background=False):
+    def restore_draw_state(self, state, *, background=False, wait_for_show=False):
         """Restore surviving curve boxes and redraw without another click."""
         if not isinstance(state, dict) or state.get("enabled") is not True:
             if isinstance(state, dict) and state.get("enabled") is False:
@@ -355,7 +358,11 @@ class SequencePage(QWidget):
         self.cells = set(cells)
         self.selector.set_selected_cells(cells, notify=False)
         self.invalidate(preserve_plot=True)
-        if background:
+        if wait_for_show:
+            # The new input and reconciled boxes are already installed. No
+            # worker or timer is needed until this tab is shown or exported.
+            self._draw_on_show = True
+        elif background:
             self.request_background_draw(deferred=True)
         else:
             self.draw_plot()
@@ -1025,6 +1032,7 @@ class SequencePage(QWidget):
                     or (task is not None and task.busy) or getattr(self, "_batch_state", None))
 
     def _cancel_background_draw(self):
+        self._draw_on_show = False
         timer = getattr(self, "_draw_request_timer", None)
         if timer is not None:
             timer.stop()
@@ -1096,8 +1104,11 @@ class SequencePage(QWidget):
         self.status.setText(f"Trend update failed: {message}")
 
     def finish_background_draw(self):
-        if getattr(self, "_background_requested", False) or getattr(self, "_batch_state", None):
+        if self._draw_on_show or getattr(self, "_background_requested", False) or self._batch_state:
+            selecting = self.stack.currentWidget() is self.selector_panel
             self.draw_plot()
+            if selecting:
+                self.show_selector()
 
     def stop_background_draw(self):
         self._cancel_background_draw()
@@ -1152,8 +1163,12 @@ class SequencePage(QWidget):
                 max(group["stop"] for group in self.axis_groups) + .5,
             )
             total_points = sum(len(group["frame"]) for group in groups)
-            columns = min(int(self.columns.currentText()), len(self.panel_specs))
-            rows = ceil(len(self.panel_specs) / columns)
+            self._update_parameter_choices()
+            panels = self.display_panel_specs()
+            if not panels:
+                raise ValueError("No selected curves have data to plot.")
+            columns = min(int(self.columns.currentText()), len(panels))
+            rows = ceil(len(panels) / columns)
             panel_width = max(900, min(1900, 180 + 6 * total_points))
             self.base_size = (columns * panel_width, rows * 350 + 30)
             self.panel_pixels = max(320, panel_width - 150)
@@ -1194,7 +1209,7 @@ class SequencePage(QWidget):
                         self.status.text()
                         + f" No valid values for: {', '.join(missing)}."
                     )
-            self.render_interactive(self.panel_specs, groups, columns, rows,
+            self.render_interactive(panels, groups, columns, rows,
                                     batch=background_render, finished=finished)
         except (ValueError, KeyError) as error:
             self.invalidate()
@@ -1530,6 +1545,12 @@ class SequencePage(QWidget):
 
     def clear_interactive(self, message=None):
         self._single_curve_layout = None
+        self._rendered_panels = []
+        # Filtering reparents nonmatching hosts to the page. Destroy those
+        # too when replacing a grid, or every redraw leaves them behind.
+        for host in getattr(self, "panel_hosts", ()):
+            if host.parent() is self:
+                host.deleteLater()
         if self.plot_host is not None:
             self.plot_host.setParent(None)
             self.plot_host.deleteLater()
@@ -1597,19 +1618,27 @@ class SequencePage(QWidget):
         return plots
 
     def set_parameter_filter(self, _parameter):
-        """Reparent existing panels only; curves, comparisons and zoom stay."""
-        if not self.panel_specs or not self.plot_widgets:
+        """Reuse the current grid when possible, build missing plots on demand."""
+        if not self.panel_specs or not self.plot_widgets or self._batch_state is not None:
             return
         selected = self.display_panel_specs()
         if not selected:
             return
         columns = min(int(self.columns.currentText()), len(selected))
         rows = ceil(len(selected) / columns)
+        rendered = {id(panel) for panel in self._rendered_panels}
+        self.base_size = (columns * max(900, min(1900, 180 + 6 * sum(len(group["frame"]) for group in self.groups))),
+                          rows * 350 + 30)
+        self._export_dirty = True
+        self._copy_image = self._copy_dpi = None
+        if any(id(panel) not in rendered for panel in selected):
+            self.render_interactive(selected, self.groups, columns, rows)
+            return
         grid = PanelGrid(columns)
         grid.set_minimum_row_height(rows, 320)
         self.interactive_scroll.setUpdatesEnabled(False)
         try:
-            for panel, host in zip(self.panel_specs, self.panel_hosts):
+            for panel, host in zip(self._rendered_panels, self.panel_hosts):
                 host.setParent(self)
                 host.hide()
                 if self.parameter_filter.matches(self.panel_parameters(panel)):
@@ -1622,10 +1651,6 @@ class SequencePage(QWidget):
             self.interactive_scroll.setWidget(grid)
         finally:
             self.interactive_scroll.setUpdatesEnabled(True)
-        self.base_size = (columns * max(900, min(1900, 180 + 6 * sum(len(group["frame"]) for group in self.groups))),
-                          rows * 350 + 30)
-        self._export_dirty = True
-        self._copy_image = self._copy_dpi = None
         self.expand_layout()
 
     def expand_layout(self, *_):
@@ -1720,8 +1745,7 @@ class SequencePage(QWidget):
             view.autoRange(padding=HOME_PADDING)
             view.setXRange(*self.x_range, padding=0)
         QTimer.singleShot(0, self.remember_home_views)
-        if self.parameter_filter.parameter is not None:
-            self.set_parameter_filter(self.parameter_filter.parameter)
+        self._rendered_panels = panels
         return True
 
     def render_interactive(self, panels, groups, columns, rows, *, batch=False, finished=None):
@@ -1769,18 +1793,21 @@ class SequencePage(QWidget):
         self.expand_layout()
         self._single_curve_layout = geometry
         QTimer.singleShot(0, self.remember_home_views)
-        choices = [key for panel in panels for key in self.panel_parameters(panel)]
+        self._rendered_panels = panels
+        if finished is not None:
+            finished()
+        # A filter can change while a batch is being assembled.
+        if self.display_panel_specs() != panels:
+            self.set_parameter_filter(self.parameter_filter.parameter)
+
+    def _update_parameter_choices(self):
+        choices = [key for panel in self.panel_specs for key in self.panel_parameters(panel)]
         if self.selection.get("sources"):
             self.parameter_filter.set_parameters([key[1] for key in choices], sources=[
                 (source["name"], [name for owner, name in choices if owner == source["name"]])
                 for source in self.selection["sources"]])
         else:
             self.parameter_filter.set_parameters(choices)
-        if self.parameter_filter.parameter is not None:
-            self.set_parameter_filter(self.parameter_filter.parameter)
-
-        if finished is not None:
-            finished()
 
     def _render_next_panels(self):
         state = self._batch_state

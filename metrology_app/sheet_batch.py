@@ -10,10 +10,12 @@ from dataclasses import dataclass, field
 from itertools import chain, product
 from operator import index
 from types import MappingProxyType
+import zlib
 
 import numpy as np
 
 from .metadata_locks import is_metadata_column
+from .table_version import pack_literals, unpack_literals
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +24,30 @@ class ColumnDelta:
     rows: range | tuple[int, ...]
     before: tuple[str, ...]
     after: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PackedColumnDelta:
+    """Older paste history holds only changed records, without table versions."""
+    column: int
+    rows: range | bytes
+    before: bytes | tuple[str, ...]
+    after: bytes | tuple[str, ...]
+
+    @classmethod
+    def pack(cls, part, before=None):
+        rows = part.rows
+        if not isinstance(rows, range):
+            rows = zlib.compress(np.asarray(rows, dtype=np.intp), level=1)
+        if before is None:
+            before = pack_literals(part.before)
+        return cls(part.column, rows, before, pack_literals(part.after))
+
+    def unpack(self):
+        rows = self.rows
+        if isinstance(rows, bytes):
+            rows = tuple(np.frombuffer(zlib.decompress(rows), dtype=np.intp).tolist())
+        return ColumnDelta(self.column, rows, unpack_literals(self.before), unpack_literals(self.after))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

@@ -95,18 +95,23 @@ class FinalAuditTests(unittest.TestCase):
         for tree in (child.wafer_list, child.parameter_list,
                      child.reference_wafer_list, child.reference_parameter_list):
             child.check_all(tree, True)
-        for page in (child.correlation_page, child.sequence_page):
-            page.selector.selectAll()
-            page.draw_plot()
-            self.assertTrue(page.ready)
-        QTest.qWait(250)
         correlation, trend = child.correlation_page, child.sequence_page
+        child.tabs.setCurrentWidget(trend)
+        trend.selector.selectAll()
+        trend.draw_plot()
+        self.assertTrue(trend.ready)
+        child.tabs.setCurrentWidget(correlation)
+        correlation.selector.selectAll()
+        correlation.start_draw()
+        QTest.qWait(250)
+        self.assertTrue(correlation.ready)
+        self.assertTrue(correlation.interactive_scroll.isVisible())
         restore = correlation.restore_draw_state
-        def yielding_restore(state):
+        def yielding_restore(state, **kwargs):
             # Large fit pages pump Qt events while rendering. Make that boundary
             # deterministic without changing the fit data or shortening a timer.
             QTest.qWait(250)
-            restore(state)
+            restore(state, **kwargs)
         column = parent.raw_model.document_frame().columns.get_loc('CD')
         automatic = QSignalSpy(trend.input_refresh_timer.timeout)
         with patch.object(correlation, 'restore_draw_state', side_effect=yielding_restore), \
@@ -116,6 +121,9 @@ class FinalAuditTests(unittest.TestCase):
             parent.run_analysis()
             QTest.qWait(250)
             self.assertEqual(fits.call_count, 1)
+            curves.assert_not_called()
+            child.tabs.setCurrentWidget(trend)
+            trend.finish_background_draw()
             self.assertEqual(curves.call_count, 1, 'The automatic Trend timer drew superseded choices')
             self.assertEqual(len(automatic), 0, 'Trend redrew from its already-connected Qt timer')
         self.assertTrue(correlation.ready)

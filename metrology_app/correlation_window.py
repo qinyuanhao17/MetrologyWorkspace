@@ -344,7 +344,7 @@ class CorrelationWindow(DataWorkspaceWindow):
                 or self._reset_selection):
             return None
         context = self._linked_value_context()
-        return {'document': self.raw_model.document_frame(), 'analysis': self._frame.copy(deep=True),
+        return {'document': self.raw_model._document_view(), 'analysis': self._frame.copy(deep=True),
                 'revision': self.raw_model.revision, 'context': context,
                 'numeric_columns': context[-1], 'identity_columns': context[2]}
 
@@ -1548,7 +1548,10 @@ class CorrelationWindow(DataWorkspaceWindow):
              "rows": tuple(range(split, len(self._analysis_frame))),
              "keys": raw_keys},
         ) if source["rows"])
-        self._refresh_group_results()
+        # A linked transaction installs the new Group plan immediately
+        # after loading the sources. Do not rebuild the previous one first.
+        if getattr(self, "_prepared_group_result", None) is None:
+            self._refresh_group_results()
         self.update_plan()
 
     def recognize(self):

@@ -24,8 +24,8 @@ from .settings import get_settings
 from .metadata_locks import ColumnLockDelegate, is_metadata_column
 from .table_clipboard import ClipboardRangeOutline, copy_selection, selection_bounds
 from .table_selection import RangeSelectionHeader, RangeSelectionTableView
-from .sheet_batch import ColumnChanges, prepare_column_paste
-from .table_version import LiteralTableVersion, LiteralFrameSource
+from .sheet_batch import ColumnChanges, PackedColumnDelta, prepare_column_paste
+from .table_version import LiteralTableVersion, LiteralFrameSource, PackedTableVersion
 from .version_cells import TrackedCells, VersionCells
 
 
@@ -217,37 +217,71 @@ class ColumnEdit(QUndoCommand):
     def __init__(self, model, parts, data_rows):
         super().__init__("Edit cells")
         self.model = model
-        self.before = ColumnChanges(parts, 'before', data_rows)
-        self.after = ColumnChanges(parts, 'after', data_rows)
+        self._parts = parts
+        self._packed = None
+        self._shared_before = {}
+        self._data_rows = data_rows
         self.rows = model._document_rows
         self.before_version = model._column_version()
-        self.after_version = None
-        if self.before_version is not None:
-            columns = {}
-            for part in parts:
-                if part.rows == range(1, self.before_version.row_count + 1):
-                    columns[part.column] = part.after
-                else:
-                    values = list(self.before_version.columns[part.column])
-                    for row, value in zip(part.rows, part.after):
-                        values[row - 1] = value
-                    columns[part.column] = values
-            self.after_version = self.before_version.replace_columns(columns)
+        self.after_version = self._updated_version(self.before_version, self.after)
+
+    def _compact(self, successor):
+        if self._packed is not None:
+            return
+        self._packed = tuple(PackedColumnDelta.pack(part, self._shared_before.get(part.column))
+                             for part in self._parts)
+        # Repeated pastes normally start with the previous values. Share
+        # compressed strings only after comparing the exact ordered literals.
+        incoming = {part.column: part.before for part in successor._parts}
+        for part, packed in zip(self._parts, self._packed):
+            if part.after == incoming.get(part.column):
+                successor._shared_before[part.column] = packed.after
+        self._shared_before.clear()
+        self._parts = self.before_version = self.after_version = None
+
+    def _changes(self, side):
+        parts = self._parts if self._packed is None else tuple(part.unpack() for part in self._packed)
+        return ColumnChanges(parts, side, self._data_rows)
+
+    @property
+    def before(self):
+        return self._changes('before')
+
+    @property
+    def after(self):
+        return self._changes('after')
+
+    def _updated_version(self, version, changes):
+        if version is None or version.row_count != self.rows:
+            return None
+        columns = {}
+        for part in changes.parts:
+            if part.column >= len(version.columns):
+                return None
+            replacements = part.before if changes.side == 'before' else part.after
+            if part.rows == range(1, version.row_count + 1):
+                columns[part.column] = replacements
+            else:
+                values = list(version.columns[part.column])
+                for row, value in zip(part.rows, replacements):
+                    values[row - 1] = value
+                columns[part.column] = values
+        return version.replace_columns(columns)
 
     def _apply(self, changes, expected, target):
-        current = self.model.cells
-        version = (target if isinstance(current, VersionCells)
-                   and current.version is expected else None)
+        self.model._document_rows = self.rows
+        current = self.model.literal_version
+        # Rebuild just the affected columns after crossing an archived edit.
+        # Direct dictionary mutations still take the ordinary mapping path.
+        version = target if current is expected else self._updated_version(current, changes)
         self.model._apply_changes(changes, bounds=changes.bounds,
                                   document_rows=self.rows, value_mode=True,
                                   table_version=version)
 
     def redo(self):
-        self.model._document_rows = self.rows
         self._apply(self.after, self.before_version, self.after_version)
 
     def undo(self):
-        self.model._document_rows = self.rows
         self._apply(self.before, self.after_version, self.before_version)
 
 
@@ -285,10 +319,25 @@ class TableReplace(QUndoCommand):
                     or old.version.columns != new.version.columns)
         return self.before != self.after
 
+    @staticmethod
+    def _compact_state(state):
+        cells, height, width = state
+        if isinstance(cells, VersionCells) and len(cells) >= 8192:
+            return PackedTableVersion.pack(cells.version), height, width
+        return state
+
+    def _compact(self, successor):
+        old, new = self.after[0], successor.before[0]
+        self.before = self._compact_state(self.before)
+        self.after = self._compact_state(self.after)
+        if (isinstance(old, VersionCells) and isinstance(new, VersionCells)
+                and old.version is new.version and isinstance(self.after[0], PackedTableVersion)):
+            successor.before = (self.after[0], *successor.before[1:])
+
     def _restore(self, state):
         cells, height, width = state
-        if isinstance(cells, VersionCells):
-            version = cells.version
+        if isinstance(cells, (VersionCells, PackedTableVersion)):
+            version = cells.unpack() if isinstance(cells, PackedTableVersion) else cells.version
             self.model._restore_owned(self._version_cells(version), height, width, version.row_count)
         else:
             self.model.restore(state)
@@ -498,6 +547,16 @@ class SheetModel(QAbstractTableModel):
                       max(r for r, _ in changes), max(c for _, c in changes))
         self._report_paste(before, rows, headers, bounds)
 
+    def _push_batch(self, command):
+        # Keep the latest batch ready for immediate use. Compact the previous
+        # one of the same kind even if individual edits intervened.
+        for index in range(self.undo.index() - 1, -1, -1):
+            previous = self.undo.command(index)
+            if type(previous) is type(command):
+                previous._compact(command)
+                break
+        self.undo.push(command)
+
     def _paste_value_matrix(self, matrix, row, column):
         if type(self) is not SheetModel or self.clipboard_locks:
             return False
@@ -516,7 +575,7 @@ class SheetModel(QAbstractTableModel):
         if parts:
             command = ColumnEdit(self, parts, data_rows)
             revision = self.revision
-            self.undo.push(command)
+            self._push_batch(command)
             if self.revision != revision + 1:
                 # Reentrant edits can change the pasted values before push
                 # returns; the receipt must capture those actual final strings.
@@ -636,12 +695,28 @@ class SheetModel(QAbstractTableModel):
                        and len(changes) == len(self.cells)
                        and bounds == (0, 0, version.row_count, len(version.headers) - 1))
         if self._borrowed_frames:
-            if table_version is None:
+            if table_version is None and prepared_frames is None:
                 # An older internal snapshot may still read these buffers.
                 # General edits patch owned writable replacements instead.
                 self._frames = {name: frame.copy(deep=True) for name, frame in self._frames.items()}
             self._borrowed_frames = False
-        if not clear_dense and table_version is None and isinstance(self.cells, VersionCells):
+        # Editing one existing value should not materialize the entire cell
+        # dictionary. Keep the frame patch below and fork just its source column.
+        cell_version = None
+        if version is not None and prepared_frames is not None:
+            # A verified linked delta already has the complete new columns.
+            document = prepared_frames['document']
+            cell_version = version.replace_columns({
+                part.column: document.iloc[:, part.column] for part in changes.parts
+            })
+        elif (type(self) is SheetModel and version is not None and table_version is None
+              and value_mode is True and len(changes) == 1):
+            (row, column), value = next(iter(changes.items()))
+            if (1 <= row <= version.row_count and 0 <= column < len(version.columns)
+                    and isinstance(value, str) and value.strip()):
+                cell_version = version.replace_cells(changes)
+        if (not clear_dense and table_version is None and cell_version is None
+                and isinstance(self.cells, VersionCells)):
             # General/unknown/structural edits keep the ordinary dictionary path.
             self.cells = TrackedCells(self.cells.copy(), changed=self._direct_cells_changed)
         if bounds is None:
@@ -664,6 +739,9 @@ class SheetModel(QAbstractTableModel):
             frames_patched = self._invalidate_frames()
         else:
             self._frames = {name: frame.copy(deep=True) for name, frame in prepared_frames.items()}
+            # A linked delta replaces both frames in full. Internal readers
+            # may borrow these buffers until the next edit detaches them.
+            self._borrowed_frames = True
             frames_patched = True
         self._revision += 1
         self._preserves_record_positions = True
@@ -685,6 +763,8 @@ class SheetModel(QAbstractTableModel):
             elif table_version is not None:
                 self.cells = VersionCells(table_version, changed=self._direct_cells_changed)
                 self._frames.clear()
+            elif cell_version is not None:
+                self.cells = VersionCells(cell_version, changed=self._direct_cells_changed)
             elif isinstance(changes, ColumnChanges):
                 changes.update_cells(self.cells)
             elif value_mode is True:
@@ -732,7 +812,7 @@ class SheetModel(QAbstractTableModel):
         if (type(self) is not SheetModel or self.clipboard_locks
                 or prepared.get('base_revision') != self.revision
                 or not prepared['document'].equals(frame)
-                or not self.document_frame().equals(prepared['base_document'])):
+                or not self._document_view().equals(prepared['base_document'])):
             return False
         changes = prepared['value_changes']
         self._apply_changes(changes, bounds=changes.bounds,
@@ -915,7 +995,7 @@ class SheetModel(QAbstractTableModel):
         command = TableReplace(self, matrix)
         before = self._replacement_paste_before(command.after) if report_paste else None
         if command.has_changes():
-            self.undo.push(command)
+            self._push_batch(command)
         if before is not None:
             self._report_paste(*before, self._matrix_bounds(matrix))
 
@@ -1140,7 +1220,7 @@ class SheetModel(QAbstractTableModel):
     def _read_frame_view(self, kind):
         reader = self.document_frame if kind == 'document' else self.frame
         version = self.literal_version
-        if version is None:
+        if version is None and not (self._borrowed_frames and kind in self._frames):
             return reader()
         frame = self._frames.get(kind)
         if frame is None:

@@ -198,6 +198,40 @@ def parameter_sheets(parameters, reserved):
             number += 1
 
 
+def saved_ratings(path, parameters):
+    """Reuse only cached Excel ratings whose input cells still match the pivot."""
+    try:
+        sheets = _saved_inputs(path, _stamp(path))
+    except Exception:
+        # A missing, locked or invalid companion file must not block Dynamic.
+        return {}
+    results = {}
+    for sheet, (name, values) in parameter_sheets(
+            ((name, "", (name, values)) for name, values in parameters.items()), ()):
+        if sheet in sheets and sheets[sheet][0] == values:
+            results[name] = sheets[sheet][1]
+    return results
+
+
+@lru_cache(maxsize=2)
+def _saved_inputs(path, stamp):
+    from openpyxl import load_workbook
+
+    book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        results = {}
+        for sheet in book:
+            if not sheet.title.endswith("_GRR"):
+                continue
+            rows = list(sheet.iter_rows(min_row=1, max_row=96, min_col=4, max_col=16, values_only=True))
+            grade = rows[95][9]  # M96
+            if isinstance(grade, str) and grade.strip() and not grade.startswith("#"):
+                results[sheet.title] = (tuple(rows[i - 1] for i in INPUT_ROWS), grade.strip())
+        return results
+    finally:
+        book.close()
+
+
 @lru_cache(maxsize=4)
 def _evaluate(job):
     with TemporaryDirectory(prefix="metrology-grr-") as directory:

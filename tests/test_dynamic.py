@@ -30,7 +30,29 @@ class DynamicDataTests(unittest.TestCase):
         self.assertTrue(prepared.empty)
         self.assertEqual(prepared.columns.tolist(), [])
 
-    def test_cycle_is_inferred_from_dynamic_run_folder_and_report_tail_is_removed(self):
+    def test_cycle_counts_each_die_in_row_order_even_with_paths_and_stale_cycles(self):
+        frame = pd.DataFrame({
+            "Die Seq": ["03", "01", "01", "05", "03", "01"],
+            "Seq": range(6), "Cycle": [8] * 6,
+            "Cur SME File Path": ["folder/Dynamic/run1/raw"] * 6,
+            "DP": [3, 1, 11, 5, 13, 21],
+        })
+        prepared = prepare_dynamic_frame(frame)
+        self.assertEqual(prepared["Cycle"].tolist(), [1, 1, 2, 1, 2, 3])
+        trend = cycle_trend(prepared, "DP")
+        self.assertEqual(trend.columns.tolist(), ["01", "03", "05"])
+        self.assertEqual(trend.loc[3, "01"], 21)
+        self.assertTrue(pd.isna(trend.loc[3, "03"]))
+
+    def test_missing_values_do_not_shorten_axes_or_shift_cycles(self):
+        frame = pd.DataFrame({"Seq": ["A", "B"] * 3, "DP": [1, "", "", "", 7, ""]})
+        trend = cycle_trend(prepare_dynamic_frame(frame), "DP")
+        self.assertEqual(trend.shape, (3, 2))
+        self.assertTrue(trend.loc[2].isna().all())
+        self.assertTrue(trend["B"].isna().all())
+        self.assertEqual(trend.loc[3, "A"], 7)
+
+    def test_cycle_is_counted_and_report_tail_is_removed(self):
         rows = []
         for cycle in range(1, 4):
             for die in range(1, 5):
@@ -247,7 +269,15 @@ class DynamicWindowTests(unittest.TestCase):
         actions = {action.text(): action for action in window.analysis_menu.actions()}
         methods = {action.text(): action for action in actions["Detrend"].menu().actions()}
         self.assertTrue(methods["None / Raw"].isChecked())
+        spin = window.detrend_threshold_spin
+        self.assertTrue(actions["Detrend"].menu().isAncestorOf(spin))
+        spin.setValue(.35)
+        self.assertEqual(page.detrend_r_squared, .35)
         self.assertNotIn("Show Detrended 3 Sigma Bars", actions)
+        for name in ("Drift Detrend", "Mean Drift Detrend", "Mean Linear Detrend"):
+            methods[name].trigger()
+            np.testing.assert_allclose(page.detrend_results["CD"]["1"].corrected, 24.)
+        self.assertIn("Mean Exponential Detrend", methods)
 
         methods["Linear Detrend"].trigger()
         summary = page.detrend_models["CD"].frame
@@ -278,9 +308,19 @@ class DynamicWindowTests(unittest.TestCase):
 
         self.assertEqual(page.plots[1].getAxis("left").labelText, "Detrended 3 Sigma")
         np.testing.assert_allclose(page.bar_items[2].opts["height"], [0, 0], atol=1e-12)
-        self.assertEqual(len(page.bar_items[3].opts["height"]), 0)
+        np.testing.assert_array_equal(page.bar_items[3].opts["height"], [0, 0])
+        self.assertIn("faded = raw", page.plots[2].getAxis("left").labelText)
+        for bars in (page.bar_items[1], page.bar_items[3]):
+            base = bars.opts["brush"].color()
+            self.assertEqual(base.alpha(), 255)
+            for brush in bars.opts["brushes"]:
+                self.assertEqual(brush.color().name(), base.name())
+                self.assertAlmostEqual(brush.color().alphaF(), .35, delta=.003)
         pd.testing.assert_frame_equal(window.model.document_frame(), original)
-        pd.testing.assert_frame_equal(page.parameter_models["CD"].frame, raw_pivot)
+        displayed = page.parameter_models["CD"].frame
+        np.testing.assert_allclose(displayed.loc["3 Sigma"], 0, atol=1e-12)
+        np.testing.assert_allclose(displayed["1"].iloc[:-1], 24.)
+        self.assertIn("Raw", page.parameter_models["Flat"].headerData(0, Qt.Orientation.Horizontal))
 
         model = page.parameter_models["CD"]
         before_fit = widget.listDataItems()[-1].getData()[1].copy()
@@ -288,6 +328,8 @@ class DynamicWindowTests(unittest.TestCase):
         self.wait_for_dynamic_refresh()
         sigma = page.detrend_models["CD"].frame.loc["Detrended 3 Sigma", "1"]
         corrected = widget.listDataItems()[-2].getData()[1]
+        np.testing.assert_allclose(model.frame["1"].iloc[:-1], corrected)
+        self.assertAlmostEqual(model.frame.loc["3 Sigma", "1"], sigma)
         self.assertGreater(sigma, 0)
         self.assertAlmostEqual(sigma, 3 * np.std(corrected, ddof=1))
         self.assertAlmostEqual(page.bar_items[2].opts["height"][0], sigma)
@@ -303,6 +345,7 @@ class DynamicWindowTests(unittest.TestCase):
             try:
                 reopened.load_workspace(path)
                 self.assertTrue(reopened.show_detrend_fit.isChecked())
+                self.assertEqual(reopened.detrend_threshold_spin.value(), .35)
                 self.assertEqual(reopened.detrend_methods.checkedAction().text(), "Linear Detrend")
                 self.assertAlmostEqual(reopened.dynamic_page.detrend_results["CD"]["1"].sigma, 0)
                 self.assertEqual(reopened.dynamic_page.plots[1].getAxis("left").labelText,
@@ -313,6 +356,7 @@ class DynamicWindowTests(unittest.TestCase):
                 reopened.deleteLater()
 
         methods["None / Raw"].trigger()
+        pd.testing.assert_frame_equal(page.parameter_models["CD"].frame, raw_pivot)
         self.assertEqual(page.detrend_models, {})
         self.assertEqual(len(trend.panel_widgets["CD"].listDataItems()), 1)
         self.assertEqual(page.plots[1].getAxis("left").labelText, "3 Sigma (nm)")
@@ -586,6 +630,112 @@ class DynamicWindowTests(unittest.TestCase):
         self.assertTrue(pd.isna(frame.loc[1, "1"]))
         self.assertAlmostEqual(float(frame.loc[1, "2"]), 12.0)
 
+    def test_threshold_and_method_keep_widgets_and_reuse_exponential_fit(self):
+        from unittest.mock import patch
+        from metrology_app import dynamic_detrend
+
+        window = self.window
+        window.set_table(pd.DataFrame([
+            {"Wafer ID": "W1", "Die Seq": die, "DP": die + 10 * np.exp(-cycle / 2.)}
+            for cycle in range(10) for die in range(1, 4)
+        ]), "dynamic.csv")
+        self.select_parameters("DP")
+        page = window.dynamic_page
+        table = page.parameter_tables["DP"]
+        plot = page.plots[0]
+        self.select_cell(table, table.model(), 2, 1)
+        raw = table.model().frame.copy()
+        actions = {a.data(): a for a in window.detrend_methods.actions()}
+        actions["drift"].trigger()
+        with patch.object(page, "_display_pivot", side_effect=AssertionError("Drift ignores R²")):
+            window.detrend_threshold_spin.setValue(.65)
+        with patch.object(dynamic_detrend, "_exponential_fit", wraps=dynamic_detrend._exponential_fit) as solve:
+            actions["exponential"].trigger()
+            summary = page.detrend_models["DP"]
+            self.assertEqual(solve.call_count, 3)
+            window.detrend_threshold_spin.setValue(.7)
+            self.assertEqual(solve.call_count, 3)
+            self.assertIs(page.detrend_models["DP"], summary)
+            window.model.edit({(1, window.model.frame().columns.get_loc("DP")): "15"})
+            window.recognize()
+            self.assertGreater(solve.call_count, 3)
+            self.assertEqual(window.dynamic_trend.panel_tables["DP"].iat[0, 0], 15.)
+            window.model.undo.undo()
+            window.recognize()
+        actions["raw"].trigger()
+        self.assertIs(page.parameter_tables["DP"], table)
+        self.assertIs(page.plots[0], plot)
+        self.assertEqual(table.currentIndex(), table.model().index(2, 1))
+        pd.testing.assert_frame_equal(table.model().frame, raw)
+
+    def test_grouping_reuses_same_rows_and_flushes_pending_choice_for_export(self):
+        from metrology_app.analysis_export import capture_window
+
+        window = self.window
+        window.set_table(self.frame(), "dynamic.csv")
+        self.select_parameters("DP")
+        page = window.dynamic_page
+        plots = list(page.plots)
+        panels = dict(window.dynamic_trend.panel_widgets)
+        window.group_checks["Wafer ID"].trigger()
+        window.group_checks["Wafer ID"].trigger()
+        window.group_checks["Lot ID"].trigger()
+        window.tabs.setCurrentIndex(1)
+        self.assertEqual(page.plots, plots)
+        self.assertEqual(window.dynamic_trend.panel_widgets, panels)
+        self.assertEqual(page.selection, window.selection)
+        window.tabs.setCurrentIndex(0)
+        window.group_checks["Lot ID"].trigger()
+        window.group_checks["Wafer ID"].trigger()
+        self.assertNotIn("Pivot DP", capture_window(window)["frames"])
+        self.assertEqual(page.parameter_models, {})
+
+    def test_floating_replace_and_undo_without_generated_cycle_remap_edits(self):
+        window = self.window
+        frame = self.frame()
+        window.set_table(frame, "dynamic.csv")
+        self.select_parameters("DP", "EW")
+        window.tabs.setCurrentIndex(1)
+        window.measurement_floating_editor.detach()
+        self.addCleanup(window.measurement_floating_editor.dock)
+        page = window.dynamic_page
+        model = page.parameter_models["DP"]
+        plots = list(page.plots)
+        panels = dict(window.dynamic_trend.panel_widgets)
+        frame.loc[0, "DP"] = 432
+        APP.clipboard().setText(frame.to_csv(sep="\t", index=False))
+        window.sheet.paste(replace=True)
+        window.recognize()
+        self.assertEqual(model.frame.iat[0, 0], 432)
+        self.assertEqual(model.cell_sources[0, 0], (1, frame.columns.get_loc("DP")))
+        window.model.undo.undo()
+        window.recognize()
+        self.assertEqual(model.frame.iat[0, 0], 11)
+        self.assertEqual(model.cell_sources[0, 0], (1, window.model.frame().columns.get_loc("DP")))
+        self.assertEqual(page.plots, plots)
+        self.assertEqual(window.dynamic_trend.panel_widgets, panels)
+        self.assertIs(window.tabs.currentWidget(), page)
+        window.measurement_floating_editor.dock()
+
+    def test_batch_edit_and_undo_emit_one_table_change_each(self):
+        window = self.window
+        window.set_table(self.frame(), "dynamic.csv")
+        self.select_parameters("DP")
+        page = window.dynamic_page
+        model = page.parameter_models["DP"]
+        raw = model.frame.copy()
+        changes = []
+        model.dataChanged.connect(lambda *_: changes.append(1))
+        column = window.model.frame().columns.get_loc("DP")
+        window.model.edit({(i, column): str(100 + i) for i in range(1, 13)})
+        window.recognize()
+        self.assertEqual(len(changes), 1)
+        window.model.undo.undo()
+        window.recognize()
+        self.assertEqual(len(changes), 2)
+        self.assertIs(model, page.parameter_models["DP"])
+        pd.testing.assert_frame_equal(model.frame, raw)
+
     def test_value_edit_and_undo_keep_dynamic_views_and_unrelated_curves(self):
         self.window.set_table(self.frame(), "dynamic.csv")
         self.select_parameters("DP", "EW")
@@ -650,6 +800,68 @@ class DynamicWindowTests(unittest.TestCase):
             float(page.parameter_models["DP"].frame.loc[1, "1"]), 99.5
         )
 
+    def test_dynamic_keeps_all_measurements_while_grr_uses_first_nine_by_thirteen(self):
+        frame = pd.DataFrame([
+            {"Wafer ID": "W1", "Seq": die, "DP": cycle * 100 + die}
+            for cycle in range(1, 13) for die in range(15, 0, -1)
+        ])
+        self.window.set_table(frame, "large.csv")
+        self.select_parameters("DP")
+        page = self.window.dynamic_page
+        self.assertEqual(page.parameter_models["DP"].frame.shape, (13, 15))
+        self.assertEqual(self.window.dynamic_trend.panel_tables["DP"].shape, (12, 15))
+        valid, errors = page._grr_measurements()
+        self.assertFalse(errors)
+        np.testing.assert_array_equal(valid["DP"], [
+            [cycle * 100 + die for die in range(1, 14)] for cycle in range(1, 10)
+        ])
+
+    def test_fading_only_changes_raw_bar_opacity_and_keeps_mixed_pivot_and_grr(self):
+        window = self.window
+        window.set_table(pd.DataFrame([
+            {"Wafer ID": "W1", "Die Seq": die, "DP": die + (cycle if die != 2 else cycle % 2),
+             "EW": die + cycle}
+            for cycle in range(9) for die in range(1, 14)
+        ]), "mixed.csv")
+        self.select_parameters("DP", "EW")
+        next(a for a in window.detrend_methods.actions() if a.data() == "linear").trigger()
+        page = window.dynamic_page
+        pivot = page.parameter_models["DP"].frame.copy()
+        grr = page._grr_measurements()[0]
+        self.assertAlmostEqual(grr["DP"][7][0], 1.)
+        self.assertEqual(grr["DP"][7][1], 3.)
+        self.assertTrue(window.show_raw_bars.isChecked())
+        before = [(b.opts["x"].copy(), b.opts["height"].copy()) for b in page.bar_items]
+        window.show_raw_bars.trigger()
+        self.assertEqual([len(b.opts["x"]) for b in page.bar_items], [13] * 4)
+        for bars, (x, height) in zip(page.bar_items, before):
+            np.testing.assert_array_equal(bars.opts["x"], x)
+            np.testing.assert_array_equal(bars.opts["height"], height)
+            self.assertIsNone(bars.opts["brushes"])
+            self.assertEqual(bars.opts["brush"].color().alpha(), 255)
+        for bars in (page.bar_items[0], page.bar_items[2]):
+            self.assertAlmostEqual(bars.opts["height"][1], 3 * np.std(np.arange(9) % 2, ddof=1))
+        self.assertIn("raw", page.plots[1].getAxis("left").labelText.lower())
+        pd.testing.assert_frame_equal(page.parameter_models["DP"].frame, pivot)
+        self.assertEqual(page._grr_measurements()[0], grr)
+        window.show_raw_bars.trigger()
+        for bars in (page.bar_items[0], page.bar_items[2]):
+            self.assertAlmostEqual(bars.opts["brushes"][1].color().alphaF(), .35, delta=.003)
+            self.assertEqual(bars.opts["brushes"][0].color().alpha(), 255)
+
+    def test_dynamic_bar_width_and_tick_density(self):
+        for count in (3, 13, 101):
+            frame = pd.DataFrame([{"Wafer ID": "W1", "Die Seq": die, "DP": die + cycle}
+                                  for cycle in range(3) for die in range(1, count + 1)])
+            self.window.set_table(frame, "dynamic.csv")
+            self.select_parameters("DP")
+            page = self.window.dynamic_page
+            plot = page.plots[0]
+            self.assertEqual(len(page.bar_items[0].opts["height"]), count)
+            self.assertLessEqual(len(plot.getAxis("bottom")._tickLevels[0]), 13)
+            left, right = plot.viewRange()[0]
+            self.assertEqual(right - left, max(count, 13))
+
     def test_partial_dynamic_update_preserves_sparse_die_positions(self):
         frame = self.frame()
         frame.loc[frame["Die Seq"] == 2, "DP"] = np.nan
@@ -660,7 +872,8 @@ class DynamicWindowTests(unittest.TestCase):
         page.parameter_models["DP"].edit({(0, 1): "50"})
         self.wait_for_dynamic_refresh()
         np.testing.assert_array_equal(page.bar_items[0].opts["x"], before_x)
-        np.testing.assert_array_equal(page.bar_items[2].opts["x"], [1, 2, 3])
+        self.assertEqual(page.parameter_models["DP"].frame.loc[1, "2"], 50)
+        np.testing.assert_array_equal(page.bar_items[2].opts["x"], [1, 3, 4])
 
     def test_data_sheet_range_edit_updates_each_affected_parameter_and_undo(self):
         self.window.set_table(self.frame(), "dynamic.csv")

@@ -22,6 +22,21 @@ def prepare_source_participation(source, selection, *, book=None, wafer_excluded
                                   if row not in allowed)}
 
 
+def same_measurement_choices(previous, frame, metrics, candidates):
+    """Only changes to still-numeric, non-grouping parameters are immaterial."""
+    from .data import _has_numeric_value
+    if (previous is None or not frame.columns.is_unique or not frame.columns.equals(previous.columns)
+            or not frame.index.equals(previous.index)):
+        return False
+    parameters = set(metrics) - set(candidates)
+    for name in frame:
+        if frame[name].equals(previous[name]):
+            continue
+        if name not in parameters or not _has_numeric_value(frame[name]):
+            return False
+    return True
+
+
 def prepare_measurement_choices(frame, reset=True, previous_groups=(), *, include_fit_quality=True):
     detected_wafer, counts, metrics = inspect_table(
         frame, include_fit_quality=include_fit_quality

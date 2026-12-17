@@ -8,15 +8,17 @@ from scipy.optimize import least_squares
 
 METHODS = {
     "raw": "None / Raw",
+    "drift": "Drift Detrend",
     "linear": "Linear Detrend",
     "exponential": "Exponential Detrend",
-    "common_linear": "Common-mode Linear Detrend",
-    "common_exponential": "Common-mode Exponential Detrend",
+    "mean_drift": "Mean Drift Detrend",
+    # Keep the existing method IDs for saved workbooks.
+    "common_linear": "Mean Linear Detrend",
+    "common_exponential": "Mean Exponential Detrend",
 }
 
 MIN_LINEAR_CYCLES = 4
 MIN_EXPONENTIAL_CYCLES = 6
-MIN_PEERS = 3
 MIN_R_SQUARED = .5
 MIN_AMPLITUDE_TO_NOISE = 2
 MIN_EXPONENTIAL_IMPROVEMENT = .1
@@ -28,10 +30,10 @@ VALIDATION_HELP = (
     f"and an absolute change ≥ {MIN_AMPLITUDE_TO_NOISE} × residual sample SD.\n"
     "Exponential fits must converge with tau between half the smallest Cycle gap and 10 × the Cycle span.\n"
     f"They must also reduce squared error by at least {MIN_EXPONENTIAL_IMPROVEMENT:.0%} versus linear.\n"
-    f"Common-mode excludes the current Die and requires at least {MIN_PEERS} peers per fitted Cycle.\n"
-    "At least two thirds of eligible peers must show 50–150% of the shared drift on overlapping Cycles.\n"
-    "The held-out Die must also agree with the drift and have lower scatter after correction.\n"
-    "R² measures the fitted input, which is the peer median for common-mode."
+    "At R² minimum 0, skip quality checks for converged fits. Minimum Cycle counts still apply.\n"
+    "Mean methods use the arithmetic mean of all available Dies at each Cycle.\n"
+    "Drift uses (last − first) / (Cycle count − 1) without a fit or R² threshold.\n"
+    "Corrections are relative to the first Cycle."
 )
 
 
@@ -90,7 +92,7 @@ def _exponential_fit(x, y, linear_residual):
     return coefficients, ""
 
 
-def _fit_trend(x, y, exponential, min_r_squared):
+def _fit_trend(x, y, exponential, min_r_squared, fit_cache):
     """Return fitted values on the input Cycle grid plus the validation diagnostics."""
     observed = np.isfinite(y)
     cycles, values = x[observed], y[observed]
@@ -108,7 +110,11 @@ def _fit_trend(x, y, exponential, min_r_squared):
     fitted = initial + slope * (x - start)
     status = ""
     if exponential:
-        coefficients, status = _exponential_fit(shifted, values, linear_residual)
+        # R² only affects validation. Reuse the solver output for identical observations.
+        key = (shifted.tobytes(), values.tobytes())
+        if key not in fit_cache:
+            fit_cache[key] = _exponential_fit(shifted, values, linear_residual)
+        coefficients, status = fit_cache[key]
         if coefficients is None:
             return None, {}, None, status
         initial, amplitude, tau = coefficients
@@ -122,7 +128,9 @@ def _fit_trend(x, y, exponential, min_r_squared):
     centered = values - values.mean()
     r_squared = 1 - sse / np.dot(centered, centered)
     amplitude = abs(fitted_observed[-1] - fitted_observed[0])
-    if not status:
+    if min_r_squared == 0:
+        status = ""  # A finite, converged fit is available even at a tau bound.
+    elif not status:
         if r_squared < min_r_squared:
             status = f"Fit R² below {min_r_squared:.2f}"
         elif amplitude < MIN_AMPLITUDE_TO_NOISE * residual.std(ddof=1):
@@ -132,64 +140,49 @@ def _fit_trend(x, y, exponential, min_r_squared):
     return fitted, parameters, float(r_squared), status
 
 
-def _agrees(values, fitted, minimum):
-    overlap = np.isfinite(values) & np.isfinite(fitted)
-    if np.count_nonzero(overlap) < minimum:
-        return None
-    trend = fitted[overlap] - fitted[overlap].mean()
-    observations = values[overlap] - values[overlap].mean()
-    variance = np.dot(trend, trend)
-    return bool(variance > 0 and .5 <= np.dot(observations, trend) / variance <= 1.5)
+def _trend(x, values, method, min_r_squared, fit_cache):
+    if method in ("drift", "mean_drift"):
+        if len(values) < 2 or not np.isfinite(values[[0, -1]]).all():
+            return None, {}, None, "Drift requires finite first and last Cycles"
+        step = (values[-1] - values[0]) / (len(values) - 1)
+        fitted = values[0] + step * np.arange(len(values))
+        fitted[-1] = values[-1]
+        return fitted, {"step": step}, None, ""
+    return _fit_trend(x, values, method.endswith("exponential"), min_r_squared, fit_cache)
 
 
-def _common_values(centered, die_column):
-    peers = np.delete(centered, die_column, axis=1)
-    covered = np.count_nonzero(np.isfinite(peers), axis=1) >= MIN_PEERS
-    trend = np.full(len(peers), np.nan)
-    trend[covered] = np.nanmedian(peers[covered], axis=1)
-    return trend, peers
-
-
-def _die_result(method, x, values, training, peers, min_r_squared):
+def _die_result(method, values, trend, shared):
     observed = np.isfinite(values)
-    raw_sigma = float(3 * values[observed].std(ddof=1)) if observed.sum() > 1 else None
-    exponential = method.endswith("exponential")
-    minimum = MIN_EXPONENTIAL_CYCLES if exponential else MIN_LINEAR_CYCLES
-    diagnostics = {}
-    if observed.sum() < minimum:
-        status = f"Fewer than {minimum} measurement cycles"
-    elif peers is not None and peers.shape[1] < MIN_PEERS:
-        status = f"Fewer than {MIN_PEERS} other Dies"
+    if observed.sum() < 2:
+        return DetrendResult(method, None, "Fewer than 2 measurement cycles")
+    raw_sigma = float(3 * values[observed].std(ddof=1))
+    fitted, parameters, r_squared, status = trend
+    diagnostics = dict(parameters=parameters, r_squared=r_squared)
+    if fitted is None:
+        return DetrendResult(method, raw_sigma, status, **diagnostics)
+    curve = fitted[np.isfinite(fitted)]
+    diagnostics["amplitude"] = float(curve[-1] - curve[0])
+    if status:
+        return DetrendResult(method, raw_sigma, status, **diagnostics)
+
+    # A shared curve has one origin even when an individual Die starts later.
+    if "step" in parameters:
+        drift = parameters["step"] * np.arange(len(values))
     else:
-        fitted, parameters, r_squared, status = _fit_trend(x, training, exponential, min_r_squared)
-        diagnostics.update(parameters=parameters, r_squared=r_squared)
-        if fitted is not None:
-            usable = fitted[observed & np.isfinite(fitted)]
-            if len(usable):
-                diagnostics["amplitude"] = float(usable[-1] - usable[0])
-            if not status and peers is not None:
-                peer_fit = np.where(np.isfinite(training), fitted, np.nan)
-                agreement = [agrees for peer in peers.T
-                             if (agrees := _agrees(peer, peer_fit, minimum)) is not None]
-                if len(agreement) < MIN_PEERS or sum(agreement) * 3 < len(agreement) * 2:
-                    status = "Peer Dies disagree on the shared trend"
-                elif len(usable) != observed.sum() or not _agrees(values, fitted, minimum):
-                    status = "Shared trend does not match the held-out Die"
-            if not status:
-                drift = usable - usable.mean()
-                corrected = np.full(len(x), np.nan)
-                corrected[observed] = values[observed] - drift
-                sigma = float(3 * corrected[observed].std(ddof=1))
-                if peers is None or sigma < raw_sigma:
-                    display_fit = np.full(len(x), np.nan)
-                    display_fit[observed] = usable if peers is None else values[observed].mean() + drift
-                    return DetrendResult(method, raw_sigma, "Valid", sigma=sigma,
-                                         fitted=display_fit, corrected=corrected, **diagnostics)
-                status = "Shared trend does not improve the held-out Die"
-    return DetrendResult(method, raw_sigma, status, **diagnostics)
+        drift = fitted - curve[0]
+    corrected = values - drift
+    if method == "drift":
+        corrected[-1] = values[0]
+    sigma = float(3 * corrected[observed].std(ddof=1))
+    display_fit = fitted.copy()
+    if shared:
+        display_fit += (values[observed] - fitted[observed]).mean()
+    display_fit[~observed] = np.nan
+    return DetrendResult(method, raw_sigma, "Valid", sigma=sigma,
+                         fitted=display_fit, corrected=corrected, **diagnostics)
 
 
-def detrend(table, method, *, min_r_squared=MIN_R_SQUARED):
+def detrend(table, method, *, min_r_squared=MIN_R_SQUARED, fit_cache=None):
     """Compute one result per Die from a numeric Cycle × Die table in Cycle order."""
     if method == "raw":
         return {}
@@ -202,15 +195,18 @@ def detrend(table, method, *, min_r_squared=MIN_R_SQUARED):
         raise ValueError("Detrend requires unique, increasing numeric Cycle values.")
     values = table.to_numpy(dtype=float, copy=True)
     values[~np.isfinite(values)] = np.nan
-    common = method.startswith("common_")
-    if common:
-        counts = np.count_nonzero(np.isfinite(values), axis=0)
-        centered = values - np.nansum(values, axis=0) / np.maximum(counts, 1)
-        minimum = MIN_EXPONENTIAL_CYCLES if method.endswith("exponential") else MIN_LINEAR_CYCLES
-        centered[:, counts < minimum] = np.nan
+    if fit_cache is None:
+        fit_cache = {}
+    shared = method in ("mean_drift", "common_linear", "common_exponential")
+    if shared:
+        counts = np.isfinite(values).sum(axis=1)
+        means = np.full(len(x), np.nan)
+        np.divide(np.nansum(values, axis=1), counts, out=means, where=counts > 0)
+        trend = _trend(x, means, method, min_r_squared, fit_cache)
+
     results = {}
-    for column, die in enumerate(table.columns):
-        observed = values[:, column]
-        training, peers = _common_values(centered, column) if common else (observed, None)
-        results[die] = _die_result(method, x, observed, training, peers, min_r_squared)
+    for die, column in zip(table.columns, values.T):
+        if not shared:
+            trend = _trend(x, column, method, min_r_squared, fit_cache)
+        results[die] = _die_result(method, column, trend, shared)
     return results

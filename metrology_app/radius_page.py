@@ -11,13 +11,13 @@ from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QPushButton, QSpinBox, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .appearance import configure_resolution_combo, resolution_settings, screen_render_scale
-from .array_plot import drawn_axes
+from .array_plot import drawn_axes, wafer_grid_shape
 from .data import combined_xy_unit, coordinate_columns, coordinates, number
-from .map_selector import MapSelector
+from .map_selector import MapSelector, wafer_column_control
 from .plot import infer_wafer_geometry, set_panel_title
 from .radius_graphics import RadiusGrid
 from .plotting.axis_range import edit_axis_range
@@ -78,7 +78,6 @@ class RadiusPage(QWidget):
             toolbar.addWidget(control)
         self.export_button.setEnabled(False)
         self.copy_button.setEnabled(False)
-        toolbar.addStretch()
         header.addLayout(toolbar)
         appearance = QHBoxLayout()
         appearance.setSpacing(8)
@@ -88,24 +87,31 @@ class RadiusPage(QWidget):
         self.zoom.setToolTip("Ctrl+wheel scales the entire grid, not the coordinates inside an individual plot.")
         toolbar.insertWidget(toolbar.indexOf(self.copy_button) + 1, QLabel("View", objectName="muted"))
         toolbar.insertWidget(toolbar.indexOf(self.copy_button) + 2, self.zoom)
-        self.x_column, self.y_column = QComboBox(), QComboBox()
-        for title, combo in (("X", self.x_column), ("Y", self.y_column)):
-            appearance.addWidget(QLabel(title, objectName="muted"))
-            combo.setMinimumContentsLength(8)
-            appearance.addWidget(combo)
-        appearance.addWidget(QLabel("Font", objectName="muted"))
+        toolbar.addWidget(QLabel("Font", objectName="muted"))
         self.font_size = QComboBox()
         self.font_size.addItems(["8", "9", "10", "11", "12", "14", "16"])
         self.font_size.setCurrentText(str(settings.get("font_size", 10)))
         self.font_size.setFixedWidth(58)
         self.font_size.currentTextChanged.connect(self.redraw)
-        appearance.addWidget(self.font_size)
-        appearance.addWidget(QLabel("Resolution", objectName="muted"))
+        toolbar.addWidget(self.font_size)
+        toolbar.addWidget(QLabel("Resolution", objectName="muted"))
         self.resolution = QComboBox()
         configure_resolution_combo(self.resolution)
         self.resolution.setCurrentIndex(max(0, self.resolution.findText(settings.get("resolution", "High"))))
         self.resolution.currentIndexChanged.connect(self.change_resolution)
-        appearance.addWidget(self.resolution)
+        toolbar.addWidget(self.resolution)
+        toolbar.addStretch()
+        self.x_column, self.y_column = QComboBox(), QComboBox()
+        for title, combo in (("X", self.x_column), ("Y", self.y_column)):
+            appearance.addWidget(QLabel(title, objectName="muted"))
+            combo.setMinimumContentsLength(8)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            appearance.addWidget(combo, 1)
+        appearance.addSpacing(12)
+        appearance.addWidget(QLabel("Wafers / column", objectName="muted"))
+        self.wafers_per_column = wafer_column_control()
+        self.wafers_per_column.valueChanged.connect(self._reflow_wafers)
+        appearance.addWidget(self.wafers_per_column)
         appearance.addWidget(QLabel("Wafers / page", objectName="muted"))
         self.page_size = QSpinBox()
         self.page_size.setRange(1, 99)
@@ -116,18 +122,21 @@ class RadiusPage(QWidget):
             "Maximum wafers per page. Wide selections use fewer wafers per page to keep each wafer together.")
         self.page_size.valueChanged.connect(self._page_size_changed)
         appearance.addWidget(self.page_size)
-        self.page_back = QPushButton("◀", objectName="subtle")
-        self.page_back.setFixedWidth(34)
+        self.page_back = QToolButton(objectName="mapPageArrow")
+        self.page_back.setFixedSize(32, 32)
+        self.page_back.setAccessibleName("Previous page")
+        self.page_back.setArrowType(Qt.ArrowType.LeftArrow)
         self.page_back.clicked.connect(lambda: self.change_page(-1))
         appearance.addWidget(self.page_back)
         self.page_label = QLabel("Page 1 / 1", objectName="hint")
         appearance.addWidget(self.page_label)
-        self.page_next = QPushButton("▶", objectName="subtle")
-        self.page_next.setFixedWidth(34)
+        self.page_next = QToolButton(objectName="mapPageArrow")
+        self.page_next.setFixedSize(32, 32)
+        self.page_next.setAccessibleName("Next page")
+        self.page_next.setArrowType(Qt.ArrowType.RightArrow)
         self.page_next.clicked.connect(lambda: self.change_page(1))
         appearance.addWidget(self.page_next)
         self.page_index = 0
-        appearance.addStretch()
         header.addLayout(appearance)
         layout.addLayout(header)
 
@@ -204,6 +213,8 @@ class RadiusPage(QWidget):
         rows, columns = self._shape
         axes = self._figure.subplots(rows, columns, squeeze=False)
         base = int(self.font_size.currentText())
+        for ax in axes.flat[len(self.plot_sources):]:
+            ax.set_axis_off()
         for ax, source, panel in zip(axes.flat, self.plot_sources, self.radius_grid.panels):
             if source.get("skip"):
                 ax.set_axis_off()
@@ -410,7 +421,6 @@ class RadiusPage(QWidget):
             wafers, metrics = drawn_axes(wafers, metrics, cells)
             wafers, page_index, pages = self.paginate_wafers(wafers, metrics)
             self._update_page_controls(page_index, pages)
-            columns, rows = len(metrics), len(wafers)
             base = int(self.font_size.currentText())
             colors = [f"C{index % 10}" for index in range(len(wafers))]
             unit = "mm" if all("mm" in name.lower() for name in (x_name, y_name)) else "coordinate units"
@@ -444,9 +454,9 @@ class RadiusPage(QWidget):
                                     "source_rows": data.source_row.to_numpy(int),
                                     "die": data["die"].tolist() if "die" in data else [""] * len(data),
                                     "limit": limit, "unit": unit, "color": color, "stats": stats})
-            width, height = columns * 460, rows * 420 + 30
-            self.base_size = width, height
-            self.plot_sources, self._shape = sources, (rows, columns)
+            self._page_dimensions = len(wafers), len(metrics)
+            self._set_grid_size()
+            self.plot_sources = sources
             self._source_baselines = deepcopy(sources)
             self._export_dirty = True
             self.radius_grid.set_result(sources, self._shape, base, self.identity_labels)
@@ -459,9 +469,9 @@ class RadiusPage(QWidget):
             self.export_button.setEnabled(True)
             self.copy_button.setEnabled(True)
             self.stack.setCurrentWidget(self.scroll)
-            self.status.setText(f"{drawn} / {rows * columns} radius plots drawn · "
+            self.status.setText(f"{drawn} / {len(sources)} radius plots drawn · "
                                 f"Page {page_index + 1} / {pages} · "
-                                f"{rows} measurement rows × {columns} parameters.")
+                                f"{len(wafers)} wafers × {len(metrics)} parameters.")
         except (ValueError, KeyError) as error:
             self.ready = False
             self.export_button.setEnabled(False)
@@ -539,6 +549,17 @@ class RadiusPage(QWidget):
         self.pending_input_refresh = False
         self.input_refresh_timer.stop()
         self._center_timer.stop()
+
+    def _set_grid_size(self):
+        self._shape = wafer_grid_shape(*self._page_dimensions, self.wafers_per_column.value())
+        rows, columns = self._shape
+        self.base_size = columns * 460, rows * 420 + 30
+
+    def _reflow_wafers(self):
+        if self.ready:
+            self._set_grid_size()
+            self.redraw()
+            self.refresh_canvas()
 
     def redraw(self, *_):
         if self.ready:

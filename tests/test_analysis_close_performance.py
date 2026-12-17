@@ -61,6 +61,32 @@ class AnalysisCloseTests(unittest.TestCase):
             window.deleteLater()
             APP.processEvents()
 
+    def test_accepted_correlation_close_disposes_widgets_before_python_collection(self):
+        from PyQt6 import sip
+        from PyQt6.QtCore import QEvent
+
+        parent = MatchingWindow()
+        try:
+            parent.set_raw_frame(pd.DataFrame({'Wafer ID': ['W1', 'W1'], 'CD': ['1', '2']}))
+            child = parent.open_correlation_workspace()
+            page = child.correlation_page
+            with patch.object(child.document, 'confirm_close', return_value=False):
+                self.assertFalse(child.close())
+            APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertFalse(sip.isdeleted(page))
+            child.document.force_close = True
+            self.assertTrue(child.close())
+            APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertTrue(sip.isdeleted(page))
+            self.assertNotIn(child, parent._stage_windows)
+            reopened = parent.open_correlation_workspace()
+            self.assertEqual(reopened.raw_model.document_frame().CD.tolist(), ['1', '2'])
+        finally:
+            parent.document.force_close = True
+            parent.close()
+            parent.deleteLater()
+            APP.processEvents()
+
     def test_closing_unchanged_managed_analyses_is_responsive_and_keeps_source(self):
         self.close_children(dirty=False)
 

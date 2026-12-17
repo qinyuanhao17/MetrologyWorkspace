@@ -6,6 +6,7 @@ Matplotlib stays behind the Export / Copy PNG buttons as the print backend.
 
 from dataclasses import dataclass, replace
 from copy import deepcopy
+from functools import partial
 from html import escape
 from itertools import combinations
 from math import ceil
@@ -48,11 +49,20 @@ class LinearFit:
     y_name: str
     x: np.ndarray
     y: np.ndarray
-    predicted: np.ndarray
+    _predicted: np.ndarray | None
     slope: float
     intercept: float
     rsquared: float
     row_positions: np.ndarray | None = None
+
+    @property
+    def predicted(self):
+        # Batch OLS uses immutable input vectors. Keep the coefficients for
+        # ranking, materialize a curve only for display or export. Preserve
+        # lmfit's exact best_fit for the fallback solver.
+        if self._predicted is None:
+            return self.slope * self.x + self.intercept
+        return self._predicted
 
 
 @dataclass(slots=True)
@@ -170,6 +180,8 @@ def _fit_numeric_values(x, y, x_name, y_name, model=None, *, moments=None, row_p
     residual = float(np.square(y - predicted).sum())
     total = float(np.square(y - y.mean()).sum())
     rsquared = 1 - residual / total if total > 0 else float("nan")
+    if coefficients is not None and not x.flags.writeable:
+        predicted = None
     return LinearFit(x_name, y_name, x, y, predicted, slope, intercept, rsquared, row_positions)
 
 
@@ -213,16 +225,27 @@ def _fit_without_points(fit, removed):
         from lmfit.models import LinearModel
         return _fit_numeric_values(x, y, fit.x_name, fit.y_name, LinearModel(), row_positions=rows)
     except ValueError:
-        return replace(fit, x=x, y=y, row_positions=rows, predicted=np.full(len(x), np.nan),
+        return replace(fit, x=x, y=y, row_positions=rows, _predicted=np.full(len(x), np.nan),
                        slope=np.nan, intercept=np.nan, rsquared=np.nan)
 
 
-def _owned_numeric_columns(frame, metrics):
-    """Detached read-only vectors may safely serve many result pairs."""
+def _owned_numeric_columns(frame, metrics, cache=None):
+    """Reuse parsed vectors only for identical literal columns in the last draw."""
     numeric = {}
+    previous = cache.copy() if cache is not None else {}
+    if cache is not None:
+        cache.clear()
     for name in metrics:
-        values = number(frame[name]).to_numpy(dtype=float, copy=True)
-        values.flags.writeable = False
+        column = frame[name]
+        literals = (cache is not None and column.dtype == object
+                    and pd.api.types.infer_dtype(column, skipna=False) == "string")
+        if literals and name in previous and column.equals(previous[name][0]):
+            values = previous[name][1]
+        else:
+            values = number(column).to_numpy(dtype=float, copy=True)
+            values.flags.writeable = False
+        if literals:
+            cache[name] = (column.copy(), values)
         numeric[name] = values
     return numeric
 
@@ -257,7 +280,7 @@ class _CommonPopulationFits:
         predicted = slope * x + intercept
         residual = float(np.square(y - predicted).sum())
         total = self.totals[j]
-        return LinearFit(x_name, y_name, x, y, predicted, slope, intercept,
+        return LinearFit(x_name, y_name, x, y, None, slope, intercept,
                          1 - residual / total if total > 0 else float('nan'), self.row_positions)
 
 
@@ -301,7 +324,7 @@ def _common_population_fits(numeric, metrics, groups, cells, source_rows=None):
                                  np.arange(len(vectors[0])) if positions is None else positions)
 
 
-def pairwise_linear_fits(frame, metrics, groups=None, cells=None, *, cancelled=None):
+def pairwise_linear_fits(frame, metrics, groups=None, cells=None, *, cancelled=None, numeric_cache=None):
     """Return valid OLS results ordered from strongest to weakest linear fit.
 
     ``groups`` maps a measurement set to its row indices and ``cells`` holds the
@@ -316,7 +339,7 @@ def pairwise_linear_fits(frame, metrics, groups=None, cells=None, *, cancelled=N
     # repeats the same pandas parsing 39 times per column. Convert each column
     # once and keep row selection positional, matching the workspace's stable
     # source-row mapping.
-    numeric = _owned_numeric_columns(frame, metrics)
+    numeric = _owned_numeric_columns(frame, metrics, numeric_cache)
     common = _common_population_fits(numeric, metrics, groups, cells)
     model = LinearModel()
     row_cache, vector_cache, moments = {}, {}, {}
@@ -346,7 +369,7 @@ def pairwise_linear_fits(frame, metrics, groups=None, cells=None, *, cancelled=N
     return fits, errors
 
 
-def source_pairwise_linear_fits(frame, metrics, sources, groups, cells, *, cancelled=None):
+def source_pairwise_linear_fits(frame, metrics, sources, groups, cells, *, cancelled=None, numeric_cache=None):
     """Fit within-source and row-aligned cross-source parameter pairs.
 
     Within-source panels remain Reference-first/Raw-second. Cross-source
@@ -354,7 +377,7 @@ def source_pairwise_linear_fits(frame, metrics, sources, groups, cells, *, cance
     """
     from lmfit.models import LinearModel
 
-    numeric = _owned_numeric_columns(frame, metrics)
+    numeric = _owned_numeric_columns(frame, metrics, numeric_cache)
     model = LinearModel()
     panels, errors = [], []
     for source in sources:
@@ -443,6 +466,7 @@ class CorrelationPage(QWidget):
         settings = get_settings()
         self.frame = pd.DataFrame()
         self.selection = {}
+        self._draw_on_show = False
         self.ready = False
         self.has_drawn_once = False
         self.drawn_cells = set()
@@ -624,7 +648,7 @@ class CorrelationPage(QWidget):
             "cells": tuple(sorted(cells)),
         }
 
-    def restore_draw_state(self, state, *, background=False):
+    def restore_draw_state(self, state, *, background=False, wait_for_show=False):
         """Restore surviving fit boxes and redraw without another click."""
         if not isinstance(state, dict) or state.get("enabled") is not True:
             if isinstance(state, dict) and state.get("enabled") is False:
@@ -644,18 +668,28 @@ class CorrelationPage(QWidget):
         self.has_drawn_once = True
         self.drawn_cells = set(cells)
         self.selector.set_selected_cells(cells, notify=False)
-        if background:
+        if wait_for_show:
+            # The new input and reconciled boxes are already installed. No
+            # worker or timer is needed until this tab is shown or exported.
+            self._draw_on_show = True
+            self.page_index = self.user_page
+        elif background:
             self.request_background_draw(deferred=True)
         else:
             self.redraw_keeping_page()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._draw_on_show and self.stack.currentWidget() is self.interactive_scroll:
+            self.page_intent = "plots"
+            self.request_background_draw(deferred=True)
+
     def redraw_keeping_page(self, saved=None):
         """Redraw a refresh in place: same ranked page, same visible sub-page."""
         page_index = self.user_page if saved is None else saved
-        self.draw_plot()
+        self.draw_plot(page_index=page_index)
         if not self.ready:
             return
-        self.set_page(page_index)
         self.apply_page_intent()
 
     def refresh_previous_selection(self):
@@ -819,6 +853,7 @@ class CorrelationPage(QWidget):
                     or self._batch_state is not None)
 
     def _cancel_background_draw(self):
+        self._draw_on_show = False
         timer = getattr(self, "_draw_request_timer", None)
         if timer is not None:
             timer.stop()
@@ -860,8 +895,10 @@ class CorrelationPage(QWidget):
             self.draw_plot()
             return
         if not hasattr(self, "_draw_task"):
-            self._draw_task = LatestTask(prepare_correlations, self._accept_background_draw,
-                                         self._background_draw_error, self)
+            # LatestTask serializes jobs. Keep one private, data-only cache
+            # per page and release it with the task.
+            self._draw_task = LatestTask(partial(prepare_correlations, numeric_cache={}),
+                                         self._accept_background_draw, self._background_draw_error, self)
         self.input_refresh_timer.stop()
         self.update_timer.stop()
         self._background_requested = True
@@ -887,9 +924,8 @@ class CorrelationPage(QWidget):
         self.drawn_metrics, self.drawn_cells = list(metrics), set(cells)
         self.has_drawn_once = True
         self.selector.pending_draw = False
-        self.apply_rsq_filter()
+        self.apply_rsq_filter(page_index=self.user_page)
         if self.ready:
-            self.set_page(self.user_page)
             self.apply_page_intent()
 
     def _background_draw_error(self, message):
@@ -897,7 +933,7 @@ class CorrelationPage(QWidget):
         self.status.setText(f"Correlation update failed: {message}")
 
     def finish_background_draw(self):
-        if getattr(self, "_background_requested", False):
+        if self._draw_on_show or getattr(self, "_background_requested", False):
             self.redraw_keeping_page()
         self._finish_interactive_render()
 
@@ -911,7 +947,7 @@ class CorrelationPage(QWidget):
         self.stop_background_draw()
         super().closeEvent(event)
 
-    def draw_plot(self):
+    def draw_plot(self, *, page_index=0):
         self._clear_point_preview()
         self._cancel_background_draw()
         self.input_refresh_timer.stop()
@@ -962,7 +998,7 @@ class CorrelationPage(QWidget):
             self.drawn_cells = set(cells)
             self.has_drawn_once = True
             self.selector.pending_draw = False
-            self.apply_rsq_filter()
+            self.apply_rsq_filter(page_index=page_index)
         except (ValueError, KeyError) as error:
             self.invalidate()
             self.status.setText(str(error))
@@ -1197,7 +1233,7 @@ class CorrelationPage(QWidget):
         else:
             self.update_pagination()
 
-    def apply_rsq_filter(self, *_):
+    def apply_rsq_filter(self, *_, page_index=0):
         """Filter already-computed models without running lmfit again."""
         if not self.all_fits:
             return
@@ -1212,7 +1248,7 @@ class CorrelationPage(QWidget):
         else:
             self.parameter_filter.set_parameters([name for name in self.drawn_metrics
                                                   if any(name in (fit.x_name, fit.y_name) for fit in self.fits)])
-        self.page_index = 0
+        self.page_index = page_index
         if not self.fits:
             self.ready = False
             self.export_button.setEnabled(False)
@@ -1444,7 +1480,9 @@ class CorrelationPage(QWidget):
             self.plot_host.show()
             self._schedule_home_views()
             return
-        grid = PanelGrid(columns, parent=self)
+        # Stage under the final viewport to avoid reparenting a complete
+        # grid of graphics scenes during the switch.
+        grid = PanelGrid(columns, parent=self.interactive_scroll.viewport())
         grid.hide()
         grid.set_fixed_row_height(rows, 350)
         self._batch_state = {"generation": self._render_generation, "grid": grid,
@@ -1468,7 +1506,12 @@ class CorrelationPage(QWidget):
             if key not in self._visible_panel_keys and cached["fit"] is not fit:
                 self._update_render_panel(cached, fit, rank, base)
             return key, cached, original, fit, rank
-        entry = self._create_interactive_panel(original, fit, rank, base, state["grid"])
+        grid = state["grid"]
+        entry = self._create_interactive_panel(original, fit, rank, base, grid)
+        # Lay out new panels as we build them. Once a cached panel is needed,
+        # leave it and the following panels in order for the atomic handoff.
+        if len(grid.panels) == state["position"]:
+            grid.add_panel(entry["panel"])
         previous = next((self._panel_cache[visible] for visible in self._visible_panel_keys
                          if visible[:2] == key[:2]), None)
         if previous is not None:
@@ -1480,6 +1523,9 @@ class CorrelationPage(QWidget):
         if state is None or not self._current_render(state):
             return
         try:
+            if state["position"] == len(state["fits"]):
+                self._publish_render(state)
+                return
             count = len(state["fits"]) if len(state["fits"]) <= 3 else RENDER_BATCH_SIZE
             for _ in range(count):
                 if state["position"] == len(state["fits"]):
@@ -1490,7 +1536,7 @@ class CorrelationPage(QWidget):
                     return
                 state["entries"].append(prepared)
                 state["position"] += 1
-            if state["position"] == len(state["fits"]):
+            if len(state["fits"]) <= 3:
                 self._publish_render(state)
             else:
                 self.status.setText(f"Drawing {state['position']} / {len(state['fits'])} plots…")
@@ -1518,12 +1564,13 @@ class CorrelationPage(QWidget):
                 cached["panel"].hide()
                 if key in entries:
                     cached["panel"].deleteLater()
-            for key, entry, original, fit, rank in state["entries"]:
+            for index, (key, entry, original, fit, rank) in enumerate(state["entries"]):
                 if entry["fit"] is not fit:
                     self._update_render_panel(entry, fit, rank, state["base"])
                 entry["original"] = original
                 entry["heading"].setText(self.panel_heading(fit, rank, state["base"]))
-                grid.add_panel(entry["panel"])
+                if index >= len(grid.panels):
+                    grid.add_panel(entry["panel"])
                 entry["panel"].show()
             grid.complete_last_row(minimum_width=180)
             self._panel_cache.update(entries)

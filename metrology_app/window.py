@@ -933,6 +933,12 @@ class MainWindow(QMainWindow):
     @contextmanager
     def input_update(self):
         """Publish one final plan after sources, participation and choices agree."""
+        # Loading tables can temporarily switch tabs or replace an unfinished
+        # canvas with the selector. Remember what was visible before that.
+        linked = getattr(getattr(self, "_managed_owner", None), "_syncing_stage_windows", False)
+        visible_page = self.tabs.currentWidget() if linked and not self._input_update_depth else None
+        if hasattr(visible_page, "interactive_scroll") and not visible_page.interactive_scroll.isVisible():
+            visible_page = None
         self._input_update_depth += 1
         try:
             yield
@@ -949,7 +955,9 @@ class MainWindow(QMainWindow):
                 for page in pending:
                     page.input_refresh_timer.stop()
                 for page, state in pending.items():
-                    if (getattr(self, "_defer_plot_refresh", False)
+                    if linked and page is not visible_page and hasattr(page, "request_background_draw"):
+                        page.restore_draw_state(state, wait_for_show=True)
+                    elif (getattr(self, "_defer_plot_refresh", False)
                             and hasattr(page, "request_background_draw")):
                         page.restore_draw_state(state, background=True)
                     else:
@@ -1626,7 +1634,7 @@ class MainWindow(QMainWindow):
             self.refresh_timer.stop()
             self.plot_page.stop()
             self.radius_page.stop()
-            for name in ("correlation_page", "sequence_page"):
+            for name in ("correlation_page", "sequence_page", "wafer_statistics_page"):
                 page = getattr(self, name, None)
                 if page is not None:
                     page.stop_background_draw()

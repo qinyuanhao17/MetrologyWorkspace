@@ -76,6 +76,7 @@ def capture_window(window, *, image_dpi=None):
             report["plots"].extend(page.export_plot_data())
     elif window.workspace_type == "dynamic":
         from . import dynamic_grr
+        window.finish_dynamic_inputs()
         page = window.dynamic_page
         template = dynamic_grr.cached_template_path()
         if template.is_file():
@@ -86,7 +87,9 @@ def capture_window(window, *, image_dpi=None):
         report['pivot_sources'] = {}
         for parameter, model in page.parameter_models.items():
             pivot = model.frame.copy(deep=True)
-            report['pivot_sources'][parameter] = dict(model.cell_sources)
+            # Corrected cells must not be overwritten by formulas pointing to raw data.
+            if not model.detrended:
+                report['pivot_sources'][parameter] = dict(model.cell_sources)
             report["frames"][f"Pivot {parameter}"] = pivot.reset_index()
             report["plots"].append({"sheet": "Dynamic",
                 "title": f"{max(0, len(pivot) - 1)} Cycles Dynamic of {parameter} (nm)",

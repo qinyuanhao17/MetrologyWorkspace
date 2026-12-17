@@ -205,7 +205,7 @@ PAGE_NAMES = ("plot_page", "radius_page", "correlation_page", "sequence_page",
               "wafer_statistics_page", "dynamic_page", "dynamic_trend")
 CONTROL_NAMES = ("x_column", "y_column", "diameter", "color_map", "opacity", "labels", "points",
                  "contour", "point_outline", "fill_edge", "shared", "scale_bar", "font_size",
-                 "resolution", "columns", "min_rsq", "page_size", "axis_ratio", "axis_mode", "zoom", "expand_wafer_ids",
+                 "resolution", "columns", "min_rsq", "page_size", "wafers_per_column", "axis_ratio", "axis_mode", "zoom", "expand_wafer_ids",
                  "show_statistics", "wafer_width")
 
 
@@ -309,6 +309,8 @@ def restore_analysis_state(window, state):
         if page is None:
             continue
         controls = saved.get("controls", {})
+        if hasattr(page, "wafers_per_column"):
+            controls = {"wafers_per_column": 1, **controls}
         if hasattr(page, "expand_wafer_ids"):
             controls = {"expand_wafer_ids": False, "wafer_width": 0, **controls}
         for field, value in controls.items():
