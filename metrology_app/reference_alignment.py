@@ -1,5 +1,6 @@
 """Literal-row wafer alignment, explicit coordinate units and paired Bias trends."""
 from dataclasses import dataclass
+import csv
 import os
 from pathlib import Path
 
@@ -66,6 +67,53 @@ def wafer_groups(frame, columns):
             raise ValueError(f"Source row {row + 2} has no Wafer ID.")
         groups.setdefault(key, []).append(row)
     return {key: tuple(rows) for key, rows in groups.items()}
+
+
+_LINK_HEADER = [f"{side} {name}" for side in ("Ref", "Raw")
+                for name in ("Wafer ID", "Lot ID", "PAD / Slot")]
+
+
+def export_wafer_links(path, refs, raws, links):
+    """One row per pair, with an empty side for each unpaired wafer."""
+    blank = ("", "", "")
+    matched = set(links.values())
+    with open(filesystem_path(Path(path).resolve()), "w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(_LINK_HEADER)
+        for ref in refs:
+            writer.writerow(ref + links.get(ref, blank))
+        for raw in raws:
+            if raw not in matched:
+                writer.writerow(blank + raw)
+
+
+def import_wafer_links(path, refs, raws):
+    """Validate the entire file before replacing any live links."""
+    available = (set(refs), set(raws))
+    seen = (set(), set())
+    links = {}
+    with open(filesystem_path(Path(path).resolve()), encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        if next(reader, None) != _LINK_HEADER:
+            raise ValueError("Expected columns: " + ", ".join(_LINK_HEADER))
+        for row in reader:
+            if not row or not any(value.strip() for value in row):
+                continue
+            if len(row) != 6:
+                raise ValueError(f"CSV row {reader.line_num}: expected six fields.")
+            values = tuple(value.strip() for value in row)
+            ref, raw = values[:3], values[3:]
+            for index, (side, key) in enumerate((("Ref", ref), ("Raw", raw))):
+                if not any(key):
+                    continue
+                if key not in available[index] or key in seen[index]:
+                    raise ValueError(f"CSV row {reader.line_num}: unknown or duplicate {side} wafer {key}.")
+                seen[index].add(key)
+            if ref[0] and raw[0]:
+                links[ref] = raw
+    if not any(seen):
+        raise ValueError("No wafers in alignment CSV.")
+    return links
 
 
 def wafer_row_order(frame, columns, keys):

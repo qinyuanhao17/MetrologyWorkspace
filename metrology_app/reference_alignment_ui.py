@@ -1,4 +1,5 @@
 """Editable source sheets, explicit wafer links and coordinate-Bias trends."""
+import csv
 from dataclasses import dataclass, field, fields
 from html import escape
 from pathlib import Path
@@ -10,15 +11,16 @@ from PyQt6.QtGui import QPainter, QPen, QColor, QPainterPath
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QPushButton, QCheckBox, QListWidget, QListWidgetItem, QAbstractItemView, QSplitter,
     QScrollArea, QFrame, QApplication, QBoxLayout, QDialog, QDialogButtonBox, QMessageBox,
-    QStackedWidget)
+    QStackedWidget, QLineEdit, QFileDialog)
 
 from .widgets import CheckableListWidget, LinkedVerticalScroll, ScrollSafeComboBox
 from .sheet import SheetModel, SheetView, DuplicateHeaderBanner
 from .appearance import fit_window_to_screen, help_title_label
-from .file_dialogs import choose_folders
+from .file_dialogs import choose_folders, choose_save_file
 from .reference_alignment import (AlignmentColumns, infer_alignment_columns, wafer_groups,
     wafer_row_order, coordinate_row_order, coordinate_bias, load_alignment_output,
-    scan_alignment_outputs, aligned_reference_data, linked_row_order)
+    scan_alignment_outputs, aligned_reference_data, linked_row_order,
+    export_wafer_links, import_wafer_links)
 
 
 class AlignmentSheet(QFrame):
@@ -172,14 +174,63 @@ class WaferOrderList(QListWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.model().rowsMoved.connect(self._moved)
+        self.order = []
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.sort_by = ScrollSafeComboBox()
+        self.sort_by.addItem("Original order", None)
+        for index, name in enumerate(("Wafer ID", "Lot ID", "PAD / Slot")):
+            self.sort_by.addItem(name + " ascending", (index, False))
+            self.sort_by.addItem(name + " descending", (index, True))
+
+    def display_order(self):
+        from .sme_spectra import natural_key
+
+        current = self.currentItem()
+        selected = current.data(Qt.ItemDataRole.UserRole) if current else None
+        keys = self.order
+        if self.sort_by.currentData() is not None:
+            column, descending = self.sort_by.currentData()
+            keys = sorted((key for key in keys if key),
+                          key=lambda key: natural_key(key[column]), reverse=descending)
+            keys += [None] * (len(self.order) - len(keys))
+        self.clear()
+        for key in keys:
+            item = QListWidgetItem(" · ".join(part for part in key if part) if key else "—")
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setSizeHint(QSize(0, 32))
+            self.addItem(item)
+            if key and key == selected:
+                self.setCurrentItem(item)
+
+    def filter_rows(self, linked, status, fixed):
+        query = self.search.text().strip().casefold()
+        filtered = bool(query or status)
+        for row in range(self.count()):
+            item = self.item(row)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            hide = filtered and (not key or query not in item.text().casefold()
+                                 or (status == 1 and key not in linked)
+                                 or (status == 2 and key in linked))
+            item.setHidden(hide)
+            if hide and item is self.currentItem():
+                self.setCurrentRow(-1)
+        locked = fixed or filtered or self.sort_by.currentIndex() != 0
+        self.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop if locked
+                             else QAbstractItemView.DragDropMode.InternalMove)
+
+    def visible_keys(self):
+        return [self.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.count())
+                if not self.item(i).isHidden()]
 
     def _moved(self, parent, start, end, destination, row):
         index = row - (end - start + 1) if row > start else row
         item = self.item(index)
+        self.order = self.visible_keys()
         self.moved.emit(item.data(Qt.ItemDataRole.UserRole) if item else None)
 
     def keys(self):
-        return [self.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.count())]
+        return list(self.order)
 
 
 class LinkCanvas(QWidget):
@@ -192,19 +243,25 @@ class LinkCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor('#2789c9'), 2))
+        if not self.page.links:
+            return
+        positions = []
+        for widget in (self.page.ref_wafers, self.page.raw_wafers):
+            offset = self.mapFromGlobal(widget.viewport().mapToGlobal(QPoint(0, 0))).y()
+            rows = {}
+            for index in range(widget.count()):
+                item = widget.item(index)
+                if not item.isHidden():
+                    rows[item.data(Qt.ItemDataRole.UserRole)] = offset + widget.visualItemRect(item).center().y()
+            positions.append(rows)
+        left, right = positions
         for ref, raw in self.page.links.items():
-            positions = []
-            for widget, key in ((self.page.ref_wafers, ref), (self.page.raw_wafers, raw)):
-                item = next((widget.item(i) for i in range(widget.count()) if widget.item(i).data(Qt.ItemDataRole.UserRole) == key), None)
-                if item is None:
-                    break
-                y = widget.visualItemRect(item).center().y()
-                positions.append(self.mapFromGlobal(widget.viewport().mapToGlobal(QPoint(0,y))).y())
-            if len(positions) == 2:
-                path = QPainterPath()
-                path.moveTo(0, positions[0])
-                path.cubicTo(40, positions[0], 50, positions[1], 90, positions[1])
-                painter.drawPath(path)
+            if ref not in left or raw not in right:
+                continue
+            path = QPainterPath()
+            path.moveTo(0, left[ref])
+            path.cubicTo(40, left[ref], 50, right[raw], self.width(), right[raw])
+            painter.drawPath(path)
 
 
 @dataclass
@@ -245,7 +302,7 @@ class ReferenceAlignmentPage(QWidget):
         tools.addWidget(self.output_picker, 1)
         self.raw_fixed = QCheckBox('Fix Raw wafer order')
         self.raw_fixed.setChecked(True)
-        self.raw_fixed.toggled.connect(self._fixed_changed)
+        self.raw_fixed.toggled.connect(self._filter_lists)
         tools.addWidget(self.raw_fixed)
         layout.addLayout(tools)
         vertical = QSplitter(Qt.Orientation.Vertical)
@@ -255,17 +312,39 @@ class ReferenceAlignmentPage(QWidget):
         link_panel = QFrame(objectName='panel')
         link_layout = QVBoxLayout(link_panel)
         link_layout.setContentsMargins(16,14,16,12)
-        link_layout.addWidget(help_title_label('Wafer alignment','Drag whole Ref wafer groups; select one Ref and one Raw wafer to link them one-to-one.'))
+        heading = QHBoxLayout()
+        heading.addWidget(help_title_label('Wafer alignment','Drag whole Ref wafer groups; select one Ref and one Raw wafer to link them one-to-one.'))
+        heading.addStretch()
+        self.link_filter = ScrollSafeComboBox()
+        self.link_filter.addItems(["All wafers", "Linked", "Unlinked"])
+        heading.addWidget(self.link_filter)
+        for label, callback in (("Import CSV", self.import_csv), ("Export CSV", self.export_csv)):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            heading.addWidget(button)
+        link_layout.addLayout(heading)
         link_tools = QHBoxLayout()
         for label, callback in (('Link selected',self.link_selected), ('Link aligned rows',self.link_aligned),
-                                ('Unlink selected',self.unlink_selected), ('Clear links',self.clear_links)):
+                                ('Unlink selected',self.unlink_selected), ('Clear all links',self.clear_links)):
             button = QPushButton(label); button.clicked.connect(callback); link_tools.addWidget(button)
         link_layout.addLayout(link_tools)
-        lists = QHBoxLayout()
+        lists = QGridLayout()
         self.ref_wafers, self.raw_wafers = WaferOrderList(), WaferOrderList()
         self._wafer_scroll_link = LinkedVerticalScroll(self, (self.ref_wafers, self.raw_wafers))
         self.canvas = LinkCanvas(self)
-        lists.addWidget(self.ref_wafers,1); lists.addWidget(self.canvas); lists.addWidget(self.raw_wafers,1)
+        lists.addWidget(self.canvas, 1, 1)
+        for column, name, widget in ((0, "Ref", self.ref_wafers), (2, "Raw", self.raw_wafers)):
+            controls = QHBoxLayout()
+            widget.search.setPlaceholderText(f"Filter {name} · Wafer, Lot, PAD")
+            controls.addWidget(widget.search, 1)
+            controls.addWidget(widget.sort_by)
+            lists.addLayout(controls, 0, column)
+            lists.addWidget(widget, 1, column)
+            lists.setColumnStretch(column, 1)
+            widget.search.textChanged.connect(self._filter_lists)
+            widget.sort_by.currentIndexChanged.connect(widget.display_order)
+            widget.sort_by.currentIndexChanged.connect(self._filter_lists)
+        self.link_filter.currentIndexChanged.connect(self._filter_lists)
         link_layout.addLayout(lists)
         vertical.addWidget(link_panel)
         vertical.setSizes([480,200])
@@ -317,7 +396,7 @@ class ReferenceAlignmentPage(QWidget):
         self.ref_wafers.moved.connect(lambda key: self._order_changed(self.ref_wafers,key))
         self.raw_wafers.moved.connect(lambda key: self._order_changed(self.raw_wafers,key))
         for widget in (self.ref_wafers,self.raw_wafers): widget.verticalScrollBar().valueChanged.connect(self.canvas.update)
-        self._fixed_changed(True)
+        self._filter_lists()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -531,10 +610,49 @@ class ReferenceAlignmentPage(QWidget):
         self.status.setToolTip(details)
         self.status.setVisible(bool(message))
 
-    def _fixed_changed(self, fixed):
-        self.raw_wafers.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop if fixed else QAbstractItemView.DragDropMode.InternalMove)
+    def _filter_lists(self):
+        status = self.link_filter.currentIndex()
+        self.ref_wafers.filter_rows(self.links, status, False)
+        self.raw_wafers.filter_rows(set(self.links.values()), status, self.raw_fixed.isChecked())
+        self.canvas.update()
+
+    def _csv_groups(self):
+        groups = [wafer_groups(sheet.frame(), sheet.columns()) for sheet in (self.ref, self.raw)]
+        if not all(groups):
+            raise ValueError("Load both Ref and Raw wafers first.")
+        return groups
+
+    def export_csv(self):
+        path = choose_save_file(self, "Export wafer alignment", "Wafer alignment.csv",
+                                "CSV (*.csv)", suffix="csv")
+        if path:
+            try:
+                export_wafer_links(path, *self._csv_groups(), self.links)
+                self._set_status(f"Exported {len(self.links)} pairs · {path}")
+            except (OSError, ValueError, csv.Error) as error:
+                self._set_status(str(error))
+
+    def import_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import wafer alignment", "", "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            links = import_wafer_links(path, *self._csv_groups())
+        except (OSError, ValueError, csv.Error) as error:
+            self._set_status(str(error))
+            return
+        if links != self.links:
+            if self.links and QMessageBox.question(
+                    self, "Import wafer alignment",
+                    f"Replace {len(self.links)} current pairs with {len(links)} pairs from CSV?",
+                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            self._dataset.links = links
+            self._invalidate()
+        self._set_status(f"Imported {len(links)} pairs · {path}")
 
     def _invalidate(self):
+        self._filter_lists()
         self._dataset.results = []
         self.trend_page.clear()
         self.alignment_changed.emit()
@@ -559,15 +677,13 @@ class ReferenceAlignmentPage(QWidget):
                 order += [key for key in group if key not in order]
                 order = order[:size] if all(key in order[:size] for key in group) else list(group)
                 order += [None] * (size - len(order))
-                widget.clear()
-                for key in order:
-                    item = QListWidgetItem(' · '.join(part for part in key if part) if key else '—')
-                    item.setData(Qt.ItemDataRole.UserRole,key); item.setSizeHint(QSize(0,32)); widget.addItem(item)
+                widget.order = order
+                widget.display_order()
             self._dataset.links = {r:d for r,d in self.links.items() if r in groups[0] and d in groups[1]}
             self._set_status()
         except ValueError as error: self._set_status(str(error))
         finally: self._rebuilding = False
-        self.canvas.update()
+        self._filter_lists()
 
     def _order_changed(self, widget, moved):
         if self._rebuilding: return
@@ -576,9 +692,10 @@ class ReferenceAlignmentPage(QWidget):
             sheet.reorder(wafer_row_order(sheet.frame(),sheet.columns(),[key for key in widget.keys() if key is not None]))
             self._invalidate()
             self._set_status()
-            index = widget.keys().index(moved) if moved is not None else -1
+            index = widget.visible_keys().index(moved) if moved is not None else -1
             other = self.raw_wafers if widget is self.ref_wafers else self.ref_wafers
-            target = other.keys()[index] if 0 <= index < other.count() else None
+            visible = other.visible_keys()
+            target = visible[index] if 0 <= index < len(visible) else None
             if moved and target:
                 self.set_link(moved,target) if widget is self.ref_wafers else self.set_link(target,moved)
         except ValueError as error: self._set_status(str(error))
@@ -598,7 +715,19 @@ class ReferenceAlignmentPage(QWidget):
         except ValueError as error: self._set_status(str(error))
 
     def link_aligned(self):
-        self._dataset.links = {a:b for a,b in zip(self.ref_wafers.keys(),self.raw_wafers.keys()) if a is not None and b is not None}
+        refs, raws = self.ref_wafers.visible_keys(), self.raw_wafers.visible_keys()
+        pairs = {a: b for a, b in zip(refs, raws) if a and b}
+        if not pairs:
+            self._set_status("No visible wafer pairs to link.")
+            return
+        if self.link_filter.currentIndex() or any(w.search.text().strip() for w in (self.ref_wafers, self.raw_wafers)):
+            visible_refs, visible_raws = set(refs), set(raws)
+            remaining = {a: b for a, b in self.links.items() if a not in visible_refs or b not in visible_raws}
+            if remaining.keys() & pairs.keys() or set(remaining.values()) & set(pairs.values()):
+                self._set_status("A visible wafer has a hidden partner. Clear filters or unlink it first.")
+                return
+            pairs.update(remaining)
+        self._dataset.links = pairs
         self._invalidate(); self.canvas.update(); self._set_status()
 
     def unlink_selected(self):

@@ -133,15 +133,16 @@ def refresh_bias_map(owner, window, parameter):
     points = window._bias_points
     selected = {f"source-row:{row}" for row in selected_rows}
     previewed = {f"source-row:{row}" for row in owner._chart_edits.preview_rows}
-    in_scope = selected | previewed
+    participating = {f"source-row:{row}" for row in participation}
+    in_scope = participating | previewed
     wafers = {(p.identity.wafer, p.identity.lot, p.identity.pad) for p in points if p.key in in_scope}
     context = tuple(p for p in points if (p.identity.wafer, p.identity.lot, p.identity.pad) in wafers)
     _refresh_test_flags(owner, window)
     window.install_points(context, checked=selected,
-                          participating={f"source-row:{row}" for row in participation}, group_plan=result.group_plan)
-    window.setWindowTitle(f"{parameter} — Out-of-range Die Map")
-    window.empty.setText("No out-of-range points." if not selected else "No matching XY coordinates in mm. Load spectra or supply X (mm) / Y (mm).")
-    missing = len(selected - {p.key for p in points})
+                          participating=participating, group_plan=result.group_plan)
+    window.setWindowTitle(f"{parameter} — Bias Die Map")
+    window.empty.setText("No matching XY coordinates in mm. Load spectra or supply X (mm) / Y (mm).")
+    missing = len(in_scope - {p.key for p in points if p.has_map_point})
     window.statusBar().showMessage(f"{len(selected_rows)} out-of-range rows · {missing} missing XY · Gray: excluded · Red: out of range · Blue: normal")
     window.statusBar().setToolTip("\n".join(window._bias_issues))
 

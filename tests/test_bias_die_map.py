@@ -105,6 +105,8 @@ class BiasDieMapTests(unittest.TestCase):
                                           "X(mm)": 10., "Y(mm)": 20., "CD": [*range(1, 15), 14]}))
         configure_match_fixture(owner)
         owner.run_analysis()
+        mapping = owner.show_bias_die_map(0)
+        self.assertEqual(mapping.point_count, 15)
         owner._chart_edits.highlight((), rows={14})
         mapping = owner.show_bias_die_map(0)
         self.assertNotIn("source-row:14", mapping._checked_keys)
@@ -254,7 +256,9 @@ class BiasDieMapTests(unittest.TestCase):
         self.assertIs(next(iter(window.wafer_plots.values())), plot)
         self.assertEqual(window._checked_keys, {"source-row:2"})
         owner.mapping_table.cellWidget(0, 10).findChild(QDoubleSpinBox).setValue(1)
-        self.assertEqual(window.point_count, 0)
+        self.assertEqual(window.point_count, 4)
+        self.assertFalse(window._checked_keys)
+        self.assertIn("0 out-of-range rows", window.statusBar().currentMessage())
 
     def test_coordinate_join_uses_identity_not_filename_and_rejects_missing_or_ambiguous_xy(self):
         raw = pd.DataFrame({"Wafer ID": ["W1"], "Lot ID": ["L1"], "PAD Name": ["P1"], "Die Seq": ["2.0"]})

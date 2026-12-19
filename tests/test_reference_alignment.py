@@ -9,6 +9,64 @@ from metrology_app.reference_alignment import (AlignmentColumns, infer_alignment
 
 
 class ReferenceAlignmentTests(unittest.TestCase):
+    def test_filter_sort_link_and_csv_round_trip_preserve_source_rows(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication, QFileDialog
+        from metrology_app import reference_alignment_ui as ui
+
+        app = QApplication.instance() or QApplication([])
+        page = ui.ReferenceAlignmentPage(ui.CoordinateTrendPage())
+        self.addCleanup(page.close)
+        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["R10", "R2", "R3"], "Lot ID": ["01", "01", "02"]}))
+        page.raw.set_frame(pd.DataFrame({"Wafer ID": ["D2", "D10", "D3"], "PAD": ["P,1", "P,1", "P2"]}))
+        ref, raw = page.ref_wafers, page.raw_wafers
+        refs, raws = ref.keys(), raw.keys()
+        page.set_link(refs[2], raws[2])
+        page.link_filter.setCurrentText("Unlinked")
+        ref.sort_by.setCurrentIndex(1)
+        self.assertEqual(ref.visible_keys(), [refs[1], refs[0]])
+        page.link_aligned()
+        expected = {refs[1]: raws[0], refs[0]: raws[1], refs[2]: raws[2]}
+        self.assertEqual(page.links, expected)
+        self.assertEqual(ref.visible_keys(), [])
+        self.assertEqual(page.ref.source_rows, [2, 3, 4])
+        self.assertEqual(ref.keys(), refs)
+        page.link_filter.setCurrentText("Linked")
+        ref.search.setText("r10")
+        raw.search.setText("p,1")
+        self.assertEqual(ref.visible_keys(), [refs[0]])
+        self.assertEqual(raw.visible_keys(), raws[:2])
+        page.link_aligned()
+        self.assertEqual(page.links, expected)
+        self.assertIn("hidden partner", page.status.text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "links.csv"
+            with patch.object(ui, "choose_save_file", return_value=str(path)):
+                page.export_csv()
+            page.clear_links()
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                page.import_csv()
+                self.assertEqual(page.links, expected)
+                with path.open("a", encoding="utf8") as stream:
+                    stream.write("R2,01,,D3,,P2\\n")
+                page.import_csv()
+                self.assertIn("duplicate", page.status.text())
+                self.assertEqual(page.links, expected)
+
+    def test_alignment_csv_validates_unpaired_and_unknown_wafers(self):
+        from metrology_app.reference_alignment import export_wafer_links, import_wafer_links
+
+        refs = [("001", "A", ""), ("001", "B", "")]
+        raws = [("D", "", "01"), ("D", "", "02")]
+        links = {refs[1]: raws[0]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pairs.csv"
+            export_wafer_links(path, refs, raws, links)
+            self.assertEqual(len(path.read_text("utf-8-sig").splitlines()), 4)
+            self.assertEqual(import_wafer_links(path, refs, raws), links)
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                import_wafer_links(path, refs, raws[:1])
+
     def test_wafer_alignment_tables_share_excel_selection_rows_and_ctrl_scroll(self):
         from PyQt6.QtCore import QPoint, QPointF, Qt
         from PyQt6.QtGui import QWheelEvent
