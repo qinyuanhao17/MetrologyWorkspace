@@ -47,6 +47,12 @@ DEFAULT_FLAGS = ("0", "1", "-1")
 DEFAULT_MARK_NAMES = ("Old", "New")
 
 
+def por_group_defaults():
+    """New workspaces use POR as the fallback. Legacy group IDs stay unchanged on load."""
+    return {"mark_enabled": False,
+            "mark_values": [{"id": name, "name": name} for name in ("POR", "POR+", "POR-")]}
+
+
 def normalized_mark_values(state):
     """Ordered Mark names; the first entry also catches unassigned wafers."""
     values = state.get("mark_values")

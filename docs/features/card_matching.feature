@@ -2,6 +2,13 @@ Feature: Build a card matching workbook
   Metrology engineers need one reusable workflow for Reference and Raw Data
   so that daily matching no longer depends on rebuilding an Excel workbook.
 
+  # Automation: WorkspaceGroupParityTests.test_new_workbook_uses_spectra_marks_without_replacing_saved_groups
+  Scenario: New workbooks share the Spectra Viewer Mark choices
+    When the engineer opens a fresh Match Workbook or chooses New Workbook
+    Then Mark starts unchecked and offers POR, POR+ and POR- in that order
+    And enabling Mark assigns POR to unassigned rows
+    And existing workbooks retain their saved Mark definitions
+
   # Automation: StorageV2Tests.test_first_match_save_suggests_filename_with_editable_local_date_and_minute
   Scenario: Choose which timestamp parts appear in the Workbook name
     Given the Match Workbook naming dialog has a date and time
@@ -449,6 +456,34 @@ Feature: Build a card matching workbook
       Then Trend order offers Group → wafer → Die Seq and Original row order
       And a workbook saved with the removed Current table order reopens as Original row order
 
+    # WorkspaceGroupParityTests.test_load_testflag_from_spectra_info_in_every_group_dialog
+    Scenario: Load TestFlags from a Spectra Info CSV in Group settings
+      Given an exported With Test Flag report has its rows in a different order
+      When the engineer selects Load TestFlag inside Set Test Flag in Match, Spectra Viewer, Correlation or Wafer Map
+      And confirms the changes with Apply in Set Test Flag
+      Then Group settings uses the Spectra Info matching rules for available identifiers and full timestamps
+      And only matching measurement rows receive the imported flags as one undoable edit
+      And extra measurement columns and unmatched Group rows remain unchanged
+      And extra CSV rows or missing Group rows prompt for confirmation with coverage and ignored counts
+      And cancelling leaves the draft and undo history unchanged
+      And zero matches, duplicate or ambiguous matches or invalid matched flags prevent the import
+
+    Scenario: Paste one TestFlag column into filtered rows
+      Given Group settings shows source rows 1, 3, 4 and 6 with TestFlag 0
+      When the engineer selects the second visible TestFlag cell and presses Ctrl+V with 1, -1 and 1 on separate lines
+      Then only source rows 3, 4 and 6 receive those values in order
+      And the pasted TestFlag cells that remain visible are selected just like a Raw Data paste
+      And Ctrl+Z undoes the entire paste and Ctrl+Y or Ctrl+Shift+Z restores it
+      And a subsequent paste with blank cells, invalid flags, multiple columns or too many rows is rejected without changes
+
+    Scenario: Edit TestFlags with keyboard shortcuts
+      Given the engineer has selected TestFlag cells in Group settings
+      Then copying selected cells includes only their values even when all rows are selected
+      And clicking the TestFlag column header before copying includes the column name
+      When the engineer presses Ctrl+C the values can be pasted back with Ctrl+V
+      Then Ctrl+X copies and resets the selected flags to 0
+      And Delete and Backspace reset them to 0 without changing the clipboard
+
     Scenario: Classify every wafer with at most one freely named Mark
       Given a workbook with TestFlag values
       When the engineer opens Marks…
@@ -469,6 +504,15 @@ Feature: Build a card matching workbook
       Then the workbook has no groups
 
   Rule: Source edits preserve participation
+
+    # MatchWaferStatisticsTests.test_expand_wafers_spaces_all_statistics_plots_and_restores_compact_layout
+    Scenario: Expand grouped wafer statistics
+      Given Wafer Mean / Sigma shows 89 wafers under two Group captions
+      When the engineer enables Expand Wafers
+      Then paired bars have room without overlapping adjacent wafers
+      And the extra pixel setting widens each wafer position across all four scrollable plots
+      And switching to lines keeps the plots expanded
+      And disabling expansion restores the compact layout
 
     # Executed by MatchWaferStatisticsTests.
     Scenario: Review Wafer Mean, Sigma and Bias in the Match Workbook

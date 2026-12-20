@@ -1,19 +1,32 @@
 """Spectra Info tables and local Test Flag assignment."""
-from collections import defaultdict
+import csv
 import re
 
+import pandas as pd
 from PyQt6.QtCore import Qt, QSignalBlocker
 from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog,
-                            QHeaderView, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
+                            QHeaderView, QHBoxLayout, QLabel, QListWidgetItem,
                             QMainWindow, QMessageBox, QMenu, QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem,
-                            QVBoxLayout, QWidget)
+                            QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .appearance import fit_window_to_screen
+from .group_settings_ui import FlagTableView, confirm_partial_import
 from .settings import apply_theme
 from .spectra_info import INFO_COLUMNS, REQUIRED_REPORT_COLUMNS
 from .table_clipboard import attach_copy_feedback
 from .table_selection import RangeSelectionTableView
-from .widgets import CheckableListWidget, ScrollSafeComboBox
+from .widgets import CheckableListWidget, selection_history_button
+
+
+def _excel_time(value):
+    # Match the company CSV's leading tab so Excel keeps all 17 digits.
+    return "" if pd.isna(value) or not value else "\t" + str(value)
+
+
+def _excel_frame(frame):
+    if "Time" in frame:
+        return frame.assign(Time=frame["Time"].map(_excel_time))
+    return frame
 
 
 class SpectraInfoWindow(QMainWindow):
@@ -23,6 +36,29 @@ class SpectraInfoWindow(QMainWindow):
         owner = self
 
         class InfoModel(DataFrameModel):
+            flag_history = viewer.edit_history
+
+            @property
+            def flag_column(self):
+                return self.frame.columns.get_loc("Test Flag") if "Test Flag" in self.frame else -1
+
+            @property
+            def rows(self):
+                return owner.result.spectrum_keys if owner.result is not None else ()
+
+            def write_flags(self, changes):
+                if owner.problems or owner.result is None:
+                    return
+                if not all(re.fullmatch(r"[+-]?\d+", str(value).strip()) for value in changes.values()):
+                    raise ValueError("Test Flag must be an integer.")
+                viewer.set_test_flags({key: int(value) for key, value in changes.items()})
+
+            def clipboard_cell(self, row, column):
+                value = self.frame.iat[row, column]
+                if self.frame.columns[column] == "Time":
+                    return _excel_time(value)
+                return "" if pd.isna(value) else value
+
             def flags(self, index):
                 flags = super().flags(index)
                 if index.isValid() and self.frame.columns[index.column()] == "Test Flag":
@@ -38,11 +74,13 @@ class SpectraInfoWindow(QMainWindow):
                 if (role != Qt.ItemDataRole.EditRole or not index.isValid()
                         or not self.flags(index) & Qt.ItemFlag.ItemIsEditable):
                     return False
-                if not owner.edit_flag(index.row(), value):
+                if owner.problems or not 0 <= index.row() < len(self.rows):
                     return False
-                self.frame["Test Flag"] = self.frame["Test Flag"].astype(object)
-                self.frame.iat[index.row(), index.column()] = int(str(value).strip())
-                self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+                try:
+                    self.write_flags({self.rows[index.row()]: value})
+                except ValueError as error:
+                    owner.status.setText(str(error))
+                    return False
                 return True
         self.viewer = viewer
         viewer.add_edit_history_actions(self)
@@ -52,27 +90,66 @@ class SpectraInfoWindow(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         tools = QHBoxLayout()
-        self.status = QLabel()
-        tools.addWidget(self.status, 1)
-        refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self.refresh)
-        tools.addWidget(refresh)
+        tools.setSpacing(8)
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(QLabel("Spectra Info", objectName="brand"))
+        self.status = QLabel(objectName="muted")
+        self.status.setWordWrap(True)
+        heading.addWidget(self.status)
+        tools.addLayout(heading, 1)
         self.columns_button = QPushButton("Choose Columns…", objectName="spectraInfoChooseColumns")
         self.columns_button.clicked.connect(self.open_column_picker)
-        tools.addWidget(self.columns_button)
         self.copy_button = QPushButton("Copy Table")
+        self.load_button = QPushButton("Load Spectra Info…")
+        self.load_button.setToolTip("Match CSV rows to checked spectra. Measurement columns apply to this "
+                                    "session only. Test Flags are updated if present.")
+        self.load_button.clicked.connect(self.choose_load)
+        tools.addWidget(self.load_button)
         self.export_button = QPushButton("Export CSV…", objectName="primary")
         self.copy_button.clicked.connect(self.copy_table)
         self.export_button.clicked.connect(self.choose_export)
         tools.addWidget(self.copy_button)
         tools.addWidget(self.export_button)
         layout.addLayout(tools)
+        sync = QHBoxLayout()
+        sync.setSpacing(6)
+        self.to_group_button = QPushButton("Apply TestFlag to Group", objectName="subtle")
+        self.from_group_button = QPushButton("Copy TestFlag from Group", objectName="subtle")
+        self.to_group_button.setToolTip("Save the displayed spectra's Test Flags to this viewer's Groups.")
+        self.to_group_button.clicked.connect(self._apply_to_group)
+        self.from_group_button.clicked.connect(self._copy_from_group)
+        for button in (self.to_group_button, self.from_group_button):
+            button.setMinimumHeight(32)
+            sync.addWidget(button)
+        sync.addSpacing(4)
+        self.undo_button = selection_history_button(False, "Undo")
+        self.redo_button = selection_history_button(True, "Redo")
+        for button, action in ((self.undo_button, self.undo_action), (self.redo_button, self.redo_action)):
+            button.clicked.connect(action.trigger)
+            button.setEnabled(action.isEnabled())
+            action.enabledChanged.connect(button.setEnabled)
+            button.setToolTip(f"{button.accessibleName()} ({action.shortcut().toString()})")
+            sync.addWidget(button)
+        self.flag_warning = QLabel(objectName="warning")
+        self.flag_warning.setWordWrap(True)
+        self.flag_warning.setStyleSheet("QLabel#warning { padding: 4px 9px; font-size: 12px; font-weight: 600; }")
+        self.flag_warning.setToolTip("Copy restores only flags previously applied in this Spectra Viewer. "
+                                     "Apply saves the visible Test Flags to Group.")
+        sync.addStretch(1)
+        sync.addWidget(self.flag_warning, alignment=Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(sync)
         self.tabs = QTabWidget()
+        self.tabs.tabBar().setExpanding(False)
+        self.columns_button.setStyleSheet("QPushButton { font-size: 12px; padding: 4px 9px; margin-bottom: 4px; }")
+        self.tabs.setCornerWidget(self.columns_button)
         self.models, self.tables = [], []
         self.column_picker = None
         for tab, title in enumerate(("Spectra Info", "With Test Flag", "XY")):
-            table = RangeSelectionTableView()
+            table = FlagTableView() if tab == 1 else RangeSelectionTableView()
             table.copy_headers_for_full_columns = True
             model = InfoModel(parent=self)
             table.setModel(model)
@@ -98,8 +175,68 @@ class SpectraInfoWindow(QMainWindow):
         self.issues.setMaximumHeight(170)
         self.issues.setRootIsDecorated(False)
         layout.addWidget(self.issues)
+        self.row_summary = QLabel(objectName="muted")
+        self.row_summary.setToolTip("Total loaded spectra and rows displayed in Spectra Info.")
+        self.statusBar().addPermanentWidget(self.row_summary)
         apply_theme(self)
         self.refresh()
+        viewer.edit_history.indexChanged.connect(self._sync_flag_cells)
+
+    def _sync_flag_cells(self):
+        """Update the column in place so the queued report refresh keeps the selection."""
+        model = self.models[1]
+        if self.problems or not model.rows or model.flag_column < 0:
+            return
+        flags = [self.viewer.test_flags.get(key, 0) for key in model.rows]
+        if model.frame["Test Flag"].tolist() != flags:
+            model.frame["Test Flag"] = flags
+            model.dataChanged.emit(model.index(0, model.flag_column),
+                                   model.index(model.rowCount() - 1, model.flag_column))
+        self._update_flag_status()
+
+    def _apply_to_group(self):
+        self.refresh()
+        if self.to_group_button.isEnabled():
+            self.viewer.group_options.apply_test_flags(
+                {key: self.viewer.test_flags.get(key, 0) for key in self.result.spectrum_keys})
+            self.refresh()
+
+    def _copy_from_group(self):
+        self.refresh()
+        if self.from_group_button.isEnabled():
+            self.viewer.set_test_flags(self._flag_differences)
+            self.refresh()
+
+    def _update_flag_status(self):
+        keys = self.result.spectrum_keys if not self.problems else ()
+        applied = self.viewer.group_options.applied_test_flags()
+        self._flag_differences = {key: applied[key] for key in keys
+                                  if key in applied and applied[key] != self.viewer.test_flags.get(key, 0)}
+        missing = [key for key in keys if key not in applied]
+        pending = sum(bool(self.viewer.test_flags.get(key)) for key in missing)
+        count = len(self._flag_differences)
+        self.to_group_button.setEnabled(bool(count or missing))
+        self.from_group_button.setEnabled(bool(count))
+        if count:
+            hint = f"Restore {count:,} differing Test Flags from this viewer's applied Group settings."
+        elif self.problems:
+            hint = "Resolve the matching issues before copying Test Flags."
+        elif not keys:
+            hint = "Check spectra to display rows first."
+        elif len(missing) == len(keys):
+            hint = "No applied Group values for these rows. Apply Group settings in this Spectra Viewer first."
+        else:
+            hint = "All available applied Group values already match the displayed Test Flags."
+        self.from_group_button.setToolTip(hint)
+        messages = []
+        if count:
+            messages.append(f"{count:,} TestFlag mismatch" + ("es" if count != 1 else ""))
+        if pending:
+            messages.append(f"{pending:,} without an applied Group value")
+            if not count:
+                messages.append("Copy unavailable")
+        self.flag_warning.setText(" · ".join(messages))
+        self.flag_warning.setVisible(bool(messages))
 
     def refresh(self):
         try:
@@ -107,7 +244,6 @@ class SpectraInfoWindow(QMainWindow):
             frames = (self.result.without_flags, self.result.with_flags, self.result.xy)
             problems = self.result.issues
         except ValueError as error:
-            import pandas as pd
             self.result = None
             frames, problems = (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()), (str(error),)
         self.source_columns = [tuple(frame.columns) for frame in frames]
@@ -128,6 +264,7 @@ class SpectraInfoWindow(QMainWindow):
             # Invalid pairings must not be copied through Ctrl+C either.
             table.setEnabled(not problems)
         self.problems = problems
+        self._update_flag_status()
         self.issues.clear()
         for issue in problems:
             self.issues.addTopLevelItem(QTreeWidgetItem([issue]))
@@ -136,7 +273,9 @@ class SpectraInfoWindow(QMainWindow):
         self.export_button.setEnabled(not problems)
         order = ("original Raw Data order" if self.result is not None and self.result.raw_order
                  else "natural Wafer / Lot / PAD / Die / Time order")
-        self.status.setText(f"{len(frames[0]):,} visible rows · {order}"
+        self.row_summary.setText(f"{len(self.viewer.catalog.spectra):,} total rows · {len(frames[0]):,} visible")
+        self.status.setText(order
+                            + (" · CSV values (session only)" if self.viewer._imported_info else "")
                             + (f" · {len(problems)} matching issues" if problems else ""))
 
     def build_column_menu(self, tab, column, *, header=False):
@@ -247,20 +386,6 @@ class SpectraInfoWindow(QMainWindow):
         dialog.open()
         return dialog
 
-    def edit_flag(self, row, value):
-        if self.problems or self.result is None or not 0 <= row < len(self.result.spectrum_keys):
-            return False
-        if not re.fullmatch(r"[+-]?\d+", str(value).strip()):
-            self.status.setText("Test Flag must be an integer.")
-            return False
-        try:
-            value = int(str(value).strip())
-        except ValueError:
-            self.status.setText("Test Flag must be an integer.")
-            return False
-        self.viewer.set_test_flags({self.result.spectrum_keys[row]: value})
-        return True
-
     def table_frame(self):
         self.refresh()
         if self.problems:
@@ -272,14 +397,29 @@ class SpectraInfoWindow(QMainWindow):
 
     @staticmethod
     def _copy_frame(frame):
-        QApplication.clipboard().setText(frame.to_csv(sep="\t", index=False, lineterminator="\n"))
+        QApplication.clipboard().setText(_excel_frame(frame).to_csv(sep="\t", index=False, lineterminator="\n"))
 
     def export_csv(self, path):
-        frame = self.table_frame()
-        # The supplied company CSV protects the 17-digit time with a leading tab.
-        if "Time" in frame:
-            frame["Time"] = frame["Time"].map(lambda value: "\t" + str(value) if value else "")
+        frame = _excel_frame(self.table_frame())
         frame.to_csv(path, index=False, encoding="utf-8-sig", lineterminator="\n")
+
+    def load_csv(self, path):
+        result = self.viewer.load_spectra_info(path, parent=self)
+        if result is None:
+            return
+        count, has_flags = result
+        if not self.isVisible():
+            self.refresh()
+        self.tabs.setCurrentIndex(int(has_flags))
+        self.statusBar().showMessage(f"Loaded {count:,} matched rows from {path}", 10000)
+
+    def choose_load(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Spectra Info", "", "CSV (*.csv)")
+        if path:
+            try:
+                self.load_csv(path)
+            except (OSError, ValueError, csv.Error) as error:
+                QMessageBox.warning(self, "Cannot load Spectra Info", str(error))
 
     def choose_export(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export Spectra Info", "Spectra_Info.csv", "CSV (*.csv)")
@@ -290,38 +430,38 @@ class SpectraInfoWindow(QMainWindow):
                 QMessageBox.warning(self, "Spectra Info export failed", str(error))
 
 
+class _FlagValueDelegate(QStyledItemDelegate):
+    def displayText(self, value, locale):
+        return "0 (Fallback)" if value == "0" else super().displayText(value, locale)
+
+
 class TestFlagDialog(QDialog):
-    """Marks-style per-measurement-set assignment, independent of participation."""
-    def __init__(self, viewer, *, parent=None, records=None):
-        super().__init__(parent or viewer)
+    """Edit flag definitions locally. Row assignments belong in Group settings."""
+    def __init__(self, parent, *, values=None, assignments=None, group_raw=None):
+        super().__init__(parent)
         self.setWindowTitle("Set Test Flag")
-        self.resize(760, 700)
-        self.viewer = viewer
-        self.records = tuple(viewer.catalog.spectra if records is None else records)
-        self.assignments = dict(viewer.test_flags)
+        self.resize(460, 350)
+        self.group_raw = group_raw
+        self.assignments = dict(parent.test_flags if assignments is None else assignments)
+        if values is None:
+            values = parent.test_flag_values
         layout = QVBoxLayout(self)
-        from .spectra_plots import SpectrumViewMenu
-        self.group_picker = QPushButton()
-        self.group_menu = SpectrumViewMenu(self.group_picker)
-        self.group_picker.setMenu(self.group_menu)
-        self.group_columns = (("wafer", "Wafer ID"), ("lot", "Lot ID"), ("tool_sn", "Tool SN"), ("pad", "PAD Name"))
-        for field, title in self.group_columns:
-            action = self.group_menu.addAction(title)
-            action.setData(field)
-            action.setCheckable(True)
-            action.setChecked(field in viewer.test_flag_grouping)
-            action.toggled.connect(self.rebuild_assignments)
-        layout.addWidget(self.group_picker)
-        self.search = QLineEdit(placeholderText="Find Wafer / Lot / PAD…")
-        layout.addWidget(self.search)
-        self.values = QTreeWidget()
-        self.values.setHeaderLabels(["Test Flag", "Fallback"])
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Test Flag values", objectName="brand"))
+        hint = QLabel("Double-click a value to change it for all matching rows.", objectName="muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.values = QTreeWidget(objectName="testFlagValues")
+        self.values.setItemDelegate(_FlagValueDelegate(self.values))
+        self.values.setHeaderHidden(True)
+        self.values.setAccessibleName("Test Flag values")
         self.values.setRootIsDecorated(False)
-        self.values.setMaximumHeight(150)
+        self.values.setAlternatingRowColors(True)
         self.values.setEditTriggers(QTreeWidget.EditTrigger.DoubleClicked | QTreeWidget.EditTrigger.EditKeyPressed)
-        for value in dict.fromkeys((*viewer.test_flag_values, *self.assignments.values())):
+        for value in dict.fromkeys((*values, *self.assignments.values())):
             self.add_value(value)
-        layout.addWidget(self.values)
+        layout.addWidget(self.values, 1)
         value_bar = QHBoxLayout()
         self.add_flag_button = QPushButton("Add Flag")
         self.delete_flag_button = QPushButton("Delete Flag")
@@ -330,47 +470,70 @@ class TestFlagDialog(QDialog):
         value_bar.addWidget(self.add_flag_button)
         value_bar.addWidget(self.delete_flag_button)
         value_bar.addStretch()
+        self.load_flags_button = QPushButton("Load TestFlag…")
+        self.load_flags_button.setToolTip("Match a Spectra Info CSV to source rows and load only Test Flags.")
+        self.load_flags_button.clicked.connect(self.choose_flag_csv)
+        value_bar.addWidget(self.load_flags_button)
         layout.addLayout(value_bar)
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Measurement set", "Test Flag"])
-        self.tree.setRootIsDecorated(False)
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.tree, 1)
-        batch = QHBoxLayout()
-        self.batch_value = self.make_combo()
-        assign = QPushButton("Assign Visible")
-        assign.clicked.connect(self.assign_visible)
-        batch.addWidget(self.batch_value)
-        batch.addWidget(assign)
-        batch.addStretch()
-        layout.addLayout(batch)
+        self.load_status = QLabel(objectName="muted")
+        self.load_status.hide()
+        layout.addWidget(self.load_status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Apply | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Apply).setObjectName("primary")
         buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.search.textChanged.connect(self.filter_sets)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self.values.itemChanged.connect(self.rename_flag)
-        self.tree.itemPressed.connect(self.assign_range)
-        self.rebuild_assignments()
+        self.values.currentItemChanged.connect(self._update_delete_button)
+        self._update_delete_button()
         apply_theme(self)
+
+    def choose_flag_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load TestFlag from Spectra Info", "", "CSV (*.csv)")
+        if path:
+            try:
+                self.load_test_flags(path)
+            except (ValueError, OSError, csv.Error) as error:
+                QMessageBox.warning(self, "Cannot load TestFlag", str(error))
+
+    def load_test_flags(self, path):
+        from .spectra_info import group_test_flags_from_csv, load_spectra_info_csv
+
+        if self.group_raw is not None:
+            rows = list(self.assignments)
+            matched, ignored = group_test_flags_from_csv(path, self.group_raw.iloc[rows])
+            updates = {rows[i]: value for i, value in matched.items()}
+            total, target = len(rows), "Group rows"
+        else:
+            report = self.parent().spectra_info()
+            matched, ignored = load_spectra_info_csv(path, report)
+            if "Test Flag" not in matched:
+                raise ValueError("Missing Test Flag column. Export the With Test Flag tab in Spectra Info.")
+            updates = matched["Test Flag"].to_dict()
+            total, target = len(report.spectrum_keys), "checked spectra"
+        if not confirm_partial_import(self, len(updates), total, target, ignored=ignored):
+            return
+        self.assignments.update(updates)
+        known = set(self.flag_values())
+        for value in dict.fromkeys(updates.values()):
+            if value not in known:
+                self.add_value(value)
+        self.load_status.setText(f"Matched {len(updates):,} rows · Click Apply to confirm Test Flags")
+        self.load_status.show()
+
+    def _update_delete_button(self):
+        item = self.values.currentItem()
+        self.delete_flag_button.setEnabled(item is not None and item.data(0, Qt.ItemDataRole.UserRole) != 0)
 
     def flag_values(self):
         return [self.values.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole) for i in range(self.values.topLevelItemCount())]
 
-    def group_fields(self):
-        return [action.data() for action in self.group_menu.actions() if action.isChecked()]
-
-    def make_combo(self):
-        combo = ScrollSafeComboBox()
-        for value in self.flag_values():
-            combo.addItem("0 (Fallback)" if value == 0 else str(value), value)
-        return combo
-
     def add_value(self, value):
-        item = QTreeWidgetItem([str(value), "✓" if value == 0 else ""])
+        item = QTreeWidgetItem([str(value)])
         item.setData(0, Qt.ItemDataRole.UserRole, value)
-        if value != 0:
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
         self.values.addTopLevelItem(item)
         return item
 
@@ -379,7 +542,6 @@ class TestFlagDialog(QDialog):
         while value in self.flag_values():
             value += 1
         self.values.setCurrentItem(self.add_value(value))
-        self.refresh_values()
 
     def delete_flag(self):
         item = self.values.currentItem()
@@ -388,7 +550,6 @@ class TestFlagDialog(QDialog):
         old = item.data(0, Qt.ItemDataRole.UserRole)
         self.values.takeTopLevelItem(self.values.indexOfTopLevelItem(item))
         self.assignments = {key: 0 if value == old else value for key, value in self.assignments.items()}
-        self.refresh_values()
 
     def rename_flag(self, item, column):
         if column != 0:
@@ -396,80 +557,24 @@ class TestFlagDialog(QDialog):
         old = item.data(0, Qt.ItemDataRole.UserRole)
         try:
             value = int(item.text(0).strip())
-            if (old == 0 and value != 0) or (value != old and value in self.flag_values()):
+            if value != old and value in self.flag_values():
                 raise ValueError()
         except ValueError:
             blocker = QSignalBlocker(self.values)
             item.setText(0, str(old))
             del blocker
-            QMessageBox.warning(self, "Test Flag", "Use unique integer Test Flags. 0 remains the fallback.")
+            QMessageBox.warning(self, "Test Flag", "Use a unique integer Test Flag.")
             return
         blocker = QSignalBlocker(self.values)
         item.setData(0, Qt.ItemDataRole.UserRole, value)
         item.setText(0, str(value))
+        if old == 0 and value != 0:
+            # Viewer flags are sparse. Group settings already supplies every eligible row.
+            if self.group_raw is None:
+                viewer = self.parent()
+                for row in viewer.spectra_group_rows():
+                    self.assignments.setdefault(viewer.catalog.spectra[row].key, 0)
+            self.add_value(0)
         del blocker
+        self._update_delete_button()
         self.assignments = {key: value if current == old else current for key, current in self.assignments.items()}
-        self.refresh_values()
-
-    def refresh_values(self):
-        current = self.batch_value.currentData()
-        self.batch_value.clear()
-        for value in self.flag_values():
-            self.batch_value.addItem("0 (Fallback)" if value == 0 else str(value), value)
-        self.batch_value.setCurrentIndex(max(0, self.batch_value.findData(current)))
-        self.rebuild_assignments()
-
-    def rebuild_assignments(self):
-        if not hasattr(self, "tree"):
-            return
-        fields = self.group_fields()
-        self.group_picker.setText(" / ".join(a.text() for a in self.group_menu.actions() if a.isChecked()) or "All spectra")
-        groups = defaultdict(list)
-        for source in self.records:
-            groups[tuple(str(getattr(source.identity, field)) for field in fields)].append(source.key)
-        self.tree.clear()
-        self.combos, self.anchor = [], None
-        for identity, keys in groups.items():
-            item = QTreeWidgetItem([" / ".join(identity) or "All spectra", ""])
-            item.setData(0, Qt.ItemDataRole.UserRole, tuple(keys))
-            self.tree.addTopLevelItem(item)
-            combo = self.make_combo()
-            values = {self.assignments.get(key, 0) for key in keys}
-            if len(values) == 1:
-                combo.setCurrentIndex(combo.findData(next(iter(values))))
-            else:
-                combo.insertItem(0, "Mixed", None)
-                combo.setCurrentIndex(0)
-            combo.currentIndexChanged.connect(lambda _index, keys=tuple(keys), combo=combo: self.assign(keys, combo.currentData()))
-            self.tree.setItemWidget(item, 1, combo)
-            self.combos.append((item, combo))
-        self.filter_sets()
-
-    def assign(self, keys, value):
-        if value is not None:
-            self.assignments.update({key: value for key in keys})
-
-    def filter_sets(self):
-        query = self.search.text().casefold()
-        for item, _combo in self.combos:
-            item.setHidden(query not in item.text(0).casefold())
-
-    def assign_visible(self):
-        for item, combo in self.combos:
-            if not item.isHidden():
-                combo.setCurrentIndex(combo.findData(self.batch_value.currentData()))
-
-    def assign_range(self, item, column):
-        if column != 0:
-            return
-        if self.anchor is not None and QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
-            combo = self.tree.itemWidget(self.anchor, 1)
-            value = combo.currentData()
-            if value is not None:
-                first, last = sorted((self.tree.indexOfTopLevelItem(self.anchor), self.tree.indexOfTopLevelItem(item)))
-                for index in range(first, last + 1):
-                    target = self.tree.topLevelItem(index)
-                    if not target.isHidden():
-                        self.tree.itemWidget(target, 1).setCurrentIndex(self.tree.itemWidget(target, 1).findData(value))
-        else:
-            self.anchor = item

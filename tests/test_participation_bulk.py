@@ -38,7 +38,7 @@ class ParticipationBulkTests(unittest.TestCase):
         ids = [f"source-{i:03d}" for i in range(6)]
         dialog = self.make_dialog(frame, ids)
         dialog.search.setText("Keep")
-        dialog.table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+        dialog.table.sortByColumn(dialog.model.headers.index("CD"), Qt.SortOrder.DescendingOrder)
         self.assertEqual(dialog.model.rows, [5, 4, 2, 0])
         self.click(dialog, 0)
         changes, cells = QSignalSpy(dialog.model.changed), QSignalSpy(dialog.model.dataChanged)
@@ -71,7 +71,7 @@ class ParticipationBulkTests(unittest.TestCase):
 
     def test_repeated_flags_queries_keep_readonly_data_and_checkable_use_promptly(self):
         model = ParticipationModel(pd.DataFrame({"CD": ["1.000"]}), ["record-001"], ["record-001"])
-        use, data = model.index(0, 0), model.index(0, 2)
+        use, data = model.index(0, 0), model.index(0, model.headers.index("CD"))
         self.assertTrue(model.flags(use) & Qt.ItemFlag.ItemIsUserCheckable)
         self.assertFalse(model.flags(data) & Qt.ItemFlag.ItemIsUserCheckable)
         self.assertFalse(model.flags(data) & Qt.ItemFlag.ItemIsEditable)

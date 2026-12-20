@@ -372,7 +372,7 @@ class TrendWaferLabelTests(unittest.TestCase):
         child.set_reference_table(parent.reference_model.frame(), "Manual Reference")
         page = self.draw_child(child)
         self.assertEqual({text for widget in page.plot_widgets
-                          for _, _, text in widget._wafer_axis.spans}, {"Old"})
+                          for _, _, text in widget._wafer_axis.spans}, {"POR"})
         with TemporaryDirectory() as folder:
             path = Path(folder) / "wafer-captions.mwkb"
             parent.save_workbook(path)
@@ -556,7 +556,7 @@ class TrendWaferLabelTests(unittest.TestCase):
             parent.load_workbook(path)
             page = parent.open_correlation_workspace().sequence_page
             self.assertTrue(page.ready, page.status.text())
-            self.assertEqual({text for widget in page.plot_widgets for _, _, text in widget._wafer_axis.spans}, {"Old"})
+            self.assertEqual({text for widget in page.plot_widgets for _, _, text in widget._wafer_axis.spans}, {"POR"})
             self.assertTrue(page.selector.selected_cells())
             parent.save_workbook(path)
             parent.load_workbook(path)

@@ -5,6 +5,23 @@ Feature: Review spectral measurements by wafer
 
   Rule: Tree and Die Map share spectrum actions
 
+    # SpectraViewerTreeTests.test_channel_summary_counts_instrument_angle_pairs_without_duplicate_footer
+    Scenario: Monitor checked spectra
+      When the engineer checks or unchecks spectra
+      Then the tree footer shows the checked count alongside total spectra and channels
+      And the hidden count includes unchecked spectra only when Hide Excluded is enabled
+      And highlighting spectra leaves the checked count unchanged
+
+    # SpectraMapWindowTests.test_die_map_labels_switch_in_place_and_follow_pages
+    Scenario: Change point labels across Die Map windows
+      Given a Spectra, Bias, analysis or alignment Die Map is open with Die labels
+      When the engineer switches Labels to Field XY or Absolute XY (mm)
+      Then the visible cards and subsequent pages show the chosen coordinates
+      And coordinate labels are smaller than Die labels and absolute coordinates show one decimal place
+      And hovering in any mode shows Field XY and the detailed absolute coordinates
+      And missing field components display a question mark
+      And the measurement positions, selection and participation stay unchanged
+
     # Executable acceptance checks: tests.test_spectra_group_interactions.
     Scenario: Use the same selected-spectrum actions in either view
       Given a spectrum is selected in the tree or Die Map
@@ -95,13 +112,26 @@ Feature: Review spectral measurements by wafer
       And a new local Mark list starts with POR as fallback followed by POR+ and POR-
       And existing Workbook and saved custom Mark definitions remain available
 
+    Scenario: Hide excluded spectra in Group settings
+      Given Hide excluded rows in tables is enabled in Spectra Viewer
+      When the engineer applies Data Selection
+      Then Group settings shows only checked spectra in Raw Data order
+      And Set Test Flag and Load TestFlag leave hidden spectra unchanged
+      And rechecking a spectrum restores its row with its previous TestFlag
+
+    Scenario: Discard unconfirmed Spectra Viewer Group flags
+      When the engineer accepts edits in Set Test Flag inside Group settings
+      Then only the Group settings draft changes
+      And Cancel, Escape or closing Group settings discards the draft
+      And only Apply in Group settings saves the flags and updates Spectra Info
+
     Scenario: Review identifiable rows with shared Test Flags
       Given Group settings and Spectra Info refer to the same loaded spectra
       Then the Group table identifies each row by Wafer, Lot, PAD and Die
       When the engineer edits a Group TestFlag and applies
       Then Spectra Info and Die Map use that same flag
       When the engineer edits a flag in Spectra Info or Die Map
-      Then the open Group table and classification update too
+      Then the applied Group flags stay unchanged until the engineer applies the report flags to Group
       And shared Undo and Redo restore the flag values
 
   Rule: Explicit highlights and plot keyboard actions preserve source data
@@ -654,6 +684,46 @@ Feature: Review spectral measurements by wafer
 
   Rule: Spectra Info follows the current source values
 
+    # SpectraInfoWorkflowTests.test_sync_only_applied_viewer_group_flags_with_undo_redo
+    Scenario: Manage flag values in Set Test Flag
+      When the engineer opens Set Test Flag
+      Then all flag values including zero can be edited by double-clicking
+      And changing zero updates eligible unassigned rows while keeping zero available for resets
+      And the engineer can add, rename or delete values
+      And individual rows are edited in Group settings
+
+    Scenario: Synchronize Test Flags with the viewer's own applied Groups
+      Given the engineer applied Test Flags in Spectra Viewer Group settings
+      And later edited the report and started a new Group draft
+      Then a yellow warning counts visible Test Flags that differ from applied Group flags
+      When the engineer clicks Copy TestFlag from Group in Spectra Info
+      Then matching spectra use the last locally applied flags, including zero
+      When the engineer clicks Apply TestFlag to Group after editing the report
+      Then the displayed spectra update the applied flags and the warning clears
+      And the pending draft and parent workbook are unchanged
+      And Undo and Redo reverse and repeat either transfer
+
+    # Automation: SpectraInfoWorkflowTests.test_load_spectra_info_matches_shuffled_csv_and_preserves_flags_when_absent
+    Scenario: Load a reordered Spectra Info CSV without changing the workbook
+      Given checked spectra have unique matches in Raw Data
+      When the engineer loads an exported Spectra Info CSV in a different order
+      Then the report displays the imported measurement strings in original Raw Data order
+      And Raw Data and Reference stay unchanged
+      And a Test Flag column updates only matching spectra while an absent column preserves existing flags
+      And one undo restores the prior measurement columns and flags
+      And duplicate or ambiguous matches, invalid matched flags or zero matches prevent the import
+      When the CSV contains extra rows or omits checked spectra
+      Then the engineer sees coverage and the number of extra rows before importing
+      And cancelling leaves the report and undo history unchanged
+      And continuing imports only matched rows and preserves the rest
+
+    # Automation: SpectraInfoWorkflowTests.test_open_info_tracks_reloaded_metadata_and_exports_current_values
+    Scenario: Preserve the full measurement time when copying to Excel
+      Given Spectra Info contains a 17-digit measurement time
+      When the engineer uses Ctrl+C, Copy Table or Copy Column
+      Then each copied Time field has the same leading tab and all 17 digits as the CSV export
+      And the report still displays the original timestamp
+
     # Automation: SpectraInfoWorkflowTests.test_workbook_report_uses_checked_reference_mappings_and_updates_live
     Scenario: Report the checked Workbook parameters alongside SME metadata
       Given the Workbook has one or more checked reference mappings
@@ -688,6 +758,16 @@ Feature: Review spectral measurements by wafer
       And the report projection survives Spectra document or Workbook child save and reopen
       When the engineer reopens the picker with the Choose Columns button
       Then the deleted column is unchecked and can be checked again before applying
+
+    # SpectraInfoEditTests.test_flag_spreadsheet_shortcuts_follow_report_rows_and_group_warning
+    # SpectraInfoEditTests.test_invalid_flag_paste_is_atomic_and_other_columns_are_read_only
+    Scenario: Edit the Test Flag column as a spreadsheet
+      Given the With Test Flag report is in Raw Data order
+      When the engineer pastes an integer column starting at one Test Flag cell
+      Then the pasted cells stay selected and one Undo reverses the whole edit
+      And the yellow warning tracks differences and new flags awaiting their first Group application
+      And copying, cutting, clearing and redoing edits preserve the other columns
+      And invalid pastes leave all flags unchanged
 
     Scenario: Edit reversible Test Flags in the report
       Given Spectra Info and Die Map are open for the same spectra

@@ -1,19 +1,40 @@
 """Compact classification editor shared by analytical windows."""
 import re
 from functools import partial
-from types import SimpleNamespace
 
-from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QObject, QTimer, Qt
+from PyQt6.QtCore import (QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel,
+                          QModelIndex, QObject, QTimer, Qt)
 from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QLabel,
                             QVBoxLayout, QHBoxLayout, QSizePolicy, QHeaderView, QLineEdit,
-                            QListWidget, QListWidgetItem, QMessageBox, QPushButton, QToolButton)
+                            QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QToolButton)
 
 from .appearance import fit_window_to_screen
 from .match_groups import flag_value, normalized
 from .sheet import clipboard_rows
-from .table_clipboard import attach_copy_feedback
+from .table_clipboard import attach_copy_feedback, copy_selection
 from .table_selection import RangeSelectionTableView
+from .widgets import ScriptPanel, confirm_import_matches
+
+
+def confirm_partial_import(parent, matched, total, target, *, ignored=0):
+    if matched == total and not ignored:
+        return True
+    missing = total - matched
+    heading = "Current Group rows" if target == "Group rows" else "Checked spectra"
+    if missing:
+        verb = "has" if missing == 1 else "have"
+        coverage = f"{missing:,} {verb} no match in the CSV and will stay unchanged."
+    else:
+        coverage = f"All {total:,} {target} matched."
+    if ignored:
+        subject = "1 CSV row has" if ignored == 1 else f"{ignored:,} CSV rows have"
+        source = "Group" if target == "Group rows" else "the checked spectra"
+        skipped = f"{subject} no match in {source} and will be skipped."
+    else:
+        skipped = "All CSV rows matched. None will be skipped."
+    return confirm_import_matches(parent, "CSV", matched, f"{heading} ({total:,})", coverage,
+                                  f"CSV rows ({matched + ignored:,})", skipped)
 
 
 def _natural(value):
@@ -126,34 +147,7 @@ class ExcelHeaderFilters(QObject):
             selected = dialog.selected_values()
             available = set(model.distinct_values(column))
             model.set_column_filter(column, None if set(selected) == available else selected)
-
-
-class _MatchFlagAdapter:
-    """Expose selected Match rows through TestFlagDialog's generic interface."""
-    def __init__(self, controls, rows):
-        frame = controls.raw
-        columns = {normalized(column): index for index, column in enumerate(frame.columns)}
-        names = (("waferid", "wafer", "waferno"), ("lotid", "lot", "lotno"),
-                 ("padname", "pad", "slot"), ("dieseq", "diesequence"))
-        positions = [next((columns[name] for name in aliases if name in columns), None)
-                     for aliases in names]
-        flags = controls.flags_frame()
-        records = []
-        self.test_flags = {}
-        for row in rows:
-            if not 0 <= row < len(frame):
-                continue
-            values = ["" if column is None else str(frame.iat[row, column])
-                      for column in positions]
-            identity = SimpleNamespace(wafer=values[0], lot=values[1], tool_sn="",
-                                       pad=values[2], die_seq=values[3])
-            records.append(SimpleNamespace(key=row, identity=identity))
-            self.test_flags[row] = (int(flag_value(flags.iat[row, 0]))
-                                    if row < len(flags) else 0)
-        self.catalog = SimpleNamespace(spectra=tuple(records))
-        self.records = tuple(records)
-        self.test_flag_values = [int(value) for value in controls.test_flag_values()]
-        self.test_flag_grouping = ["wafer", "lot", "pad"]
+            self._mark_active()
 
 
 class GroupDetailsModel(QAbstractTableModel):
@@ -283,49 +277,135 @@ class GroupDetailsModel(QAbstractTableModel):
         return False
 
 
-class _GroupDetailsView(RangeSelectionTableView):
-    @staticmethod
-    def _flag_rows(view):
+    flag_column = 4
+    @property
+    def flag_history(self):
+        return self.controls.order_model.undo
+
+    def write_flags(self, changes):
+        allowed = set(self.controls.test_flag_values())
+        values = {(row + 1, 0): flag_value(value) for row, value in changes.items()}
+        if any(value not in allowed for value in values.values()):
+            raise ValueError("Choose an existing Test Flag: " + ", ".join(sorted(allowed)))
+        self.controls.order_model.edit(values)
+
+
+class FlagTableView(RangeSelectionTableView):
+    """Edit a single flag column in display order, retaining row identities across filters."""
+    handles_copy_cut = True
+    copy_headers_for_full_columns = False
+
+    def __init__(self):
+        super().__init__()
+        self.horizontalHeader().sectionClicked.connect(self._header_clicked)
+
+    def _header_clicked(self, _column):
+        self.copy_headers_for_full_columns = True
+
+    def mousePressEvent(self, event):
+        # Clicking the only visible cell may leave the selection unchanged.
+        self.copy_headers_for_full_columns = False
+        super().mousePressEvent(event)
+
+    def selectionChanged(self, selected, deselected):
+        self.copy_headers_for_full_columns = False
+        super().selectionChanged(selected, deselected)
+
+    def _select_pasted_flags(self, changes):
+        # Editing flags can hide rows, so resolve the selection after the edit.
+        self.copy_headers_for_full_columns = False
+        model = self.model()
+        column = model.flag_column
+        selection = QItemSelection()
+        start = None
+        for row, source in enumerate(model.rows):
+            if source in changes:
+                if start is None:
+                    start = row
+            elif start is not None:
+                selection.select(model.index(start, column), model.index(row - 1, column))
+                start = None
+        if start is not None:
+            selection.select(model.index(start, column), model.index(model.rowCount() - 1, column))
+        self.clipboard_outline.clear()
+        self.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def _flag_rows(self, column):
         rows = set()
-        for selected in view.selectionModel().selection():
-            if selected.left() <= 4 <= selected.right():
-                rows.update(range(selected.top(), selected.bottom() + 1))
-        index = view.currentIndex()
-        if not rows and index.isValid() and index.column() == 4:
+        for selected in self.selectionModel().selection():
+            if selected.left() != column or selected.right() != column:
+                return []
+            rows.update(range(selected.top(), selected.bottom() + 1))
+        index = self.currentIndex()
+        if not rows and index.isValid() and index.column() == column:
             rows.add(index.row())
         return sorted(rows)
 
     def keyPressEvent(self, event):
-        rows = self._flag_rows(self)
+        if self.model() is None:
+            return super().keyPressEvent(event)
+        model = self.model()
+        column = model.flag_column
+        if event.matches(QKeySequence.StandardKey.Undo):
+            model.flag_history.undo()
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.Redo) or (
+            event.key() == Qt.Key.Key_Z and event.modifiers() ==
+            (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        ):
+            model.flag_history.redo()
+            event.accept()
+            return
+        rows = self._flag_rows(column)
+        if event.matches(QKeySequence.StandardKey.Copy):
+            ranges = self.selectionModel().selection()
+            if rows and len(ranges) > 1:
+                text = "\n".join(str(model.index(row, column).data()) for row in rows)
+                QApplication.clipboard().setText(text)
+                self.clipboard_outline.clear()
+            else:
+                copy_selection(self, cell_text=getattr(model, "clipboard_cell", None),
+                               include_headers=self.copy_headers_for_full_columns or not rows)
+            event.accept()
+            return
+        cut = event.matches(QKeySequence.StandardKey.Cut)
+        if cut or event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            event.accept()
+            if not rows:
+                return
+            if cut:
+                text = "\n".join(str(model.index(row, column).data()) for row in rows)
+                QApplication.clipboard().setText(text)
+                if QApplication.clipboard().text() != text:
+                    return
+            model.write_flags({model.rows[row]: "0" for row in rows})
+            return
         if rows and event.matches(QKeySequence.StandardKey.Paste):
-            model = self.model()
             clip = clipboard_rows(QApplication.clipboard().text())
-            allowed = set(model.controls.test_flag_values())
+            if clip and len(clip[0]) == 1 and normalized(clip[0][0]) == "testflag":
+                clip = clip[1:]
             try:
-                values = [flag_value(row[0]) for row in clip if row]
-                invalid = [value for value in values if value not in allowed]
-                if invalid:
-                    raise ValueError("Choose an existing Test Flag: " + ", ".join(sorted(allowed)))
-                changes = {(model.source_row(row) + 1, 0): value
-                           for row, value in zip(rows, values)}
+                if any(len(row) != 1 or not row[0].strip() for row in clip):
+                    raise ValueError("Paste one TestFlag column with no blank cells.")
+                if len(rows) == 1:
+                    rows = range(rows[0], model.rowCount())
+                if len(clip) > len(rows):
+                    raise ValueError("Too many TestFlags for the available visible rows or selection.")
+                changes = {model.rows[row]: cell[0] for row, cell in zip(rows, clip)}
+                if changes:
+                    model.write_flags(changes)
+                    self._select_pasted_flags(changes)
             except ValueError as error:
                 QMessageBox.warning(self, "Cannot paste Test Flags", str(error))
-            else:
-                if changes:
-                    model.controls.order_model.edit(changes)
             event.accept()
             return
         text = event.text().strip()
         if rows and re.fullmatch(r"[+-]?\d+", text):
-            value = flag_value(text)
-            if value not in self.model().controls.test_flag_values():
-                QMessageBox.warning(
-                    self, "Cannot set Test Flag",
-                    "Choose an existing Test Flag: "
-                    + ", ".join(self.model().controls.test_flag_values()))
-            else:
-                source_rows = [self.model().source_row(row) for row in rows]
-                self.model().controls.set_test_flags(source_rows, value)
+            try:
+                model.write_flags({model.rows[row]: text for row in rows})
+            except ValueError as error:
+                QMessageBox.warning(self, "Cannot set Test Flag", str(error))
             event.accept()
             return
         super().keyPressEvent(event)
@@ -333,30 +413,21 @@ class _GroupDetailsView(RangeSelectionTableView):
 
 class GroupSettingsDialog(QDialog):
     def __init__(self, owner, controls, title, *, trend=True, number_source_rows=True,
-                 hint='TestFlag is editable; Head / Mark / Group are calculated.', **kwargs):
+                 hint='Edit TestFlag directly. Double-click Mark or right-click selected Mark cells to assign.', **kwargs):
         super().__init__(owner, **kwargs)
         self.setWindowTitle(title)
         self.setSizeGripEnabled(True)
         self.controls = controls
         self.number_source_rows = number_source_rows
         layout = QVBoxLayout(self)
-        form = controls.layout().itemAt(0).layout()
+        layout.setSpacing(10)
         if not trend:
-            form.setRowVisible(controls.order,False)
-            form.setRowVisible(controls.group_order_button,False)
-        form.takeRow(0)
-        form.takeRow(0)
-        classification = QHBoxLayout()
-        for widget in (controls.enabled,controls.names_button,controls.mark_enabled,controls.new_button):
-            classification.addWidget(widget)
+            for widget in (controls.trend_label, controls.order, controls.group_order_button,
+                           controls.radius_order, controls.radius_basis):
+                widget.hide()
+        classification = controls.toolbar.primary
         self.set_flags_button = QPushButton('Set Test Flag…')
-        flag_editor = getattr(owner, 'open_test_flags', None)
-        if callable(flag_editor) and getattr(owner, 'workspace_type', None) == 'spectra_viewer':
-            # Spectra Viewer owns flag definitions and assignments globally;
-            # Match Workbook uses the selected rows in this dialog instead.
-            self.flag_menu = None
-            self.set_flags_button.clicked.connect(flag_editor)
-        elif (callable(getattr(controls, 'test_flag_values', None))
+        if (callable(getattr(controls, 'test_flag_values', None))
                 and callable(getattr(controls, 'set_test_flags', None))):
             self.flag_menu = None
             self.set_flags_button.clicked.connect(self.choose_test_flag)
@@ -365,32 +436,67 @@ class GroupSettingsDialog(QDialog):
             self.set_flags_button.setEnabled(False)
         classification.addWidget(self.set_flags_button)
         classification.addStretch(1)
-        controls.layout().insertLayout(0,classification)
         controls.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
         controls.layout().removeWidget(controls.status)
         layout.addWidget(controls)
-        note = QLabel(hint,objectName='hint')
-        layout.addWidget(note)
-        self.table = _GroupDetailsView()
-        self.table.copy_headers_for_full_columns = True
+        if hint:
+            self.set_flags_button.setToolTip(hint)
+        self.table = FlagTableView()
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_mark_menu)
+        self.table.doubleClicked.connect(
+            lambda index: self.show_mark_menu(self.table.visualRect(index).center()))
+
         self.table.setAlternatingRowColors(True)
         self.table.setVerticalScrollMode(self.table.ScrollMode.ScrollPerPixel)
         self.table.verticalHeader().setDefaultSectionSize(32)
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table,1)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.script_panel = ScriptPanel("Group Script", controls.group_script, controls.apply_group_script)
+        layout.addWidget(self.script_panel.beside(self.table), 1)
+        controls.changed.connect(self.script_panel.refresh_script)
+        self.table.setFocus()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         buttons.addButton(controls.apply_button,QDialogButtonBox.ButtonRole.ApplyRole)
-        buttons.rejected.connect(self.close)
+        buttons.rejected.connect(self.reject)
+        if getattr(owner, 'workspace_type', None) != 'spectra_viewer':
+            self.rejected.connect(controls.cancel_group_edit)
+        self.rejected.connect(lambda: self.script_panel.editor.sync_script(None, discard=True))
         footer = QHBoxLayout()
+        controls.status.setObjectName("tableSummary")
+        for button in buttons.buttons():
+            button.setMinimumWidth(88)
         footer.addWidget(controls.status,1)
         footer.addWidget(buttons)
         layout.addLayout(footer)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
             button.setDefault(False)
-        fit_window_to_screen(self,(1000,640),minimum=(650,380))
+        fit_window_to_screen(self,(1320,700),minimum=(650,380))
+
+    def showEvent(self, event):
+        if not event.spontaneous():
+            self.controls.begin_group_edit()
+        super().showEvent(event)
+
+    def mark_menu(self, index):
+        plan = self.controls.plan
+        if not index.isValid() or index.column() != 6 or plan is None or not plan.mark_enabled:
+            return None
+        rows = (self.selected_source_rows() if self.table.selectionModel().isSelected(index)
+                else {index.model().source_row(index.row())})
+        menu = QMenu(self.table)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for spec in plan.mark_values:
+            action = menu.addAction(spec["name"])
+            action.triggered.connect(lambda _, key=spec["id"]: self.controls.set_marks(rows, key))
+        return menu
+
+    def show_mark_menu(self, point):
+        menu = self.mark_menu(self.table.indexAt(point))
+        if menu is not None:
+            menu.popup(self.table.viewport().mapToGlobal(point))
 
     def selected_source_rows(self):
         model = self.table.model()
@@ -405,10 +511,23 @@ class GroupSettingsDialog(QDialog):
             QMessageBox.information(self, "Set Test Flag", "There are no measurement sets to assign.")
             return
         from .spectra_info_ui import TestFlagDialog
-        adapter = _MatchFlagAdapter(self.controls, range(len(self.controls.raw)))
-        dialog = TestFlagDialog(adapter, parent=self, records=adapter.records)
+        rows = self.controls.table_rows
+        if rows is None:
+            rows = range(len(self.controls.raw))
+        flags = self.controls.flags_frame()["TestFlag"]
+        assignments = {row: int(flag_value(flags.iat[row]) or 0) for row in rows}
+        values = [int(v) for v in self.controls.test_flag_values()]
+        dialog = TestFlagDialog(self, values=values, assignments=assignments, group_raw=self.controls.raw)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.controls.set_test_flag_assignments(dialog.assignments)
+            if dialog.flag_values() != values:
+                self.controls.configured_flags = dialog.flag_values()
+            changes = {row: flag for row, flag in dialog.assignments.items() if flag != assignments[row]}
+            if changes:
+                self.controls.set_test_flag_assignments(changes)
+            else:
+                self.controls.refresh()
+            self.table.setFocus()
+        dialog.deleteLater()
 
     def apply_test_flag(self, value):
         rows = self.selected_source_rows()
@@ -422,7 +541,7 @@ class GroupSettingsDialog(QDialog):
             self.table.setModel(model)
             self.header_filters = ExcelHeaderFilters(self.table, range(len(GroupDetailsModel.headers)))
             attach_copy_feedback(self.table)
-            for column,width in enumerate((150,140,130,70,80,110,110)):
+            for column,width in enumerate((150,130,124,84,88,110,104)):
                 self.table.setColumnWidth(column,width)
         model.set_rows(sources, rows)
         return model

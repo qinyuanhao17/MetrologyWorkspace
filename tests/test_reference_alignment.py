@@ -3,12 +3,110 @@ from pathlib import Path
 import tempfile
 import unittest
 import pandas as pd
+from PyQt6.QtWidgets import QApplication
 
 from metrology_app.reference_alignment import (AlignmentColumns, infer_alignment_columns, wafer_groups,
     wafer_row_order, coordinate_row_order, coordinate_bias, load_alignment_output)
 
+APP = QApplication.instance() or QApplication([])
+
 
 class ReferenceAlignmentTests(unittest.TestCase):
+    def filter_wafers(self, widget, query="", *, restore=False, pick=None, cancel=False):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QDialog, QCheckBox, QPushButton
+        from metrology_app.match_group_ui import ColumnFilterDialog
+
+        def edit(dialog):
+            if not query and pick is None and dialog.findChild(QPushButton, "removeColumnFilter"):
+                dialog.findChild(QPushButton, "removeColumnFilter").click()
+            else:
+                dialog.query.setText(query)
+            if pick is not None:
+                pool = dialog.available_pool
+                item = next(pool.item(i) for i in range(pool.count()) if pool.item(i).text().startswith(pick))
+                item.setSelected(True)
+                dialog.to_filter.click()
+            if restore:
+                dialog.findChild(QCheckBox, "restoreMatchingWafers").setChecked(True)
+            return QDialog.DialogCode.Rejected if cancel else QDialog.DialogCode.Accepted
+
+        with patch.object(ColumnFilterDialog, "exec", edit):
+            widget.filter_button.click()
+
+    def test_recover_individual_wafer_keeps_new_link_and_respects_other_hidden_rows(self):
+        from metrology_app.reference_alignment_ui import ReferenceAlignmentPage, CoordinateTrendPage
+
+        page = ReferenceAlignmentPage(CoordinateTrendPage())
+        self.addCleanup(page.close)
+        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["A", "B", "C"]}))
+        page.raw.set_frame(pd.DataFrame({"Wafer ID": ["X", "Y", "Z"]}))
+        refs = page.ref_wafers
+        a, b, c = refs.keys()
+        x = page.raw_wafers.keys()[0]
+        page.set_link(a, x)
+        refs.setCurrentRow(0)
+        refs.item(1).setSelected(True)
+        refs.delete_button.click()
+        self.assertEqual(refs.visible_keys(), [c])
+        page.set_link(c, x)
+        page.ref.hide_source_rows({4})
+        self.filter_wafers(refs, pick="A", restore=True, cancel=True)
+        self.assertEqual(refs.visible_keys(), [c])
+        self.filter_wafers(refs, pick="A", restore=True)
+        self.assertEqual(refs.visible_keys(), [a])
+        self.filter_wafers(refs)
+        self.assertEqual(page.links, {c: x})
+        self.assertEqual(refs.visible_keys(), [a, c])
+        self.assertEqual(page.ref.view.model().rows, (1,))
+        self.assertEqual(list(page._csv_groups()[0]), [a, c])
+        refs.sort_by.setCurrentIndex(2)
+        self.assertEqual(refs.visible_keys(), [c, a])
+        page.recover_sort()
+        self.assertEqual(refs.visible_keys(), [a, c])
+
+    def test_wafer_views_sort_filter_delete_and_recover_without_rewriting_sources(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from metrology_app.reference_summary_window import ReferenceSummaryWindow
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        page = window.alignment
+        for sheet, prefix in ((page.ref, "R"), (page.raw, "D")):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": [prefix + n for n in ("10", "10", "2", "3")],
+                                          "Lot ID": ["L", "L", "L", "M"], "CD": ["1.00", "2.10", "3", "4"]}))
+        page.link_aligned()
+        original = dict(page.links)
+        ref, raw = page.ref_wafers, page.raw_wafers
+        ref.sort_by.setCurrentIndex(1)
+        self.filter_wafers(ref, "L")
+        self.assertEqual([key[0] for key in ref.visible_keys()], ["R2", "R10"])
+        self.assertEqual(page.ref.view.model().rows, (3, 1, 2))
+        ref.selectAll()
+        ref.delete_button.click()
+        self.assertEqual(ref.visible_keys(), [])
+        self.filter_wafers(ref)
+        self.assertEqual([key[0] for key in ref.visible_keys()], ["R3"])
+        self.assertEqual(page.ref.view.model().rows, (4,))
+        self.assertEqual(len(page.links), 1)
+        self.assertEqual(page.ref.frame()["CD"].tolist(), ["1.00", "2.10", "3", "4"])
+        raw.setCurrentRow(2)
+        QTest.keyClick(raw, Qt.Key.Key_Delete)
+        self.assertFalse(page.links)
+        restored = ReferenceSummaryWindow()
+        restored.document.force_close = True
+        self.addCleanup(restored.close)
+        restored.restore_workspace(window.workspace_snapshot())
+        page = restored.alignment
+        self.assertEqual([key[0] for key in page.ref_wafers.visible_keys() if key], ["R3"])
+        self.filter_wafers(page.ref_wafers, restore=True)
+        self.filter_wafers(page.raw_wafers, restore=True)
+        self.assertEqual(page.links, original)
+        self.assertIs(page.ref.view.model(), page.ref.model)
+        self.assertEqual(page.ref.source_rows, [2, 3, 4, 5])
+
     def test_filter_sort_link_and_csv_round_trip_preserve_source_rows(self):
         from unittest.mock import patch
         from PyQt6.QtWidgets import QApplication, QFileDialog
@@ -32,8 +130,8 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(page.ref.source_rows, [2, 3, 4])
         self.assertEqual(ref.keys(), refs)
         page.link_filter.setCurrentText("Linked")
-        ref.search.setText("r10")
-        raw.search.setText("p,1")
+        self.filter_wafers(ref, "r10")
+        self.filter_wafers(raw, "p,1")
         self.assertEqual(ref.visible_keys(), [refs[0]])
         self.assertEqual(raw.visible_keys(), raws[:2])
         page.link_aligned()
@@ -357,8 +455,14 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(wafer.title_label.text(), "W1 · L · P")
         self.assertEqual(wafer.wafer_diameter, 300)
         self.assertEqual({label.toPlainText() for label in wafer.labels}, {"11", "12", "13"})
+        window.point_label_combo.setCurrentText("Field XY")
+        self.assertEqual({label.toPlainText() for label in wafer.labels}, {"(0, 0)", "(1, 0)", "(0, 1)"})
+        window.point_label_combo.setCurrentText("Absolute XY (mm)")
+        self.assertEqual({label.toPlainText() for label in wafer.labels},
+                         {"(0.0, 0.0)", "(120.0, 0.0)", "(120.1, 0.0)", "(0.0, 120.0)"})
         self.assertEqual(wafer.plot.getAxis("bottom").labelText, "X (mm)")
         coincident = next(point for point in wafer.scatter.points() if point.pos().isNull())
+        self.assertIn("Field XY: (0, 0)", wafer.scatter.opts["tip"](0, 0, coincident.data()))
         self.assertEqual(set(coincident.data()["keys"]), {"Raw:0", "Ref:0"})
         raw_marker = next(point for point in wafer.raw_markers.points() if point.pos().isNull())
         self.assertEqual(coincident.size(), 16)

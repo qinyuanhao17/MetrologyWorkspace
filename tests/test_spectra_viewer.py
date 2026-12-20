@@ -492,6 +492,12 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.apply_load_result(LoadResult((first, second), ()), replace=True)
         self.assertEqual(self.window.catalog.channel_count, 5)
         self.assertIn("2 spectra · 5 channels", self.window.tree_summary.text())
+        self.assertIn("0 checked", self.window.tree_summary.text())
+        self.window.check_all_spectra()
+        self.assertIn("2 checked", self.window.tree_summary.text())
+        self.window.set_spectrum_checks({first.key: False})
+        self.window.select_spectrum_keys({first.key, second.key})
+        self.assertIn("1 checked · 0 hidden", self.window.tree_summary.text())
         self.assertEqual(self.window.status.text(), "")
 
     def test_filter_by_reclassifies_tree_without_changing_participation_selection_or_plots(self):

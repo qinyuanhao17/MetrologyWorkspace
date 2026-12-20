@@ -111,7 +111,7 @@ class _AlignmentWaferPlot(WaferPointPlot):
     @staticmethod
     def _point_tip(x, y, data):
         sources = ", ".join(dict.fromkeys(key.split(":", 1)[0] for key in data["keys"]))
-        return f"{data['label']} · {sources}\nX: {x:g} mm\nY: {y:g} mm"
+        return f"{data['label']} · {sources}\nField XY: {data['field_xy']}\nX: {x:g} mm\nY: {y:g} mm"
 
 
 class AlignmentDieMap(SpectraMapWindow):

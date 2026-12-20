@@ -50,7 +50,14 @@ def die_map_points(raw, source_rows, metadata=()):
     if not all(xy) and (combined := column("xymm")) is not None:
         xy = combined, combined
     embedded = coordinates(raw, *xy).to_numpy(dtype=float, na_value=np.nan) if all(xy) else None
-    fields = column("fieldx", "colx", "refdiecol"), column("fieldy", "rowy", "refdierow")
+    fields = (column("fieldx", "colx", "refdiecol", "relativecolumn", "diecol", "chipx"),
+              column("fieldy", "rowy", "refdierow", "relativerow", "dierow", "chipy"))
+    def field_index(value):
+        try:
+            return int(canonical_die(value))
+        except ValueError:
+            return None
+
     tool = column("toolsn")
     lookup = {}
     for record in metadata:
@@ -65,7 +72,8 @@ def die_map_points(raw, source_rows, metadata=()):
         if not all(math.isfinite(v) for v in pos):
             continue
         key = tuple(str(identity.get(k, "")).strip() for k in ("wafer", "lot", "pad")) + (canonical_die(identity.get("die_seq", "")),)
-        lookup.setdefault(key, set()).add(pos)
+        pair = tuple(field_index(identity.get(name)) for name in ("field_x", "field_y"))
+        lookup.setdefault(key, {}).setdefault(pos, set()).add(pair)
     points, issues = [], []
     for row in source_rows:
         values = raw.iloc[row]
@@ -76,14 +84,19 @@ def die_map_points(raw, source_rows, metadata=()):
             if embedded is not None:
                 pos = tuple(embedded[row])
             else:
-                candidates = lookup.get(key, set())
+                candidates = lookup.get(key, {})
                 if len(candidates) != 1:
                     raise ValueError("missing or ambiguous spectral XY")
                 pos = next(iter(candidates))
             if not all(math.isfinite(v) for v in pos):
                 raise ValueError("non-finite XY")
             die = int(key[3])
-            field_values = [int(canonical_die(text(name))) if name and text(name) else None for name in fields]
+            field_values = [field_index(text(name)) for name in fields]
+            matches = lookup.get(key, {}).get(pos, ())
+            if None in field_values and len(matches) == 1:
+                pair = next(iter(matches))
+                if all(value is None or value == cached for value, cached in zip(field_values, pair)):
+                    field_values = pair
         except (TypeError, ValueError) as error:
             issues.append(f"Source row {row + 1}: {error}")
             continue
@@ -102,7 +115,8 @@ def workbook_spectral_metadata(owner):
         if name.endswith(".spectra") and name[:-8] not in owner._spectra_windows and "metadata" in frame.columns:
             metadata.extend(frame.column_values("metadata") if isinstance(frame, StoredFrame) else frame["metadata"])
     for viewer in owner._spectra_windows.values():
-        metadata.extend({"identity": {name: getattr(s.identity, name) for name in ("wafer", "lot", "pad", "die_seq")},
+        metadata.extend({"identity": {name: getattr(s.identity, name) for name in
+                                      ("wafer", "lot", "pad", "die_seq", "field_x", "field_y")},
                          "x_mm": s.x_mm, "y_mm": s.y_mm} for s in viewer.catalog.spectra)
     return metadata
 

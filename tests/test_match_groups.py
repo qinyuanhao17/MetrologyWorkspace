@@ -362,14 +362,9 @@ class MatchGroupTests(unittest.TestCase):
                     values.topLevelItem(0).setText(0, "Previous")
                     values.topLevelItem(1).setText(0, "Current")
                     buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
-                    self.assertIn("Assign Visible", buttons)
-                    dialog.findChild(QLineEdit, "markSearch").setText("L2")
-                    dialog.findChild(QComboBox, "markVisible").setCurrentText("Current")
-                    buttons["Assign Visible"].click()
-                    table = dialog.findChild(QTreeWidget, "markAssignments")
-                    self.assertEqual(table.topLevelItemCount(), 2)
-                    self.assertTrue(table.topLevelItem(0).isHidden())
-                    self.assertEqual(table.itemWidget(table.topLevelItem(1), 1).currentText(), "Current")
+                    self.assertNotIn("Assign Visible", buttons)
+                    self.assertIsNone(dialog.findChild(QLineEdit, "markSearch"))
+                    self.assertIsNone(dialog.findChild(QTreeWidget, "markAssignments"))
                     dialog.accept()
                 except Exception as error:
                     errors.append(error)
@@ -378,6 +373,7 @@ class MatchGroupTests(unittest.TestCase):
             QTimer.singleShot(0, customize_marks)
             controls.new_button.click()
             self.assertEqual(errors, [])
+            controls.set_marks([3, 4, 5], "New")
             self.assertEqual(controls.order_model.data(controls.order_model.index(1, 2)), "Previous")
             self.assertEqual(controls.order_model.data(controls.order_model.index(4, 2)), "Current")
             self.assertEqual(controls.order_model.data(controls.order_model.index(4, 3)), "Current Head B")
@@ -641,20 +637,8 @@ class MatchGroupTests(unittest.TestCase):
         controls.set_sources(ref, raw)
         errors = []
 
-        def choose_new():
-            try:
-                dialog = app.activeModalWidget()
-                table = dialog.findChild(QTreeWidget, "markAssignments")
-                self.assertEqual(table.topLevelItemCount(), 2)
-                table.itemWidget(table.topLevelItem(1), 1).setCurrentText("New")
-                dialog.accept()
-            except Exception as error:
-                errors.append(error)
-                app.activeModalWidget().reject()
-
-        QTimer.singleShot(0, choose_new)
-        controls.mark_new()
-        self.assertEqual(errors, [])
+        controls.mark_enabled.setChecked(True)
+        controls.set_marks([3, 4, 5], "New")
         assignments = list(controls.state["mark_rows"]["New"])
         self.assertEqual(len(assignments), 3)
 
@@ -663,8 +647,6 @@ class MatchGroupTests(unittest.TestCase):
                 dialog = app.activeModalWidget()
                 menu = dialog.findChild(QMenu)
                 next(action for action in menu.actions() if action.text() == "Lot ID").setChecked(False)
-                table = dialog.findChild(QTreeWidget, "markAssignments")
-                self.assertEqual(table.topLevelItemCount(), 1)
                 dialog.accept()
             except Exception as error:
                 errors.append(error)
@@ -677,102 +659,30 @@ class MatchGroupTests(unittest.TestCase):
         controls.deleteLater()
         app.processEvents()
 
-    def test_mark_assignment_rows_stay_separated_and_the_picker_marks_wafers(self):
-        from PyQt6.QtCore import QTimer, QPoint, QPointF, Qt
-        from PyQt6.QtGui import QWheelEvent
-        from PyQt6.QtWidgets import QApplication, QTreeWidget, QComboBox
+    def test_mark_menu_only_changes_selected_visible_rows(self):
+        from PyQt6.QtWidgets import QApplication
         from metrology_app.match_group_ui import GroupControls
-        from metrology_app.settings import theme_stylesheet
+        from metrology_app.group_settings_ui import GroupSettingsDialog
         app = QApplication.instance() or QApplication([])
         controls = GroupControls()
         ref, raw, flags = self.frames()
-        controls.restore({"enabled": True}, flags)
+        controls.restore({"mark_enabled": True}, flags)
         controls.set_sources(ref, raw)
-        errors = []
-        def select_mark():
-            dialog = app.activeModalWidget()
-            try:
-                table = dialog.findChild(QTreeWidget, "markAssignments")
-                app.processEvents()
-                first = table.visualItemRect(table.topLevelItem(0))
-                second = table.visualItemRect(table.topLevelItem(1))
-                self.assertGreater(second.top(), first.top())
-                self.assertGreaterEqual(second.height(), 22)
-                combo = table.itemWidget(table.topLevelItem(1), 1)
-                self.assertEqual(combo.currentText(), "Old")
-                for picker in (combo, dialog.findChild(QComboBox, "markVisible")):
-                    previous = picker.currentText()
-                    picker.setFocus()
-                    event = QWheelEvent(QPointF(picker.rect().center()), QPointF(picker.mapToGlobal(picker.rect().center())),
-                                        QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
-                                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
-                    app.sendEvent(picker, event)
-                    self.assertEqual(picker.currentText(), previous)
-                combo.setCurrentText("New")
-                dialog.accept()
-            except Exception as error:
-                errors.append(error)
-                dialog.reject()
-        try:
-            for theme in ("light", "dark"):
-                controls.setStyleSheet(theme_stylesheet(theme))
-                controls.change("mark_rows", {})
-                QTimer.singleShot(0, select_mark)
-                controls.mark_new()
-                self.assertEqual(errors, [])
-                self.assertEqual(len(controls.state["mark_rows"]["New"]), 3)
-        finally:
-            controls.deleteLater()
-            app.processEvents()
-
-    def test_mark_new_whole_row_and_shift_range_skip_filtered_rows(self):
-        from PyQt6.QtCore import Qt, QTimer
-        from PyQt6.QtTest import QTest
-        from PyQt6.QtWidgets import QApplication, QLineEdit, QTreeWidget
-        from metrology_app.match_group_ui import GroupControls
-        app = QApplication.instance() or QApplication([])
-        controls = GroupControls()
-        ref, raw, flags = self.frames()
-        raw["Wafer ID"] = ["Keep1", "Hidden", "Keep2", "Keep3", "Keep4", "Keep5"]
-        controls.restore({"enabled": True, "identity_columns": ["Wafer ID"]}, flags)
-        controls.set_sources(ref, raw)
-        errors = []
-        def select_range():
-            dialog = app.activeModalWidget()
-            try:
-                table = dialog.findChild(QTreeWidget, "markAssignments")
-                def picker(row):
-                    return table.itemWidget(table.topLevelItem(row), 1)
-                def chosen():
-                    return [picker(i).currentText() for i in range(table.topLevelItemCount())]
-                def click(row, modifiers=Qt.KeyboardModifier.NoModifier):
-                    item = table.topLevelItem(row)
-                    table.scrollToItem(item)
-                    app.processEvents()
-                    rect = table.visualItemRect(item)
-                    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifiers,
-                                     rect.center())
-                picker(0).setCurrentText("New")
-                click(0)
-                click(3, Qt.KeyboardModifier.ShiftModifier)
-                self.assertEqual(chosen(), ["New", "New", "New", "New", "Old", "Old"])
-                dialog.findChild(QLineEdit, "markSearch").setText("Keep")
-                picker(0).setCurrentText("Old")
-                click(0)
-                click(5, Qt.KeyboardModifier.ShiftModifier)
-                self.assertEqual(chosen(), ["Old", "New", "Old", "Old", "Old", "Old"])
-                dialog.accept()
-            except Exception as error:
-                errors.append(error)
-                dialog.reject()
-        try:
-            QTimer.singleShot(0, select_range)
-            controls.mark_new()
-            self.assertEqual(errors, [])
-            self.assertEqual(controls.state["mark_rows"]["New"], [row_ids(raw)[1]])
-        finally:
-            controls.deleteLater()
-            app.processEvents()
+        dialog = GroupSettingsDialog(None, controls, "Groups")
+        self.addCleanup(dialog.deleteLater)
+        model = dialog.set_rows(raw)
+        model.set_column_filter(1, {"L2"})
+        dialog.table.selectColumn(6)
+        menu = dialog.mark_menu(model.index(0, 6))
+        next(a for a in menu.actions() if a.text() == "New").trigger()
+        self.assertEqual(controls.plan.marks, ("Old",) * 3 + ("New",) * 3)
+        model.clear_filters()
+        dialog.table.clearSelection()
+        menu = dialog.mark_menu(model.index(4, 6))
+        next(a for a in menu.actions() if a.text() == "Old").trigger()
+        self.assertEqual(controls.plan.marks[3:], ("New", "Old", "New"))
+        controls.mark_enabled.setChecked(False)
+        self.assertIsNone(dialog.mark_menu(model.index(0, 6)))
 
     def test_deleting_a_used_mark_moves_its_wafers_to_the_first_mark(self):
         from PyQt6.QtCore import QTimer
@@ -813,7 +723,7 @@ class MatchGroupTests(unittest.TestCase):
             controls.deleteLater()
             app.processEvents()
 
-    def test_renaming_an_assigned_mark_follows_in_the_assignment_picker(self):
+    def test_renaming_an_assigned_mark_updates_the_group_table(self):
         from PyQt6.QtCore import QTimer
         from PyQt6.QtWidgets import QApplication, QTreeWidget
         from metrology_app.match_group_ui import GroupControls
@@ -826,10 +736,7 @@ class MatchGroupTests(unittest.TestCase):
             dialog = app.activeModalWidget()
             try:
                 values = dialog.findChild(QTreeWidget, "markValues")
-                table = dialog.findChild(QTreeWidget, "markAssignments")
-                self.assertEqual(table.itemWidget(table.topLevelItem(1), 1).currentText(), "New")
                 values.topLevelItem(1).setText(0, "Current")
-                self.assertEqual(table.itemWidget(table.topLevelItem(1), 1).currentText(), "Current")
                 dialog.accept()
             except Exception as error:
                 errors.append(error)
@@ -845,6 +752,7 @@ class MatchGroupTests(unittest.TestCase):
             controls.mark_new()
             self.assertEqual(errors, [])
             self.assertEqual(controls.state["mark_values"][1]["name"], "Current")
+            self.assertEqual(controls.order_model.index(4, 2).data(), "Current")
             self.assertEqual(controls.state["mark_rows"]["New"], list(row_ids(raw)[3:]))
         finally:
             controls.deleteLater()
@@ -878,11 +786,24 @@ class MatchGroupTests(unittest.TestCase):
             self.assertEqual(controls.names_button.y(), controls.new_button.y())
             self.assertLess(controls.names_button.x(), controls.new_button.x())
             self.assertLess(controls.new_button.x(), dialog.set_flags_button.x())
-            self.assertLess(controls.new_button.y(), controls.order.y())
-            self.assertLess(controls.order.y(), controls.group_order_button.y())
-            self.assertEqual(controls.order.x(), controls.group_order_button.x())
+            toolbar = controls.toolbar
+            wide = toolbar.primary.sizeHint().width() + toolbar.secondary.sizeHint().width() + 100
+            dialog.resize(wide, 680)
+            app.processEvents()
+            self.assertLess(controls.order.width(), 310)
+            self.assertLess(controls.radius_basis.width(), 230)
+            self.assertLess(controls.group_order_button.width(), 200)
+            self.assertLess(abs(controls.order.geometry().center().y() -
+                                controls.names_button.geometry().center().y()), 4)
+            narrow = max(760, toolbar.minimumSizeHint().width() + 40)
+            dialog.resize(narrow, 540)
+            app.processEvents()
+            self.assertLessEqual(dialog.width(), narrow)
+            self.assertGreater(controls.order.y(), controls.names_button.geometry().bottom())
+            self.assertLess(controls.radius_basis.geometry().right(), controls.width())
             buttons = dialog.findChild(QDialogButtonBox)
-            self.assertIsNotNone(buttons.button(QDialogButtonBox.StandardButton.Close))
+            self.assertIsNone(buttons.button(QDialogButtonBox.StandardButton.Close))
+            self.assertIsNotNone(buttons.button(QDialogButtonBox.StandardButton.Cancel))
             self.assertIs(window.group_controls.apply_button.parentWidget(), buttons)
             self.assertGreater(window.group_controls.apply_button.mapTo(dialog, window.group_controls.apply_button.rect().center()).y(),
                                window.group_controls.order.mapTo(dialog, window.group_controls.order.rect().center()).y())

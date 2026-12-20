@@ -169,7 +169,18 @@ def export_script(frame, state):
                       ensure_ascii=False, indent=2, allow_nan=False)
 
 
-def import_script(frame, text, *, allow_partial=False, current_checked=()):
+def confirm_script_coverage(keys, assignments, confirm_partial):
+    """Count table rows and distinct script records separately for repeated dies."""
+    matched = sum(key in assignments for key in keys)
+    ignored = len(assignments.keys() - set(keys))
+    if not matched:
+        raise ValueError("No script records match this table's Wafer ID / Lot / PAD / Die. Nothing was imported.")
+    if matched != len(keys) or ignored:
+        if not confirm_partial(matched, len(keys), ignored, len(assignments)):
+            raise ValueError("Import cancelled. The table is unchanged.")
+
+
+def import_script(frame, text, *, allow_partial=False, current_checked=(), confirm_partial=None):
     """Validate fully before returning a replacement selection for this table."""
     try:
         state = json.loads(text)
@@ -192,6 +203,10 @@ def import_script(frame, text, *, allow_partial=False, current_checked=()):
     if (not isinstance(search_columns, list) or any(not isinstance(c, str) for c in search_columns)
             or len(set(search_columns)) != len(search_columns)):
         raise ValueError("Invalid Selection Script search columns.")
+    keys = _source_keys(frame)
+    target = set(keys)
+    if confirm_partial is not None:
+        records = [r for r in records if _record_key(r) in target]
     needed = (_filter_columns(state) | set(search_columns)) - set(frame.columns)
     if needed:
         if any(not needed.issubset(r.get("values", {})) for r in records):
@@ -201,8 +216,10 @@ def import_script(frame, text, *, allow_partial=False, current_checked=()):
                    for r in records if r.get("values")]
         state = {**state, "context": context}
     view = validate_view(frame, state)
-    keys = _source_keys(frame)
-    missing = set(uses) - set(keys)
+    if confirm_partial is not None:
+        confirm_script_coverage(keys, uses, confirm_partial)
+        allow_partial = True
+    missing = set(uses) - target
     if missing and not allow_partial:
         raise ValueError(f"{len(missing)} Wafer/Lot/PAD/Die identities are missing from this table. Selection was not changed.")
     if allow_partial:

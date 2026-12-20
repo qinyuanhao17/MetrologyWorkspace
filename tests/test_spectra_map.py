@@ -23,6 +23,51 @@ APP = QApplication.instance() or QApplication([])
 
 
 class SpectraMapWindowTests(unittest.TestCase):
+    def test_absolute_labels_fit_at_wafer_edges(self):
+        self.window.show()
+        source = replace(make_spectrum(1), x_mm=-148.123456, y_mm=1.25)
+        self.window.set_data((source,), checked_keys={source.key})
+        self.settle_page(1)
+        tile = next(iter(self.window.wafer_plots.values()))
+        self.window.point_label_combo.setCurrentText("Absolute XY (mm)")
+        tile.plot.grab()
+        APP.processEvents()
+        self.assertTrue(tile.plot.getViewBox().sceneBoundingRect().contains(tile.labels[0].sceneBoundingRect()))
+
+    def test_die_map_labels_switch_in_place_and_follow_pages(self):
+        first = make_spectrum(1)
+        first = replace(first, identity=replace(first.identity, field_x=0, field_y=-3),
+                        x_mm=-12.345678, y_mm=20.5)
+        second = make_spectrum(2, wafer="W2")
+        second = replace(second, identity=replace(second.identity, field_x=None, field_y=4))
+        self.window.page_size_spin.setValue(1)
+        self.window.set_data((first, second), checked_keys={first.key}, selected_keys={first.key})
+        self.settle_page(1)
+        tile = next(iter(self.window.wafer_plots.values()))
+        label = tile.labels[0]
+        self.assertEqual(label.toPlainText(), "1")
+        die_size = label.textItem.font().pointSizeF()
+        point = tile.scatter.points()[0]
+        tip = tile.scatter.opts["tip"](first.x_mm, first.y_mm, point.data())
+        self.assertIn("Field XY: (0, -3)", tip)
+        self.assertIn("X: -12.3457 mm", tip)
+        combo = self.window.point_label_combo
+        combo.setCurrentText("Field XY")
+        self.assertEqual(label.toPlainText(), "(0, -3)")
+        self.assertLess(label.textItem.font().pointSizeF(), die_size)
+        combo.setCurrentText("Absolute XY (mm)")
+        self.assertEqual(label.toPlainText(), "(-12.3, 20.5)")
+        self.assertLess(label.textItem.font().pointSizeF(), die_size)
+        self.assertIs(tile, next(iter(self.window.wafer_plots.values())))
+        self.assertEqual(len(tile.selection.data), 1)
+        combo.setCurrentText("Die")
+        self.assertEqual(label.toPlainText(), "1")
+        self.assertEqual(label.textItem.font().pointSizeF(), die_size)
+        combo.setCurrentText("Field XY")
+        self.window.change_page(1)
+        self.settle_page(1)
+        self.assertEqual(next(iter(self.window.wafer_plots.values())).labels[0].toPlainText(), "(?, 4)")
+
     def test_single_tile_window_has_regular_titles_and_tight_square_coordinate_extent(self):
         source = make_spectrum(1)
         self.window.show()

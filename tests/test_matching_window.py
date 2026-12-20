@@ -262,6 +262,47 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertEqual(window.result.group_plan.rows("New:"), tuple(range(6, 12)))
         self.assertEqual(window.result.card("CD").valid_pairs, 11)
 
+    def test_cancel_before_first_apply_restores_loaded_flags_and_discards_script_edits(self):
+        window = self.window
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1", "W2"], "TestFlag": ["7", "-1"],
+                                           "Die Seq": [1, 1], "CD": [1., 2.]}))
+        dialog = window.open_group_settings()
+        controls = window.group_controls
+        controls.set_test_flags([0, 1], "0")
+        dialog.script_panel.editor.insertPlainText("draft")
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        self.assertFalse(controls.pending)
+        self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["7", "-1"])
+        window.open_group_settings()
+        self.assertEqual(dialog.script_panel.editor.toPlainText(), controls.group_script())
+
+    def test_chart_flags_apply_immediately_and_survive_group_cancel(self):
+        from PyQt6.QtWidgets import QDialogButtonBox
+
+        window = self.window
+        window.set_reference_frame(pd.DataFrame({"CD Reference": [3., 5., 7., 9.]}))
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+                                           "CD": [1., 2., 3., 4.]}))
+        configure_match_fixture(window)
+        controls = window.group_controls
+        controls.enabled.setChecked(True)
+        window.run_analysis()
+        window._chart_edits.set_flag({1, 3}, "1")
+        self.assertEqual(window.result.group_plan.flags, ("0", "1", "0", "1"))
+        self.assertFalse(controls.pending)
+        dialog = window.open_group_settings()
+        controls.enabled.setChecked(False)
+        controls.set_test_flags([0], "7")
+        window._chart_edits.set_flag({1}, "0")
+        self.assertEqual(window.result.group_plan.flags, ("0", "0", "0", "1"))
+        self.assertTrue(window.result.group_plan.enabled)
+        self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["7", "0", "0", "1"])
+        self.assertTrue(dialog.isVisible())
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
+        self.assertFalse(controls.pending)
+        self.assertTrue(controls.enabled.isChecked())
+        self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["0", "0", "0", "1"])
+
     def test_order_table_shares_test_flags_from_group_settings_and_plots(self):
         window = self.window
         window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1", "W2", "W2"], "CD": [1., 2., 3.]}))
@@ -285,15 +326,12 @@ class MatchingWindowTests(unittest.TestCase):
             choice = APP.activeModalWidget()
             self.assertIsInstance(choice, TestFlagDialog)
             self.assertEqual(choice.flag_values(), [0, 1, -1, 7])
-            self.assertEqual(choice.group_picker.text(), "Wafer ID / Lot ID / PAD Name")
-            self.assertEqual(choice.tree.topLevelItemCount(), 2)
-            item = next(choice.tree.topLevelItem(index) for index in range(choice.tree.topLevelItemCount())
-                        if choice.tree.topLevelItem(index).text(0).startswith("W1"))
-            combo = choice.tree.itemWidget(item, 1)
-            combo.setCurrentIndex(combo.findData(1))
+            choice.add_flag()
             choice.accept()
         QTimer.singleShot(0, choose_flag)
         dialog.set_flags_button.click()
+        self.assertTrue(model.setData(model.index(0, 4), "2"))
+        self.assertTrue(model.setData(model.index(0, 4), "1"))
         self.assertEqual([model.index(row, 4).data() for row in range(3)], ["1", "7", "0"])
         table.setCurrentIndex(model.index(0, 4))
         table.selectionModel().select(model.index(1, 4), QItemSelectionModel.SelectionFlag.Select)

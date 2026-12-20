@@ -127,7 +127,7 @@ class TableSelectionNotificationTests(unittest.TestCase):
         self.addCleanup(view.deleteLater)
         header = view.horizontalHeader()
         option = QStyleOptionHeader()
-        header.initStyleOptionForIndex(option, 2)
+        header.initStyleOptionForIndex(option, model.headers.index(0))
         self.assertEqual(option.text, '0')
 
     def test_hidden_header_edges_and_sort_arrow_match_native_options(self):

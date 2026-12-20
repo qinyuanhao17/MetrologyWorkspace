@@ -3,10 +3,11 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from metrology_app.correlation_window import CorrelationWindow
 from metrology_app.matching import ParameterMapping
@@ -16,6 +17,188 @@ APP = QApplication.instance() or QApplication([])
 
 
 class WorkspaceGroupParityTests(unittest.TestCase):
+    def test_new_workbook_uses_spectra_marks_without_replacing_saved_groups(self):
+        from metrology_app.matching_window import MatchingWindow
+        from metrology_app.spectra_groups import empty_groups
+
+        window = self.window(MatchingWindow)
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": [1], "CD": ["1.00"]}))
+        controls = window.open_group_settings().controls
+        expected = empty_groups()["definition"]["mark_values"]
+        self.assertEqual([m["name"] for m in expected], ["POR", "POR+", "POR-"])
+        self.assertEqual(controls.state["mark_values"], expected)
+        self.assertEqual(controls.state["applied"]["mark_values"], expected)
+        self.assertFalse(controls.mark_enabled.isChecked())
+        self.assertFalse(controls.pending)
+        controls.mark_enabled.setChecked(True)
+        self.assertEqual(controls.plan.labels, ("POR",))
+        controls.restore({"mark_enabled": True, "mark_names": {"Old": "Previous", "New": "Current"}})
+        self.assertEqual(controls.plan.labels, ("Previous",))
+        from metrology_app.workbook_startup import WorkbookStartupDialog
+        with patch.object(WorkbookStartupDialog, "exec", return_value=WorkbookStartupDialog.DialogCode.Accepted), \
+                patch.object(window.document, "confirm_close", return_value=True):
+            window.start_workbook(new=True)
+        self.assertEqual(controls.state["mark_values"], expected)
+        self.assertFalse(controls.mark_enabled.isChecked())
+        self.assertFalse(controls.pending)
+
+    def test_first_chart_flag_works_before_group_apply_and_cancel_keeps_only_that_point(self):
+        from PyQt6.QtWidgets import QDialogButtonBox
+        from metrology_app.window import MainWindow
+
+        raw = pd.DataFrame({"Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+                            "X": [0, 1, 0, 1], "Y": [0, 0, 1, 1], "CD": [1, 2, 3, 4]})
+        for cls in (MainWindow, CorrelationWindow):
+            with self.subTest(window=cls.__name__):
+                window = self.window(cls)
+                window.set_table(raw, "Raw")
+                options = window.display_options
+                dialog = options.open_groups()
+                controls = options.controls
+                controls.set_test_flags([1], "7")
+                controls.mark_enabled.setChecked(True)
+                window._write_chart_flags({2}, "1")
+                self.assertEqual(options.context(None)["flags"], ["0", "0", "1", "0"])
+                self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["0", "7", "1", "0"])
+                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
+                self.assertFalse(controls.mark_enabled.isChecked())
+                self.assertFalse(controls.pending)
+                self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["0", "0", "1", "0"])
+                options.open_groups()
+                controls.set_test_flags([0], "-1")
+                dialog.close()
+                self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["0", "0", "1", "0"])
+
+    def test_load_testflag_and_spectra_info_match_the_same_csv_rows(self):
+        from metrology_app.spectra_info import build_spectra_info, group_test_flags_from_csv, load_spectra_info_csv
+        from tests.test_spectra_info import SpectraInfoTests
+
+        raw, spectra = SpectraInfoTests().sources()
+        report = build_spectra_info(raw, pd.DataFrame(), spectra, checked_keys={s.key for s in spectra})
+        data = report.with_flags.iloc[::-1].copy()
+        data["Test Flag"] = ["-1", "+7"]
+        data["Time"] = pd.to_datetime(data["Time"], format="%Y%m%d%H%M%S%f").astype(str)
+        extra = data.assign(Type="Other", **{"Test Flag": ""})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "flags.csv"
+            pd.concat([extra, data]).to_csv(path, index=False)
+            flags, ignored = group_test_flags_from_csv(path, raw)
+            loaded, skipped = load_spectra_info_csv(path, report)
+            self.assertEqual((ignored, skipped), (2, 2))
+            self.assertEqual(flags, {0: 7, 1: -1})
+            self.assertEqual(flags, dict(zip(report.source_rows, loaded["Test Flag"].map(int))))
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                group_test_flags_from_csv(path, pd.concat([raw, raw]))
+
+    def test_load_testflag_from_spectra_info_in_every_group_dialog(self):
+        from metrology_app.matching_window import MatchingWindow
+        from metrology_app.sme_spectra import LoadResult
+        from metrology_app.window import MainWindow
+        from tests.test_spectra_info import SpectraInfoTests
+
+        raw, spectra = SpectraInfoTests().sources()
+        raw = raw.assign(CD=["3.100", "4.200"])
+        owner = self.window(MatchingWindow)
+        owner.set_reference_frame(pd.DataFrame({"CD": [3, 4]}))
+        owner.set_raw_frame(raw)
+        viewer = owner.open_spectra_workspace()
+        viewer.apply_load_result(LoadResult(spectra, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "flags.csv"
+            info.export_csv(path)
+            data = pd.read_csv(path, dtype=str, keep_default_na=False).iloc[::-1].copy()
+            data["Test Flag"] = ["-1", "7"]
+            data.to_csv(path, index=False, encoding="utf-8-sig")
+            dialogs = [owner.open_group_settings(), viewer.group_options.open_settings()]
+            for cls in (CorrelationWindow, MainWindow):
+                child = self.window(cls)
+                child.set_table(raw, "Raw")
+                dialogs.append(child.display_options.open_groups())
+            from metrology_app.spectra_info_ui import TestFlagDialog
+
+            def load(group, *, accept=True, button=False):
+                def edit(editor):
+                    before = group.controls.flags_frame().copy()
+                    if button:
+                        with patch("PyQt6.QtWidgets.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                            editor.load_flags_button.click()
+                        self.assertIn(7, editor.flag_values())
+                    else:
+                        editor.load_test_flags(path)
+                    pd.testing.assert_frame_equal(group.controls.flags_frame(), before)
+                    return editor.DialogCode.Accepted if accept else editor.DialogCode.Rejected
+
+                with patch.object(TestFlagDialog, "exec", edit):
+                    group.choose_test_flag()
+
+            for dialog in dialogs:
+                with self.subTest(title=dialog.windowTitle()):
+                    model = dialog.table.model()
+                    self.assertFalse(hasattr(dialog, "load_flags_button"))
+                    load(dialog, accept=False, button=True)
+                    self.assertEqual([model.index(i, 4).data() for i in range(2)], ["0", "0"])
+                    load(dialog, button=True)
+                    self.assertEqual([model.index(i, 4).data() for i in range(2)], ["7", "-1"])
+                    dialog.controls.order_model.undo.undo()
+                    self.assertEqual([model.index(i, 4).data() for i in range(2)], ["0", "0"])
+            self.assertEqual(viewer.test_flags, {})
+            load(dialogs[1])
+            dialogs[1].controls.apply_button.click()
+            self.assertEqual(viewer.test_flags, {spectra[0].key: -1, spectra[1].key: 7})
+            self.assertEqual(owner.raw_frame["CD"].tolist(), ["3.100", "4.200"])
+            group = dialogs[0]
+            subset = data.iloc[:1].rename(columns={"Test Flag": "TestFlag"})
+            subset.to_csv(path, index=False)
+            history = group.controls.order_model.undo.index()
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel) as warning:
+                load(group)
+                warning.assert_called_once()
+            self.assertEqual(group.controls.order_model.undo.index(), history)
+            self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["0", "0"])
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok):
+                load(group)
+            self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["0", "-1"])
+            extra = data.assign(**{"Wafer ID": "Other", "Test Flag": ""})
+            pd.concat([data, extra]).to_csv(path, index=False)
+            prompts = []
+
+            def respond(box):
+                prompts.append(box.text() + box.informativeText())
+                return QMessageBox.StandardButton.Cancel if len(prompts) == 1 else QMessageBox.StandardButton.Ok
+
+            undo = group.controls.order_model.undo
+            history = undo.index()
+            with patch.object(QMessageBox, "exec", respond):
+                load(group)
+                self.assertIn("All 2 Group rows matched", prompts[-1])
+                self.assertIn("2 CSV rows have no match", prompts[-1])
+                self.assertEqual(undo.index(), history)
+                self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["0", "-1"])
+                load(group)
+                self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["7", "-1"])
+                undo.undo()
+                self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["0", "-1"])
+                pd.concat([extra, data.iloc[1:]]).to_csv(path, index=False)
+                load(group)
+                self.assertIn("1 has no match in the CSV", prompts[-1])
+                self.assertIn("CSV rows (3)", prompts[-1])
+                self.assertIn("Group rows (2)", prompts[-1])
+                self.assertIn("2 CSV rows have no match", prompts[-1])
+                self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["7", "-1"])
+                undo.undo()
+            for bad, message in ((data.drop(columns="Test Flag"), "Missing Test Flag"),
+                                 (pd.concat([data, data]), "Duplicate"),
+                                 (data.assign(**{"Test Flag": ["1", "bad"]}), "integer"),
+                                 (extra, "No CSV rows")):
+                bad.to_csv(path, index=False)
+                with self.assertRaisesRegex(ValueError, message):
+                    load(group)
+                self.assertEqual(group.controls.flags_frame()["TestFlag"].tolist(), ["0", "-1"])
+
     def test_wafer_group_snapshot_and_clean_baseline_do_not_alias_workbook_context(self):
         from metrology_app.matching_window import MatchingWindow
         owner = self.window(MatchingWindow)
@@ -171,31 +354,15 @@ class WorkspaceGroupParityTests(unittest.TestCase):
         self.assertEqual([s['name'] for s in window.group_controls.state['mark_values']],['POR','POR+','POR-'])
         self.assertEqual(dialog.table.model().data(dialog.table.model().index(0,0)),'W1')
 
-    def test_marks_dialog_append_creates_a_real_composite_group(self):
-        from PyQt6.QtCore import QTimer
-        from PyQt6.QtWidgets import QComboBox,QPushButton,QTreeWidget
+    def test_group_table_assigns_a_composite_mark(self):
         window = self.window()
         raw = pd.DataFrame({'Wafer ID':['W1'],'Lot ID':['L1'],'PAD Name':['P1'],'Die Seq':[1],'CD':[2]})
         window.set_table(raw,'Raw')
         controls = window.group_controls
         controls.restore({'mark_enabled':True,'mark_values':[{'id':'Old','name':'Old'},{'id':'POR','name':'POR'}]})
         controls.set_sources(pd.DataFrame(),raw)
-        errors = []
-        def edit():
-            dialog = APP.activeModalWidget()
-            try:
-                dialog.findChild(QComboBox,'markVisible').setCurrentText('POR')
-                dialog.findChild(QComboBox,'markAssignmentMode').setCurrentText('Append')
-                dialog.findChild(QPushButton,'assignVisibleMark').click()
-                assignments = dialog.findChild(QTreeWidget,'markAssignments')
-                self.assertEqual(assignments.itemWidget(assignments.topLevelItem(0),1).currentText(),'Old/POR')
-                dialog.accept()
-            except Exception as error:
-                errors.append(error)
-                dialog.reject()
-        QTimer.singleShot(0,edit)
-        controls.mark_new()
-        self.assertEqual(errors,[])
+        controls.change("mark_values", [*controls.state["mark_values"], {"id": "both", "name": "Old/POR"}])
+        controls.set_marks([0], "both")
         self.assertIn('Old/POR',[s['name'] for s in controls.state['mark_values']])
         controls.apply_button.click()
         self.assertEqual(window._group_plan.labels,('Old/POR',))

@@ -29,7 +29,7 @@ from .plotting import InteractivePlotWidget, place_legend_above_frame
 from .plotting.identity_labels import measurement_caption
 from .sheet import SheetModel, clipboard_rows, nonempty_cell_bounds, rectangular_cell_bounds
 from .table_clipboard import attach_copy_feedback
-from .widgets import ScrollSafeComboBox
+from .widgets import ScrollSafeComboBox, TableToolbar
 
 
 class _ViewCells(Mapping):
@@ -580,14 +580,18 @@ class ColumnFilterDialog(QDialog):
 
 
 class GroupControls(QWidget):
+    table_rows = None
     changed = pyqtSignal()
     apply_requested = pyqtSignal()
     combined_imported = pyqtSignal(object, object, object)
 
-    def __init__(self, parent=None, *, wafer_radius_order=False):
+    def __init__(self, parent=None, *, wafer_radius_order=False, initial_state=None):
         super().__init__(parent)
         self.owner = parent
-        self.state = group_state()
+        self.configured_flags = None
+        self._initial_flags = None
+        self._initial_configured_flags = None
+        self.state = group_state(initial_state)
         self.state["data_selection"] = {"records": [], "excluded": []}
         self.state["applied"] = deepcopy(self.state)
         self.reference, self.raw = pd.DataFrame(), pd.DataFrame()
@@ -599,8 +603,7 @@ class GroupControls(QWidget):
         self.order_model.changed.connect(self.flags_changed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        form = QFormLayout()
-        form.setSpacing(10)
+        self.toolbar = TableToolbar()
         self.enabled = QCheckBox("Head groups")
         self.mark_enabled = QCheckBox("Mark")
         self.mark_enabled.setToolTip("Optional per-Wafer classification; disabling it groups by head only and retains every Mark.")
@@ -608,7 +611,7 @@ class GroupControls(QWidget):
         self.names_button.setEnabled(False)
         self.new_button = QPushButton("Marks…")
         self.order = QComboBox()
-        self.radius_order = QCheckBox("Sort by Radius within Wafer")
+        self.radius_order = QCheckBox("Sort by radius")
         self.radius_order.setToolTip(
             "Sort each wafer by increasing radius in Group order or Original Wafer order. "
             "Rows with missing coordinates go last when the chosen X / Y columns are present."
@@ -626,21 +629,32 @@ class GroupControls(QWidget):
             "All parameter plots always uses the overall Match Card when Card is checked."
         )
         self.apply_button = QPushButton("Apply", objectName="primary")
-        form.addRow(self.enabled, self.names_button)
-        form.addRow(self.mark_enabled, self.new_button)
-        form.addRow("Trend order", self.order)
+        tools = self.toolbar.primary
+        tools.addWidget(self.enabled)
+        tools.addWidget(self.names_button)
+        tools.addSpacing(8)
+        tools.addWidget(self.mark_enabled)
+        tools.addWidget(self.new_button)
+        tools.addWidget(self.group_order_button)
+        self.trend_label = QLabel("Trend order")
+        self.trend_label.setBuddy(self.order)
+        order_tools = self.toolbar.secondary
+        order_tools.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        order_tools.addWidget(self.trend_label)
+        self.order.setMinimumContentsLength(21)
+        self.order.setMaximumWidth(260)
+        order_tools.addWidget(self.order)
         if wafer_radius_order:
-            form.addRow(self.radius_order, self.radius_basis)
+            order_tools.addSpacing(8)
+            order_tools.addWidget(self.radius_order)
+            self.radius_basis.setMaximumWidth(190)
+            order_tools.addWidget(self.radius_basis)
         else:
             self.radius_order.setParent(self)
             self.radius_basis.setParent(self)
             self.radius_order.hide()
             self.radius_basis.hide()
-        form.addRow("Group sequence", self.group_order_button)
-        self.script_button = QPushButton("Group Script…", objectName="groupScript")
-        self.script_button.clicked.connect(self.open_group_script)
-        form.addRow(self.script_button)
-        layout.addLayout(form)
+        layout.addWidget(self.toolbar)
         self.card.hide()  # Reparented onto Group plots by the Workbook.
         self.status = QLabel(objectName="hint")
         self.status.setWordWrap(True)
@@ -665,17 +679,14 @@ class GroupControls(QWidget):
         from .group_script import export_group_script
         return export_group_script(self.raw, self.flags_frame(), self.state)
 
-    def apply_group_script(self, text):
+    def apply_group_script(self, text, *, confirm_partial=None):
         from .group_script import import_group_script
-        state, flags = import_group_script(text, self.raw, self.state)
+        state, flags = import_group_script(text, self.raw, self.state, current_flags=self.flags_frame(),
+                                           confirm_partial=confirm_partial)
         if not flags.equals(self.flags_frame()):
             state['flag_revision'] = state.get('flag_revision',0) + 1
         self.restore(state, flags)
         self.changed.emit()
-
-    def open_group_script(self):
-        from .group_script import open_group_script
-        return open_group_script(self)
 
     def change(self, key, value):
         if self._loading:
@@ -733,8 +744,13 @@ class GroupControls(QWidget):
                                   if ref is not self.reference or raw is not self.raw][-1:]
             self._source_plans.append((self.reference, self.raw, copy_group_state(state), self.plan))
             detail = "; ".join(f"{spec['table']} / {spec['column']}" for spec in self.state["filters"])
-            self.status.setText(f"{len(self.plan.included_rows):,} / {len(self.raw):,} paired rows · "
-                                f"{len(self.plan.measurements)} measurement sets"
+            summary = (f"{len(self.plan.included_rows):,} / {len(self.raw):,} paired rows · "
+                       f"{len(self.plan.measurements)} measurement sets")
+            if self.table_rows is not None:
+                visible = set(self.table_rows)
+                sets = sum(not visible.isdisjoint(m.rows) for m in self.plan.measurements)
+                summary = f"{len(visible):,} / {len(self.raw):,} visible rows · {sets:,} measurement sets"
+            self.status.setText(summary
                                 + (f" · Filters: {detail}" if detail else "")
                                 + (" · Settings pending: click Apply" if self.pending else ""))
             self.apply_button.setEnabled(True)
@@ -790,6 +806,8 @@ class GroupControls(QWidget):
         return self.order_model.flags_frame(max(len(self.raw), len(self.reference)))
 
     def test_flag_values(self):
+        if self.configured_flags is not None:
+            return flag_order([*(str(v) for v in self.configured_flags), *self.entered_flags()])
         external = getattr(self.owner, "test_flag_values", ())
         if callable(external):
             external = ()
@@ -801,6 +819,43 @@ class GroupControls(QWidget):
         count = max(len(self.raw), len(self.reference))
         self.order_model.edit({(int(row) + 1, 0): value
                                for row in rows if 0 <= row < count})
+
+    def begin_group_edit(self):
+        # Before the first Apply, flags can come from a source table or a legacy file.
+        if "flags" not in self.state["applied"]:
+            self._initial_flags = self.order_model.flags_frame()["TestFlag"].tolist()
+        self._initial_configured_flags = self.configured_flags
+
+    def cancel_group_edit(self):
+        self.configured_flags = self._initial_configured_flags
+        if not self.pending:
+            return
+        applied = self.state["applied"]
+        flags = applied.get("flags", self._initial_flags or [])
+        state = {key: value for key, value in applied.items() if key != "flags"}
+        self.restore({**state, "applied": applied}, pd.DataFrame({"TestFlag": flags}))
+        self.changed.emit()
+
+    def apply_chart_flags(self, rows, value):
+        """Commit just the chart selection, leaving other Group edits pending."""
+        rows = {int(row) for row in rows if 0 <= row < len(self.raw)}
+        if not rows:
+            return False
+        applied = self.state["applied"]
+        baseline = applied.get("flags", self._initial_flags if self.pending else None)
+        flags = list(baseline) if baseline is not None else self.flags_frame()["TestFlag"].tolist()
+        flags.extend(["0"] * (len(self.raw) - len(flags)))
+        # Die Map keyboard input supplies integers. Preserve those original cell values.
+        value = value if type(value) is int else flag_value(value)
+        self.order_model.edit({(row + 1, 0): value for row in rows})
+        draft = self.flags_frame()["TestFlag"].tolist()
+        for row in rows:
+            flags[row] = draft[row]
+        applied["flags"] = flags
+        if flags == draft and "flag_revision" in self.state:
+            applied["flag_revision"] = self.state["flag_revision"]
+        self.refresh()
+        return True
 
     def set_test_flag_assignments(self, assignments):
         count = max(len(self.raw), len(self.reference))
@@ -970,12 +1025,24 @@ class GroupControls(QWidget):
             ordered = [values.item(i).data(Qt.ItemDataRole.UserRole) for i in range(values.count())]
             self.change("group_order", ordered + [key for key in self.state["group_order"] if key not in ordered])
 
+    def set_marks(self, rows, mark_id):
+        plan = self.plan
+        if plan is None or not plan.mark_enabled or mark_id not in plan.mark_names:
+            return
+        selected = set(rows)
+        assigned = {}
+        for row, identifier in enumerate(plan.ids):
+            value = mark_id if row in selected else plan.marks[row]
+            if value != plan.fallback_mark:
+                assigned.setdefault(value, []).append(identifier)
+        self.change("mark_rows", assigned)
+
     def mark_new(self):
         if self.plan is None:
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Marks")
-        dialog.resize(760, 700)
+        dialog.resize(480, 360)
         layout = QVBoxLayout(dialog)
         picker = QPushButton(" / ".join(self.plan.identity_columns) or "Select grouping columns")
         menu = QMenu(picker)
@@ -989,18 +1056,18 @@ class GroupControls(QWidget):
             action.setChecked(column in self.plan.identity_columns)
         picker.setMenu(menu)
         layout.addWidget(picker)
-        search = QLineEdit(placeholderText="Find Wafer / Lot / PAD…", objectName="markSearch")
-        layout.addWidget(search)
         # The first Mark also catches wafers without an explicit assignment, so a
         # two-name vocabulary is still a binary classification.
         marks = QTreeWidget(objectName="markValues")
         marks.setColumnCount(2)
         marks.setHeaderLabels(["Mark", "Fallback"])
-        marks.setToolTip("One Mark per Wafer. The ✓ row also catches Wafers without an explicit "
+        marks.setToolTip("Set Marks in the Group table. The ✓ row also catches rows without an explicit "
                          "assignment; rename it to label that bucket.")
         marks.setRootIsDecorated(False)
         marks.setUniformRowHeights(True)
-        marks.setMaximumHeight(170)
+        marks.header().setStretchLastSection(False)
+        marks.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        marks.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         marks.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         for spec in self.state["mark_values"]:
             item = QTreeWidgetItem([spec["name"], ""])
@@ -1016,43 +1083,19 @@ class GroupControls(QWidget):
         mark_bar.addStretch()
         layout.addLayout(mark_bar)
 
-        assignments = QTreeWidget(objectName="markAssignments")
-        assignments.setColumnCount(2)
-        assignments.setHeaderLabels(["Measurement set", "Mark"])
-        assignments.setRootIsDecorated(False)
-        assignments.setUniformRowHeights(True)
-        assignments.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(assignments, 1)
-        batch = QHBoxLayout()
-        batch_mark = ScrollSafeComboBox(objectName="markVisible")
-        batch_mark.setEditable(True)
-        apply_visible = QPushButton("Assign Visible", objectName="assignVisibleMark")
-        batch.addWidget(batch_mark, 1)
-        assign_mode = ScrollSafeComboBox(objectName='markAssignmentMode')
-        assign_mode.addItems(['Replace','Append'])
-        assign_mode.setToolTip('Replace the current Mark, or append a composite Mark such as Old/POR.')
-        batch.addWidget(assign_mode)
-        batch.addWidget(apply_visible)
-        layout.addLayout(batch)
         chosen = list(self.plan.identity_columns)
-        original = {self.plan.ids[i]: self.plan.marks[i] for i in range(len(self.raw))}
-        edited = set()
-        draft_names = {}
-        name_lookup = {}
-        combos = []
-        anchor = [None]
-        rebuilding = False
+
+        def update_columns():
+            nonlocal chosen
+            chosen = [action.text() for action in menu.actions() if action.isChecked()]
+            picker.setText(" / ".join(chosen) or "Select grouping columns")
 
         def mark_specs():
             return [{"id": marks.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole),
                      "name": marks.topLevelItem(i).text(0).strip()}
                     for i in range(marks.topLevelItemCount())]
 
-        def names_by_id():
-            return {spec["id"]: spec["name"] for spec in mark_specs() if spec["name"]}
-
-        def refresh_visible_columns():
-            nonlocal name_lookup
+        def refresh_fallback():
             fallback_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton)
             blocker = QSignalBlocker(marks)
             for i in range(marks.topLevelItemCount()):
@@ -1061,80 +1104,9 @@ class GroupControls(QWidget):
                 item.setToolTip(1, "Wafers without an explicit assignment fall into this Mark."
                                 if i == 0 else "")
             del blocker
-            by_id = names_by_id()
-            names = list(by_id.values())
-            fallback = names[0] if names else ""
-            for _item, combo in combos:
-                text = combo.currentText().strip()
-                previous_id = name_lookup.get(text.casefold())
-                target = by_id.get(previous_id) if previous_id else None
-                if target is None:
-                    target = text if text in names else fallback
-                combo.blockSignals(True)
-                combo.clear()
-                combo.addItems(names)
-                combo.setCurrentText(target)
-                combo.blockSignals(False)
-            name_lookup = {name.casefold(): spec_id for spec_id, name in by_id.items()}
-            text = batch_mark.currentText().strip()
-            batch_mark.blockSignals(True)
-            batch_mark.clear()
-            batch_mark.addItems(names)
-            batch_mark.setCurrentText(text if text in names else (names[-1] if names else ""))
-            batch_mark.blockSignals(False)
-
-        def apply_search():
-            needle = search.text().lower()
-            for i in range(assignments.topLevelItemCount()):
-                item = assignments.topLevelItem(i)
-                item.setHidden(needle not in item.text(0).lower())
-
-        def touched(ids, text):
-            if rebuilding:
-                return
-            for identifier in ids:
-                edited.add(identifier)
-                draft_names[identifier] = str(text).strip()
-
-        def rebuild():
-            nonlocal chosen, rebuilding
-            rebuilding = True
-            chosen = [action.text() for action in menu.actions() if action.isChecked()]
-            state = {**self.state, "identity_columns": chosen}
-            state.pop("applied", None)
-            plan = GroupPlan(self.raw, self.flags_frame(), state, self.reference)
-            names = names_by_id()
-            fallback = next(iter(names), "")
-            assignments.clear()
-            combos.clear()
-            for measurement in plan.measurements:
-                ids = [plan.ids[row] for row in measurement.rows]
-                current = draft_names.get(ids[0]) if ids else None
-                if current not in names:
-                    current = next(
-                        (names[original[identifier]] for identifier in ids if original.get(identifier) in names),
-                        fallback,
-                    )
-                label = measurement.label.replace("\n", " / ")
-                flags = ", ".join(dict.fromkeys(plan.head(plan.flags[row]) for row in measurement.rows))
-                item = QTreeWidgetItem([label, ""])
-                item.setData(0, Qt.ItemDataRole.UserRole, ids)
-                item.setToolTip(0, f"{label}\n{len(ids):,} records · {flags}")
-                assignments.addTopLevelItem(item)
-                combo = ScrollSafeComboBox()
-                combo.setEditable(True)
-                combo.addItems([spec["name"] for spec in mark_specs() if spec["name"]])
-                combo.setCurrentText(current if current else fallback)
-                combo.currentTextChanged.connect(
-                    lambda text, ids=ids: touched(ids, text))
-                assignments.setItemWidget(item, 1, combo)
-                combos.append((item, combo))
-            picker.setText(" / ".join(chosen) or "Select grouping columns")
-            apply_search()
-            rebuilding = False
 
         def add_mark_value():
-            used = {spec["id"] for spec in mark_specs()}
+            used = {spec["id"] for spec in mark_specs()} | set(self.state["mark_rows"])
             index = 1
             while f"m{index}" in used:
                 index += 1
@@ -1144,59 +1116,14 @@ class GroupControls(QWidget):
             marks.addTopLevelItem(item)
             marks.setCurrentItem(item)
             marks.editItem(item, 0)
-            refresh_visible_columns()
+            refresh_fallback()
 
         def delete_mark_value():
             item = marks.currentItem()
             if item is None or marks.topLevelItemCount() <= 1:
                 return
             marks.takeTopLevelItem(marks.indexOfTopLevelItem(item))
-            refresh_visible_columns()
-
-        def assign_visible():
-            name = batch_mark.currentText().strip()
-            names = [spec["name"] for spec in mark_specs() if spec["name"]]
-            if not name or name not in names:
-                return
-            targets = [(item,combo,('/'.join(dict.fromkeys((*combo.currentText().strip().split('/'),name)))
-                                    if assign_mode.currentIndex() == 1 else name))
-                       for item,combo in combos if not item.isHidden()]
-            known = {n.casefold() for n in names}
-            for _item,_combo,target in targets:
-                if target.casefold() not in known:
-                    spec_id = uuid4().hex
-                    value = QTreeWidgetItem([target,''])
-                    value.setData(0,Qt.ItemDataRole.UserRole,spec_id)
-                    value.setFlags(value.flags() | Qt.ItemFlag.ItemIsEditable)
-                    marks.addTopLevelItem(value)
-                    known.add(target.casefold())
-            refresh_visible_columns()
-            for item, combo, target in targets:
-                if item.isHidden():
-                    continue
-                touched(item.data(0, Qt.ItemDataRole.UserRole), target)
-                combo.setCurrentText(target)
-
-        def row_pressed(item, column):
-            if column != 0 or item is None:
-                return
-            previous = anchor[0]
-            if (QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
-                    and previous is not None and previous is not item):
-                source = next((combo for candidate, combo in combos if candidate is previous), None)
-                if source is not None:
-                    value = source.currentText().strip()
-                    first, last = sorted((assignments.indexOfTopLevelItem(previous),
-                                          assignments.indexOfTopLevelItem(item)))
-                    for index in range(first, last + 1):
-                        target = assignments.topLevelItem(index)
-                        target_combo = assignments.itemWidget(target, 1)
-                        if target.isHidden() or target_combo is None:
-                            continue
-                        touched(target.data(0, Qt.ItemDataRole.UserRole), value)
-                        target_combo.setCurrentText(value)
-            else:
-                anchor[0] = item
+            refresh_fallback()
 
         def validate():
             specs = mark_specs()
@@ -1210,54 +1137,24 @@ class GroupControls(QWidget):
             if validate():
                 dialog.accept()
 
-        marks.itemChanged.connect(lambda *_: refresh_visible_columns())
+        marks.itemChanged.connect(lambda *_: refresh_fallback())
         add_mark.clicked.connect(add_mark_value)
         delete_mark.clicked.connect(delete_mark_value)
-        apply_visible.clicked.connect(assign_visible)
-        assignments.itemPressed.connect(row_pressed)
-        search.textChanged.connect(apply_search)
         for action in menu.actions():
-            action.toggled.connect(rebuild)
+            action.toggled.connect(update_columns)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(confirm)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        refresh_visible_columns()
-        rebuild()
+        refresh_fallback()
         dialog.exec()
         if dialog.result() != QDialog.DialogCode.Accepted:
             return
         specs = mark_specs()
         fallback = specs[0]["id"]
         known = {spec["id"] for spec in specs}
-        by_name = {spec["name"].casefold(): spec["id"] for spec in specs}
-        generated = {}
-        final = {}
-        for item, combo in combos:
-            ids = item.data(0, Qt.ItemDataRole.UserRole)
-            text = combo.currentText().strip()
-            key = text.casefold()
-            mark_id = by_name.get(key)
-            if mark_id is None and text:
-                if key not in generated:
-                    used = {spec["id"] for spec in specs} | set(generated.values())
-                    index = len(specs) + 1
-                    while f"m{index}" in used:
-                        index += 1
-                    generated[key] = f"m{index}"
-                    specs.append({"id": generated[key], "name": text})
-                mark_id = generated[key]
-                by_name[key] = mark_id
-            for identifier in ids:
-                if mark_id is not None and identifier in edited:
-                    final[identifier] = mark_id
-                elif identifier in original:
-                    previous = original[identifier]
-                    final[identifier] = previous if previous in known else fallback
-        rows = {}
-        for identifier, mark_id in final.items():
-            if mark_id != fallback:
-                rows.setdefault(mark_id, []).append(identifier)
+        rows = {key: value for key, value in self.state["mark_rows"].items()
+                if key in known and key != fallback}
         old_names = {spec["id"]: spec["name"] for spec in self.state["mark_values"]}
         new_names = {spec["id"]: spec["name"] for spec in specs}
         renamed_marks = {old: new_names[key] for key, old in old_names.items() if key in new_names}
@@ -1274,8 +1171,8 @@ class GroupControls(QWidget):
                 renames = {"Mark": renamed_marks, "Group": renamed_groups}.get(spec.get("column"), {})
                 spec["values"] = [renames.get(value, value) for value in spec["values"]]
         self.state["identity_columns"] = chosen
-        self.change("mark_values", [dict(spec) for spec in specs])
-        self.change("mark_rows", {key: sorted(value) for key, value in rows.items()})
+        self.state["mark_values"] = specs
+        self.change("mark_rows", rows)
 
     def import_combined(self):
         matrix = clipboard_rows(QApplication.clipboard().text())

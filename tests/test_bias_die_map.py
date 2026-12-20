@@ -36,11 +36,15 @@ class BiasDieMapTests(unittest.TestCase):
         owner.run_analysis()
         mapping = owner.show_bias_die_map(0)
         QTest.qWait(30)
+        mapping.point_label_combo.setCurrentText("Absolute XY (mm)")
+        self.assertEqual(next(iter(mapping.wafer_plots.values())).labels[1].toPlainText(), "(20.0, 10.0)")
         plot = next(iter(mapping.wafer_plots.values())).plot
         mapping._points_selected({"source-row:1"}, Qt.KeyboardModifier.NoModifier)
         QTest.keyClick(plot, Qt.Key.Key_1)
         QTest.keyClick(plot, Qt.Key.Key_Return)
         self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].iloc[1], 1)
+        self.assertEqual(owner.result.group_plan.flags[1], "1")
+        self.assertFalse(owner.group_controls.pending)
         self.assertEqual(mapping._test_flags["source-row:1"], 1)
         QTest.keyClick(plot, Qt.Key.Key_U)
         self.assertNotIn(1, owner.result.source_rows)
@@ -264,8 +268,13 @@ class BiasDieMapTests(unittest.TestCase):
         raw = pd.DataFrame({"Wafer ID": ["W1"], "Lot ID": ["L1"], "PAD Name": ["P1"], "Die Seq": ["2.0"]})
         metadata = {"path": "unrelated-name.sme", "identity": {"wafer": "W1", "lot": "L1", "pad": "P1", "die_seq": 2},
                     "x_mm": 24.17, "y_mm": -28.53}
+        metadata["identity"].update(field_x=-2, field_y=0)
         points, issues = die_map_points(raw, [0], [metadata])
         self.assertFalse(issues)
+        self.assertEqual((points[0].identity.field_x, points[0].identity.field_y), (-2, 0))
+        conflict = {**metadata, "identity": {**metadata["identity"], "field_x": 3}}
+        ambiguous, _ = die_map_points(raw, [0], [metadata, conflict])
+        self.assertIsNone(ambiguous[0].identity.field_x)
         self.assertEqual((points[0].x_mm, points[0].y_mm), (24.17, -28.53))
         self.assertTrue(die_map_points(raw, [0])[1])
         self.assertTrue(die_map_points(raw, [0], [metadata, {**metadata, "x_mm": 50}])[1])

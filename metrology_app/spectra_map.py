@@ -33,10 +33,16 @@ from .settings import apply_theme as apply_window_theme, get_settings, theme_sty
 from .sme_spectra import SpectrumFile, natural_key
 from .appearance import SELECTION_HIGHLIGHT_COLOR
 from .spectra_plots import HIGHLIGHT_COLOR, SpectrumViewMenu, test_flag_color
-from .widgets import selection_history_button
+from .widgets import ScrollSafeComboBox, selection_history_button
 
 TILE_WIDTH, TILE_HEIGHT = 420, 496
 GRID_MARGIN, GRID_SPACING = 12, 12
+POINT_LABELS = ("Die", "Field XY", "Absolute XY (mm)")
+
+
+def _field_label(identity):
+    x, y = identity.field_x, identity.field_y
+    return f"({x if x is not None else '?'}, {y if y is not None else '?'})"
 
 
 class _DieSelectionEdit(QUndoCommand):
@@ -72,7 +78,25 @@ class _PointSelectionViewBox(pg.ViewBox):
 
 
 class _DieLabel(pg.TextItem):
-    """Keep the number just below its marker at a fixed screen-space distance."""
+    """Keep point labels at a fixed screen-space distance from the marker."""
+
+    def set_choices(self, choices, mode):
+        self.choices = choices
+        self.die_font = self.textItem.font()
+        self.set_mode(mode)
+
+    def set_mode(self, mode):
+        font = self.die_font
+        if mode:
+            font = self.textItem.font()
+            if self.die_font.pointSizeF() > 0:
+                font.setPointSizeF(self.die_font.pointSizeF() * .8)
+            else:
+                font.setPixelSize(max(1, round(self.die_font.pixelSize() * .8)))
+        self.setFont(font)
+        self.setText(self.choices[mode])
+        if mode == 0:
+            self.setAnchor((.5, 0))
 
     def updateTextPos(self):
         super().updateTextPos()
@@ -203,7 +227,8 @@ class WaferPointPlot(QWidget):
         self.plot.addItem(self.flag_markers, ignoreBounds=True)
         self._test_flags = {}
         self.labels: list[pg.TextItem] = []
-        self._label_records: list[tuple[pg.TextItem, float, float, tuple[str, ...], str]] = []
+        self._label_mode = 0
+        self._label_records = []
         self.wafer_diameter = 300
         self._selected_keys: set[str] = set()
         self._highlighted_keys: set[str] = set()
@@ -211,6 +236,11 @@ class WaferPointPlot(QWidget):
         self._checked_keys = set()
         self._participating_keys = None
         self._plot_positions: list[tuple[float, float]] = []
+        view.sigTransformChanged.connect(self._refresh_coordinate_labels)
+
+    def _refresh_coordinate_labels(self):
+        if self._label_mode:
+            self._avoid_label_collisions(self._selected_keys)
 
     def apply_theme(self, palette):
         self._foreground = QColor("#2b2730")
@@ -221,6 +251,12 @@ class WaferPointPlot(QWidget):
             axis.setTextPen(self._foreground)
         self.plot.setTitle(None)
         self.outline.setPen(pg.mkPen(self._foreground, width=1.5))
+
+    def set_label_mode(self, mode):
+        self._label_mode = mode
+        for label in self.labels:
+            label.set_mode(mode)
+        self._avoid_label_collisions(self._selected_keys)
 
     def set_data(self, spectra, selected_keys, *, scale_spectra=None, checked_keys=None):
         spectra = tuple(spectra)
@@ -256,22 +292,22 @@ class WaferPointPlot(QWidget):
             label = f"Die {', '.join(dies)}" if dies else "Die ?"
             if len(members) > 1:
                 label += f" ({len(members)})"
+            fields = dict.fromkeys(_field_label(s.identity) for s in members)
             spots.append({
                 "pos": (x, y),
-                "data": {"keys": keys, "label": label},
+                "data": {"keys": keys, "label": label, "field_xy": ", ".join(fields)},
                 "brush": pg.mkBrush("#3E8BD8"),
             })
-            text = _DieLabel(
-                text=", ".join(dict.fromkeys(dies)) if dies else "?",
-                color=self._foreground,
-                anchor=(0.5, 0.0),
-            )
+            absolute = f"({x:.1f}, {y:.1f})".replace("-0.0", "0.0")
+            choices = (", ".join(dict.fromkeys(dies)) or "?", "\n".join(fields), absolute)
+            text = _DieLabel(color=self._foreground, anchor=(0.5, 0.0))
+            text.set_choices(choices, self._label_mode)
             text.textItem.document().setDocumentMargin(0)
             text.updateTextPos()
             text.setPos(x, y)
             self.plot.addItem(text)
             self.labels.append(text)
-            self._label_records.append((text, x, y, keys, label))
+            self._label_records.append((text, keys))
         self.scatter.setData(spots)
         self.set_checked({s.key for s in spectra} if checked_keys is None else checked_keys)
         self._update_selection(selected)
@@ -414,7 +450,8 @@ class WaferPointPlot(QWidget):
         details = data if isinstance(data, dict) else {}
         keys = tuple(details.get("keys", ()))
         label = details.get("label", "Die ?")
-        return (f"{label}\nX: {x:g} mm\nY: {y:g} mm\nSpectra: {len(keys)}\n{details.get('state', '')}"
+        return (f"{label}\nField XY: {details.get('field_xy', '(?, ?)')}"
+                f"\nX: {x:g} mm\nY: {y:g} mm\nSpectra: {len(keys)}\n{details.get('state', '')}"
                 + f"\nTest Flag: {', '.join(str(value) for value in details.get('test_flags', [0]))}"
                 + (f"\nGroup: {' / '.join(details['groups'])}" if details.get('groups') else ''))
 
@@ -455,11 +492,21 @@ class WaferPointPlot(QWidget):
     def _avoid_label_collisions(self, selected_keys):
         records = sorted(
             self._label_records,
-            key=lambda record: not bool(set(record[3]).intersection(selected_keys)),
+            key=lambda record: not bool(set(record[1]).intersection(selected_keys)),
         )
         placed: list[QRectF] = []
-        for label, x, y, keys, text in records:
+        bounds = self.plot.getViewBox().sceneBoundingRect().adjusted(2, 2, -2, -2)
+        for label, keys in records:
             selected = bool(set(keys).intersection(selected_keys))
+            if self._label_mode:
+                # Keep longer coordinate strings inside the frame, clear of the marker.
+                point = label.scenePos()
+                size = label.textItem.boundingRect()
+                left = max(bounds.left(), min(point.x() - size.width() / 2, bounds.right() - size.width()))
+                above = point.y() + 9 + size.height() > bounds.bottom()
+                anchor_x = max(0, min(1, (point.x() - left) / size.width()))
+                label.setAnchor((anchor_x,
+                                 1 + 11 / size.height() if above else -7 / size.height()))
             rect = label.sceneBoundingRect().adjusted(-2, -2, 2, 2)
             overlap = any(rect.intersects(other) for other in placed)
             label.setVisible(selected or not overlap)
@@ -543,6 +590,13 @@ class SpectraMapWindow(QMainWindow):
         self.summary_label = QLabel("0 wafers · 0 points", objectName="muted")
         controls.addWidget(self.summary_label)
         controls.addStretch(1)
+        self.point_label_combo = ScrollSafeComboBox()
+        self.point_label_combo.setAccessibleName("Point labels")
+        self.point_label_combo.addItems(POINT_LABELS)
+        self.point_label_combo.setToolTip("Change point labels only. ? indicates a missing coordinate.")
+        self.point_label_combo.currentIndexChanged.connect(self._set_point_labels)
+        controls.addWidget(QLabel("Labels"))
+        controls.addWidget(self.point_label_combo)
         self.wafers_button = QPushButton("Wafers")
         self.wafers_button.setEnabled(False)
         self.wafers_button.setVisible(not self._read_only)
@@ -1207,6 +1261,10 @@ class SpectraMapWindow(QMainWindow):
     def _update_summary(self):
         self.summary_label.setText(f"{self.wafer_count} {'wafer' if self.wafer_count == 1 else 'wafers'} · {self.point_count} points")
 
+    def _set_point_labels(self, mode):
+        for plot in self.wafer_plots.values():
+            plot.set_label_mode(mode)
+
     def _create_wafer_plot(self, title, wafer):
         return WaferPointPlot(title, checked_label="out of range" if self._read_only else "checked",
                               checked_color="#dc2626" if self._read_only else "#3E8BD8")
@@ -1218,6 +1276,7 @@ class SpectraMapWindow(QMainWindow):
             wafer = self._pending_page_wafers.pop(0)
             title = " · ".join(part for part in wafer if part)
             plot = self._create_wafer_plot(title, wafer)
+            plot.set_label_mode(self.point_label_combo.currentIndex())
             plot.apply_theme(self.palette())
             plot.plot.installEventFilter(self)
             if not self._read_only or self._source_set_checked is not None:

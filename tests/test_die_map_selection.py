@@ -95,6 +95,7 @@ class DieMapSelectionTests(unittest.TestCase):
         from tests.test_wafer_static import finish_graphics
 
         frame = pd.DataFrame({"Wafer ID": ["W1"] * 4, "Die Seq": [1, 2, 3, 4],
+                              "Relative Column": [-1, 1, -1, 1], "Relative Row": [-2, -2, 2, 2],
                               "X(mm)": [-30, 30, -30, 30], "Y(mm)": [-30, -30, 30, 30],
                               "CD": [1., 2., 4., 3.]})
         correlation, wafer = CorrelationWindow(), MainWindow()
@@ -107,6 +108,11 @@ class DieMapSelectionTests(unittest.TestCase):
             owner.update_plan()
             self.assertIs(owner.tabs.cornerWidget(), owner.die_map_button)
             owner.die_map_button.click()
+            mapping = owner._analysis_die_map
+            mapping.point_label_combo.setCurrentText("Field XY")
+            QTest.qWait(30)
+            tile = next(iter(mapping.wafer_plots.values()))
+            self.assertEqual(tile.labels[0].toPlainText(), "(-1, -2)")
 
         trend = correlation.sequence_page
         trend.selector.selectAll()

@@ -4,7 +4,8 @@ from PyQt6.QtCore import QEvent, QLocale, QObject, QPointF, QSignalBlocker, QSiz
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextCursor, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractScrollArea, QApplication, QComboBox, QListWidget, QPlainTextEdit, QStyle,
-    QPushButton, QStyleOption, QStyleOptionButton, QStyleOptionComboBox, QStylePainter,
+    QBoxLayout, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStyleOption, QStyleOptionButton,
+    QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget,
 )
 
 
@@ -53,12 +54,16 @@ class ScriptEditor(QPlainTextEdit):
         self.undoAvailable.connect(self._update_history_buttons)
         self.redoAvailable.connect(self._update_history_buttons)
 
-    def sync_script(self, text):
-        if self._versions and self._versions[self._applied_index] == text:
-            return
+    def sync_script(self, text, *, discard=False):
+        if not discard:
+            if self._versions and self._versions[self._applied_index] == text:
+                return True
+            if self.document().isModified() or self._preview_index != self._applied_index:
+                return False
         self._versions = [] if text is None else [text]
         self._applied_index = self._preview_index = 0
         self._show_script(text or "")
+        return True
 
     def apply_script(self, export_script, import_script):
         def snapshot():
@@ -79,7 +84,7 @@ class ScriptEditor(QPlainTextEdit):
 
         if before is None or after is None:
             self._versions = []
-            self.sync_script(after)
+            self.sync_script(after, discard=True)
             return
         if not self._versions or before != self._versions[self._applied_index]:
             self._versions = [before]
@@ -148,6 +153,167 @@ class ScriptEditor(QPlainTextEdit):
             layout.addWidget(button)
         self._update_history_buttons()
         return self._history_buttons
+
+
+class TableToolbar(QFrame):
+    """Keep related actions together, stacking the two sections in narrow windows."""
+    def __init__(self):
+        super().__init__(objectName="tableToolbar")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.sections = QHBoxLayout(self)
+        self.sections.setContentsMargins(10, 8, 10, 8)
+        self.sections.setSpacing(12)
+        self.primary = QHBoxLayout()
+        self.secondary = QHBoxLayout()
+        self.primary.setSpacing(8)
+        self.secondary.setSpacing(8)
+        self.sections.addLayout(self.primary, 1)
+        self.sections.addLayout(self.secondary)
+
+    def minimumSizeHint(self):
+        # A single-line layout must still let the window shrink to its wrapped width.
+        size = super().minimumSizeHint()
+        margins = self.sections.contentsMargins()
+        section = max(self.primary.minimumSize().width(), self.secondary.minimumSize().width())
+        size.setWidth(section + margins.left() + margins.right())
+        return size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        needed = self.primary.sizeHint().width() + self.secondary.sizeHint().width() + self.sections.spacing()
+        stacked = not self.secondary.isEmpty() and self.sections.contentsRect().width() < needed
+        direction = QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
+        if direction != self.sections.direction():
+            self.sections.setDirection(direction)
+            self.updateGeometry()
+
+
+def confirm_import_matches(parent, source, matched, current_heading, coverage, source_heading, skipped, note=""):
+    buttons = QMessageBox.StandardButton
+    unit = "row" if matched == 1 else "rows"
+    message = (f"<b>Import {matched:,} matched {unit}?</b>"
+               f"<p><b>{current_heading}</b><br>{coverage}</p>"
+               f"<p><b>{source_heading}</b><br>{skipped}</p>{note}")
+    box = QMessageBox(QMessageBox.Icon.Warning, f"Partial {source} import", message,
+                      buttons.Ok | buttons.Cancel, parent)
+    box.setTextFormat(Qt.TextFormat.RichText)
+    box.button(buttons.Ok).setText("Continue Import")
+    box.setDefaultButton(buttons.Cancel)
+    return box.exec() == buttons.Ok
+
+
+class ScriptPanel(QFrame):
+    """Edit a script beside the table whose draft it controls."""
+    def __init__(self, title, export_script, import_script):
+        super().__init__(objectName="scriptPanel")
+        self.title = title
+        self.export_script = export_script
+        self.import_script = import_script
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(8)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel("{ }", objectName="scriptSymbol"))
+        heading.addWidget(QLabel(title, objectName="scriptTitle"), 1)
+        self.editor = ScriptEditor(objectName="scriptText")
+        self.editor.setAccessibleName(title)
+        self.undo_button, self.redo_button = self.editor.add_history_buttons(heading)
+        layout.addLayout(heading)
+        layout.addWidget(self.editor, 1)
+        self.message = QLabel(objectName="hint")
+        self.message.setWordWrap(True)
+        self.message.hide()
+        layout.addWidget(self.message)
+        self.reload_button = QPushButton("Discard edits and reload from table")
+        self.reload_button.setAutoDefault(False)
+        self.reload_button.hide()
+        self.reload_button.clicked.connect(lambda: self.refresh_script(discard=True))
+        layout.addWidget(self.reload_button)
+        actions = QHBoxLayout()
+        self.copy_button = QPushButton("Copy")
+        self.paste_button = QPushButton("Paste")
+        self.apply_button = QPushButton("Apply Script", objectName="scriptApply")
+        self.copy_button.setToolTip(f"Copy {title}")
+        self.paste_button.setToolTip(f"Paste {title} from clipboard")
+        self.apply_button.setToolTip("Update the table draft. Use Apply to confirm the window's changes.")
+        self.copy_button.clicked.connect(self.copy_script)
+        self.paste_button.clicked.connect(self.editor.paste_script)
+        self.apply_button.clicked.connect(self.apply_script)
+        for button in (self.copy_button, self.paste_button, self.apply_button):
+            button.setAutoDefault(False)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+
+    def beside(self, table):
+        splitter = QSplitter(Qt.Orientation.Horizontal, objectName="scriptSplitter")
+        splitter.setHandleWidth(9)
+        splitter.addWidget(self)
+        splitter.addWidget(table)
+        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([330, 900])
+        return splitter
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_script()
+
+    def _message(self, text):
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+
+    def refresh_script(self, *, discard=False):
+        if not self.isVisible() or self.editor.applying:
+            return False
+        message = ""
+        try:
+            text = self.export_script()
+        except ValueError as error:
+            text = None
+            message = str(error)
+        synced = self.editor.sync_script(text, discard=discard)
+        self.reload_button.setVisible(not synced and text is not None)
+        self.copy_button.setEnabled(text is not None)
+        self._message(message or ("" if synced else "Table changed. Your script edits are still here."))
+        return text is not None
+
+    def copy_script(self):
+        if self.refresh_script():
+            QApplication.clipboard().setText(self.editor.toPlainText())
+            self._message("Script copied.")
+
+    def _confirm_partial(self, matched, total, ignored, records):
+        missing = total - matched
+        group = self.title == "Group Script"
+        heading = "Current Group rows" if group else "Current Data Selection rows"
+        if missing:
+            verb = "has" if missing == 1 else "have"
+            fields = "TestFlag and Mark assignments" if group else "Use checkboxes"
+            coverage = (f"{missing:,} {verb} no match in the {self.title}. "
+                        f"Their {fields} will stay unchanged.")
+        else:
+            coverage = f"All {total:,} current rows matched."
+        if ignored:
+            subject = "1 script record has" if ignored == 1 else f"{ignored:,} script records have"
+            skipped = f"{subject} no match in the current table and will be skipped."
+        else:
+            skipped = "All script records matched. None will be skipped."
+        settings = "Group definitions and ordering" if group else "Filters and view settings"
+        return confirm_import_matches(
+            self, self.title, matched, f"{heading} ({total:,})", coverage,
+            f"{self.title} records ({records:,})", skipped,
+            f"{settings} apply to the whole table.<br>The script will be rebuilt from the current rows.")
+
+    def apply_script(self):
+        try:
+            self.editor.apply_script(self.export_script, lambda text: self.import_script(
+                text, confirm_partial=self._confirm_partial))
+        except ValueError as error:
+            self._message(str(error))
+            return
+        self.copy_button.setEnabled(True)
+        self.reload_button.hide()
+        self._message("Table updated. Click Apply to confirm.")
 
 
 def configure_date_calendar(date_input):

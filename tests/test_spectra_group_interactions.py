@@ -9,13 +9,125 @@ from tests.test_spectra_viewer import APP, make_spectrum
 
 
 class SpectraGroupInteractionTests(unittest.TestCase):
-    def test_group_settings_flag_button_and_script_share_assignments(self):
-        from unittest.mock import patch
+    def test_chart_flags_apply_to_viewer_group_and_undo_together(self):
+        from PyQt6.QtWidgets import QMenu
         viewer, sources = self.viewer()
-        with patch.object(viewer, 'open_test_flags') as open_flags:
-            dialog = viewer.group_options.open_settings()
+        key = sources[0].key
+        viewer.select_spectrum_keys({key})
+        groups = viewer.group_options
+        dialog = groups.open_settings()
+        groups.controls.set_test_flags([1], "7")
+        menu = viewer.build_tree_menu(menu=QMenu(viewer))
+        flags = next(a.menu() for a in menu.actions() if a.text() == "Set Test Flag")
+        next(a for a in flags.actions() if a.text() == "1").trigger()
+        self.assertEqual(groups.applied_test_flags(), {key: 1})
+        self.assertEqual(viewer.test_flags, {key: 1})
+        self.assertEqual(groups.controls.flags_frame().TestFlag.tolist(), ["1", "7"])
+        dialog.reject()
+        self.assertEqual(groups.controls.flags_frame().TestFlag.tolist(), ["1", "0"])
+        viewer.edit_history.undo()
+        self.assertEqual(viewer.test_flags, {})
+        self.assertEqual(groups.applied_test_flags(), {})
+        viewer.edit_history.redo()
+        self.assertEqual(groups.applied_test_flags(), {key: 1})
+        viewer.open_wafer_map().test_flags_changed.emit({key: 0})
+        self.assertEqual(groups.applied_test_flags(), {key: 0})
+        self.assertEqual(viewer.test_flags, {})
+
+    def test_group_settings_follow_data_selection_without_overwriting_hidden_flags(self):
+        from unittest.mock import patch
+        from metrology_app.spectra_info_ui import TestFlagDialog
+        viewer, sources = self.viewer()
+        viewer.show()
+        groups = viewer.group_options
+        viewer.set_test_flags({sources[0].key: -1})
+        dialog = groups.open_settings()
+        model = dialog.table.model()
+        selection = viewer._data_selection_dialog()
+        selection.search.setText("Die1.sme")
+        selection.check_visible(False)
+        selection.hide_excluded.setChecked(True)
+        with patch.object(viewer, "_data_selection_dialog", return_value=selection), \
+                patch.object(selection, "exec", return_value=selection.DialogCode.Accepted):
+            viewer.open_data_selection()
+        QTest.qWait(20)
+        self.assertEqual(len(viewer.checked_spectra()), 1)
+        self.assertEqual(viewer.spectra_group_rows(), (1,))
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(groups.controls.table_rows, (1,))
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.source_row(0), 1)
+        self.assertIn("1 / 2", groups.controls.status.text())
+
+        def rename_zero(editor):
+            editor.values.topLevelItem(0).setText(0, "2")
+            return editor.DialogCode.Accepted
+
+        with patch.object(TestFlagDialog, "exec", rename_zero):
             dialog.set_flags_button.click()
-            open_flags.assert_called_once()
+        self.assertEqual(model.index(0, 4).data(), "2")
+        self.assertEqual(viewer.test_flags, {sources[0].key: -1})
+        self.assertTrue(model.setData(model.index(0, 4), "1"))
+        groups.controls.apply_button.click()
+        self.assertEqual(viewer.test_flags, {sources[0].key: -1, sources[1].key: 1})
+        groups.open_settings()
+        self.assertEqual(model.rowCount(), 1)
+        viewer.uncheck_all_spectra()
+        QTest.qWait(20)
+        self.assertEqual(model.rowCount(), 0)
+        viewer.check_all_spectra()
+        QTest.qWait(20)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.index(0, 4).data(), "-1")
+
+    def test_group_flag_editor_needs_outer_apply(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QDialogButtonBox
+        from metrology_app.spectra_info_ui import TestFlagDialog
+        viewer, sources = self.viewer()
+        groups = viewer.group_options
+        dialog = groups.open_settings()
+        history = viewer.edit_history.index()
+        original = list(viewer.test_flag_values)
+
+        def edit(editor):
+            editor.add_flag()
+            return editor.DialogCode.Accepted
+
+        with patch.object(TestFlagDialog, 'exec', edit):
+            dialog.set_flags_button.click()
+            dialog.table.selectColumn(4)
+            QTest.keyClick(dialog.table, Qt.Key.Key_2)
+            self.assertEqual(viewer.test_flags, {})
+            self.assertEqual(viewer.test_flag_values, original)
+            self.assertEqual(groups.controls.flags_frame()["TestFlag"].tolist(), ["2", "2"])
+            buttons = dialog.findChild(QDialogButtonBox)
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
+            self.assertFalse(dialog.isVisible())
+            self.assertEqual(viewer.edit_history.index(), history)
+            self.assertEqual(groups.applied_test_flags(), {})
+            groups.open_settings()
+            self.assertEqual(groups.controls.flags_frame()["TestFlag"].tolist(), ["0", "0"])
+            dialog.set_flags_button.click()
+            dialog.table.selectColumn(4)
+            QTest.keyClick(dialog.table, Qt.Key.Key_2)
+            groups.controls.apply_button.click()
+        expected = {s.key: 2 for s in sources}
+        self.assertEqual(viewer.test_flags, expected)
+        self.assertEqual(groups.applied_test_flags(), expected)
+        groups.open_settings()
+        groups.controls.set_test_flag_assignments({0: 1})
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        groups.open_settings()
+        self.assertEqual(groups.controls.flags_frame()["TestFlag"].tolist(), ["2", "2"])
+        groups.controls.set_test_flag_assignments({1: -1})
+        dialog.close()
+        self.assertEqual(groups.controls.flags_frame()["TestFlag"].tolist(), ["2", "2"])
+        self.assertEqual(viewer.test_flags, expected)
+
+    def test_group_settings_flag_button_and_script_share_assignments(self):
+        viewer, sources = self.viewer()
+        dialog = viewer.group_options.open_settings()
         viewer.set_test_flags({sources[0].key: 12, sources[1].key: -12})
         controls = viewer.group_options.controls
         script = controls.group_script()
@@ -325,7 +437,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(options.labels()[sources[0].key]['mark'], 'POR')
         self.assertEqual(options.labels()[sources[1].key]['mark'], 'POR')
 
-    def test_group_details_flags_are_shared_with_info_and_undo(self):
+    def test_group_details_keep_applied_flags_when_info_changes(self):
         viewer, sources = self.viewer()
         options = viewer.group_options
         viewer.set_test_flags({sources[0].key: 1})
@@ -337,8 +449,10 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         options.controls.apply_button.click()
         self.assertEqual(viewer.test_flags, {sources[0].key: 1, sources[1].key: -1})
         viewer.set_test_flags({sources[0].key: -1})
-        self.assertEqual(model.data(model.index(0, 4)), '-1')
+        self.assertEqual(viewer.test_flags[sources[0].key], -1)
+        self.assertEqual(model.data(model.index(0, 4)), '1')
         viewer.undo_action.trigger()
+        self.assertEqual(viewer.test_flags[sources[0].key], 1)
         self.assertEqual(model.data(model.index(0, 4)), '1')
 
     def test_highlight_survives_selection_clear_and_restore_without_curve_rebuild(self):

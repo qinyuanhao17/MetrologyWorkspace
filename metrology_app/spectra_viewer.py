@@ -246,6 +246,7 @@ class SpectraViewerWindow(QMainWindow):
         self.edit_history = QUndoStack(self)
         self.info_deleted_columns = [set(), set(), set()]
         self.info_included_columns = set()
+        self._imported_info = {}
         self.info_columns_configured = False
         self.spec_save_type = "embedded"
         self._unavailable_paths = {}
@@ -651,6 +652,7 @@ class SpectraViewerWindow(QMainWindow):
         self.tree.itemCollapsed.connect(lambda item: self._remember_expansion(item, False))
         layout.addWidget(self.tree, 1)
         self.tree_summary = QLabel("No spectra loaded", objectName="hint")
+        self.tree_summary.setWordWrap(True)
         layout.addWidget(self.tree_summary)
         return panel
 
@@ -741,7 +743,8 @@ class SpectraViewerWindow(QMainWindow):
             "mueller": self.mueller_panel,
         }
         from .plotting.selection import DataPointEdits
-        self._chart_edits = DataPointEdits(self._change_chart_checks, self._set_chart_flags)
+        self._chart_edits = DataPointEdits(self._change_chart_checks, self._set_chart_flags,
+                                          flag_values=lambda: self.test_flag_values)
         for plot_widget in self.all_plot_panels.values():
             plot_widget.data_point_edits = self._chart_edits
             if isinstance(plot_widget, SpectrumPlotPanel):
@@ -884,6 +887,7 @@ class SpectraViewerWindow(QMainWindow):
         imported = tuple(str(Path(folder).resolve()) for folder in folders)
         if replace:
             self.edit_history.clear()
+            self._imported_info = {}
             self._import_folders = tuple(dict.fromkeys(imported))
             self._folder_path = None
             self._folder_level = 0
@@ -940,8 +944,10 @@ class SpectraViewerWindow(QMainWindow):
         else:
             text = f"{len(self._checked_keys)} spectra selected."
         self.plot_placeholder.setText(text)
+        checked = len(self._checked_keys)
+        hidden = len(spectra) - checked if self._data_selection_view.get("hide_excluded") else 0
         self.tree_summary.setText(
-            f"{len(spectra)} spectra · {self.catalog.channel_count} channels"
+            f"{len(spectra)} spectra · {self.catalog.channel_count} channels · {checked} checked · {hidden} hidden"
             + self._issue_summary(self.catalog.issues)
         )
 
@@ -1232,10 +1238,15 @@ class SpectraViewerWindow(QMainWindow):
         self.group_options.mark_menu(menu)
         flags = menu.addMenu("Set Test Flag")
         flags.setEnabled(bool(self._selected_keys))
+        def set_selected_flag(value):
+            if tree_context:
+                self.set_test_flags({key: value for key in self._selected_keys})
+            else:
+                self._set_chart_flags(self._selected_keys, value)
+
         for value in self.test_flag_values:
             flags.addAction("0 (Fallback)" if value == 0 else str(value),
-                            lambda _=False, value=value: self.set_test_flags(
-                                {key: value for key in self._selected_keys}))
+                            lambda _=False, value=value: set_selected_flag(value))
         unselected = {s.key for s in self.catalog.spectra
                       if (wafer is None or (s.identity.wafer,s.identity.lot,s.identity.pad) == wafer)
                       and (wafer is None or s.has_map_point)
@@ -1414,16 +1425,54 @@ class SpectraViewerWindow(QMainWindow):
             columns = set(columns) | self.info_included_columns
         return build_spectra_info(raw, reference, sources, checked_keys=self._checked_keys,
                                   visible_keys=self._checked_keys, verify_timestamp=self.verify_spectra_time_action.isChecked(),
-                                  flags=self.test_flags, reference_columns=columns)
+                                  flags=self.test_flags, reference_columns=columns, imported=self._imported_info)
+
+    def load_spectra_info(self, path, *, parent=None):
+        from .group_settings_ui import confirm_partial_import
+        from .spectra_info import load_spectra_info_csv
+
+        report = self.spectra_info()
+        data, ignored = load_spectra_info_csv(path, report)
+        if not confirm_partial_import(parent or self, len(data), len(report.spectrum_keys),
+                                      "checked spectra", ignored=ignored):
+            return None
+        has_flags = "Test Flag" in data
+        flags = data.pop("Test Flag").to_dict() if has_flags else {}
+        old_flags = {key: self.test_flags.get(key, 0) for key in flags}
+        previous = self._imported_info
+        updated = previous.copy()
+        for name, values in data.items():
+            updated[name] = {**previous.get(name, {}), **values.to_dict()}
+        hidden = self.info_deleted_columns
+        visible = [names.difference(data.columns) if tab < 2 else names
+                   for tab, names in enumerate(hidden)]
+
+        def apply(columns, changes, deleted):
+            self._imported_info = columns
+            self.info_deleted_columns = deleted
+            if changes:
+                self._apply_test_flags(changes)
+            self._info_refresh_timer.stop()
+            self._refresh_spectra_info()
+
+        if flags or len(data.columns):
+            self.record_edit("Load Spectra Info", lambda: apply(previous, old_flags, hidden),
+                             lambda: apply(updated, flags, visible))
+        return len(data), has_flags
 
     def spectra_group_rows(self):
         from .spectra_info import group_rows_in_raw_order
 
-        if self._spectra_info_source is None:
-            return None
-        raw, _reference = self._spectra_info_source()
-        return group_rows_in_raw_order(raw, self.catalog.spectra,
-                                       verify_timestamp=self.verify_spectra_time_action.isChecked())
+        spectra = self.catalog.spectra
+        rows = None
+        if self._spectra_info_source is not None:
+            raw, _reference = self._spectra_info_source()
+            rows = group_rows_in_raw_order(raw, spectra, verify_timestamp=self.verify_spectra_time_action.isChecked())
+        if rows is None:
+            rows = range(len(spectra))
+        if self._data_selection_view.get("hide_excluded"):
+            return tuple(i for i in rows if spectra[i].key in self._checked_keys)
+        return tuple(rows)
 
     def open_spectra_info(self):
         from .spectra_info_ui import SpectraInfoWindow
@@ -1522,7 +1571,7 @@ class SpectraViewerWindow(QMainWindow):
             self._sync_map()
             self.stateChanged.emit()
 
-    def _apply_test_flags(self, updates):
+    def _apply_test_flags(self, updates, *, from_chart=False):
         valid = {source.key for source in self.catalog.spectra}
         for key, value in updates.items():
             if key in valid:
@@ -1532,14 +1581,13 @@ class SpectraViewerWindow(QMainWindow):
                     self.test_flags[key] = value
                 else:
                     self.test_flags.pop(key, None)
-        self.group_options.flags_changed()
+        self.group_options.flags_changed(chart_keys=updates if from_chart else ())
 
     def open_test_flags(self):
         from .spectra_info_ui import TestFlagDialog
         dialog = TestFlagDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.test_flag_values = dialog.flag_values()
-            self.test_flag_grouping = dialog.group_fields()
             self.set_test_flags(dialog.assignments)
         dialog.deleteLater()
 
@@ -1680,12 +1728,8 @@ class SpectraViewerWindow(QMainWindow):
             self.set_spectrum_checks({key: checked for key in changed})
         return changed
 
-    def _set_chart_flags(self, keys):
-        from .plotting.selection import ask_test_flag
-
-        value = ask_test_flag(self)
-        if value is not None:
-            self.set_test_flags({key: int(value or 0) for key in keys})
+    def _set_chart_flags(self, keys, value):
+        self.group_options.apply_test_flags({key: int(value or 0) for key in keys}, from_chart=True)
 
     def set_spectrum_checks(self, updates):
         valid = {s.key for s in self.catalog.spectra}
@@ -2694,7 +2738,8 @@ class SpectraViewerWindow(QMainWindow):
         self.map_window.check_selected_requested.connect(self.check_selected_spectra)
         self.map_window.uncheck_selected_requested.connect(self.uncheck_selected_spectra)
         self.map_window.checks_changed.connect(self.set_spectrum_checks)
-        self.map_window.test_flags_changed.connect(self.set_test_flags)
+        self.map_window.test_flags_changed.connect(
+            lambda updates: self.group_options.apply_test_flags(updates, from_chart=True))
         self.map_window.destroyed.connect(self._map_window_destroyed)
         self._sync_map()
         self.map_window.show_selection()

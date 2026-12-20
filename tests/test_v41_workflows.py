@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
-from PyQt6.QtCore import QPointF, QTimer, Qt
+from PyQt6.QtCore import QPoint, QPointF, QTimer, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QCheckBox, QLineEdit, QPushButton
 
@@ -59,6 +59,109 @@ class V41Workflows(unittest.TestCase):
         QTimer.singleShot(0, choose)
         window.data_selection_action.trigger()
         self.assertEqual(errors, [])
+
+    def test_paste_testflag_column_from_one_cell_follows_visible_rows(self):
+        window = self.match()
+        table = window.order_view
+        model = table.model()
+        model.set_column_filter(3, {"1", "3"})
+        table.setCurrentIndex(model.index(1, 4))
+        APP.clipboard().setText("1\r\n-1\r\n1\r\n")
+        with patch("metrology_app.group_settings_ui.QMessageBox.warning") as warning:
+            QTest.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+            warning.assert_not_called()
+        APP.processEvents()
+        self.assertEqual([(i.row(), i.column()) for i in table.selectedIndexes()],
+                         [(1, 4), (2, 4), (3, 4)])
+        model.clear_filters()
+        self.assertEqual([model.index(i, 4).data() for i in range(6)],
+                         ["0", "0", "1", "-1", "0", "1"])
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        for key, modifiers in ((Qt.Key.Key_Y, ctrl), (Qt.Key.Key_Z, ctrl | Qt.KeyboardModifier.ShiftModifier)):
+            QTest.keyClick(table, Qt.Key.Key_Z, ctrl)
+            self.assertEqual([model.index(i, 4).data() for i in range(6)], ["0"] * 6)
+            QTest.keyClick(table, key, modifiers)
+            self.assertEqual([model.index(i, 4).data() for i in range(6)], ["0", "0", "1", "-1", "0", "1"])
+
+    def test_paste_highlights_only_remaining_visible_testflags(self):
+        table = self.match().order_view
+        model = table.model()
+        model.set_column_filter(4, {"0"})
+        table.setCurrentIndex(model.index(1, 4))
+        APP.clipboard().setText("1\n0\n1")
+        QTest.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        APP.processEvents()
+        self.assertEqual([(model.source_row(i.row()), i.column()) for i in table.selectedIndexes()],
+                         [(2, 4)])
+
+    def test_testflag_full_column_round_trip_in_open_dialog(self):
+        window = self.match()
+        window.open_group_settings()
+        table = window.order_view
+        table.setFocus()
+        APP.processEvents()
+        model = table.model()
+        table.setCurrentIndex(model.index(0, 4))
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        QTest.keyClick(table, Qt.Key.Key_1)
+        header = table.horizontalHeader()
+        QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton,
+                         pos=QPoint(header.sectionViewportPosition(4) + 12, header.height() // 2))
+        QTest.keyClick(table, Qt.Key.Key_C, ctrl)
+        self.assertEqual(APP.clipboard().text().splitlines(), ["TestFlag", "1", "0", "0", "0", "0", "0"])
+        QTest.keyClick(table, Qt.Key.Key_Delete)
+        self.assertEqual(model.index(0, 4).data(), "0")
+        table.setCurrentIndex(model.index(0, 4))
+        QTest.keyClick(table, Qt.Key.Key_V, ctrl)
+        self.assertEqual(model.index(0, 4).data(), "1")
+        APP.processEvents()
+        self.assertEqual(len(table.selectedIndexes()), 6)
+        QTest.keyClick(table, Qt.Key.Key_C, ctrl)
+        self.assertEqual(APP.clipboard().text().splitlines(), ["1", "0", "0", "0", "0", "0"])
+        QTest.keyClick(table, Qt.Key.Key_Z, ctrl)
+        self.assertEqual(model.index(0, 4).data(), "0")
+
+    def test_testflag_copy_excludes_unselected_rows_and_header(self):
+        table = self.match().order_view
+        model = table.model()
+        table.setCurrentIndex(model.index(0, 4))
+        selection = table.selectionModel()
+        selection.select(model.index(5, 4), selection.SelectionFlag.Select)
+        QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(APP.clipboard().text().splitlines(), ["0", "0"])
+        table.setCurrentIndex(model.index(0, 4))
+        for _ in range(5):
+            QTest.keyClick(table, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
+        QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(APP.clipboard().text().splitlines(), ["0"] * 6)
+
+    def test_testflag_cut_copy_clear_and_undo(self):
+        table = self.match().order_view
+        model = table.model()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        table.setCurrentIndex(model.index(1, 4))
+        QTest.keyClick(table, Qt.Key.Key_1)
+        QTest.keyClick(table, Qt.Key.Key_C, ctrl)
+        self.assertEqual(APP.clipboard().text().strip(), "1")
+        APP.clipboard().clear()
+        for key in (Qt.Key.Key_X, Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            table.setCurrentIndex(model.index(1, 4))
+            QTest.keyClick(table, key, ctrl if key == Qt.Key.Key_X else Qt.KeyboardModifier.NoModifier)
+            self.assertEqual(model.index(1, 4).data(), "0")
+            self.assertEqual(APP.clipboard().text().strip(), "1")
+            QTest.keyClick(table, Qt.Key.Key_Z, ctrl)
+            self.assertEqual(model.index(1, 4).data(), "1")
+
+    def test_paste_testflag_rejects_invalid_columns_without_partial_edits(self):
+        table = self.match().order_view
+        model = table.model()
+        table.setCurrentIndex(model.index(4, 4))
+        for text in ("1\n0\n1", "1\t0", "1\n\n", "1\ninvalid", "1\n99"):
+            with self.subTest(text=text), patch("metrology_app.group_settings_ui.QMessageBox.warning") as warning:
+                APP.clipboard().setText(text)
+                QTest.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+                warning.assert_called_once()
+                self.assertEqual([model.index(i, 4).data() for i in range(6)], ["0"] * 6)
 
     def test_hidden_participation_is_reversible_and_edits_only_visible_source_rows(self):
         window = self.match()

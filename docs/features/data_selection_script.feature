@@ -3,6 +3,14 @@ Feature: Share source participation between analysis windows
 
   Rule: Data selection offers TestFlag and undoable participation changes
 
+    # Automation: SelectionScriptTests.test_data_selection_shows_raw_keys_then_reference_then_other_raw_columns
+    Scenario: Identify the wafer and die before comparing measurements
+      When the engineer opens Data selection
+      Then Use is followed by the available Raw Data Wafer ID, Lot ID, PAD Name, Die Seq, Field X and Field Y
+      And Reference columns precede remaining Raw Data columns with Order columns last
+      And there is no Source row column
+      And clearing a sort restores the original row order
+
     # Automation: SelectionScriptTests.test_spectra_data_selection_can_filter_by_the_assigned_test_flag
     Scenario: Filter Spectra Viewer participation by TestFlag
       Given spectra have assigned TestFlag values
@@ -47,7 +55,7 @@ Feature: Share source participation between analysis windows
 
     # Automation: SelectionScriptTests.test_selection_script_buttons_undo_and_redo_whole_clipboard_paste
     Scenario: Undo and redo editing a Selection Script
-      Given the engineer has opened Selection Script
+      Given Selection Script is visible to the left of the Data selection table
       When the engineer pastes a different recipe and clicks Undo
       Then the editor restores the previous script in one step
       When the engineer clicks Redo
@@ -56,15 +64,21 @@ Feature: Share source participation between analysis windows
     # Automation: SelectionScriptTests.test_selection_script_can_restore_an_applied_version
     Scenario: Load a previously applied Selection Script
       Given a script changed participation and the filter view in the current Data selection dialog
-      When the engineer reopens Selection Script and clicks Undo
+      When the engineer clicks Undo in the Selection Script panel
       Then the previous recipe is shown and the current selection stays in effect
       When the engineer clicks Apply Script
       Then the previous participation and filter view are restored
       And Redo can load the later recipe for another Apply Script
 
+    # Automation: SelectionScriptTests.test_selection_script_confirms_short_and_long_imports_without_resetting_unmatched_checks
+    Scenario: Confirm partial Selection Script coverage before changing the draft
+      When a pasted script has extra records or does not cover every current row
+      Then the engineer can cancel without changing the table or the pasted script
+      And continuing keeps unmatched checkbox states and applies the imported view settings
+
     Scenario: Refuse an incompatible script without losing the current selection
       Given a window already has a selection
-      When an imported script uses an unavailable column or source record
+      When an imported script has no matching records or lacks necessary filter values
       Or it has an unsupported version or invalid checkbox values
       Then an explanation is displayed
       And the current selection remains unchanged

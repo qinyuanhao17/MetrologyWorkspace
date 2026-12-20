@@ -8,7 +8,7 @@ from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, Qt, Q
 from PyQt6.QtGui import QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
-    QApplication, QLabel, QLineEdit, QMenu, QPushButton, QTableView, QToolButton,
+    QLabel, QLineEdit, QMenu, QPushButton, QTableView, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -16,20 +16,42 @@ from .match_groups import missing_excluded_records, participation_ids, participa
 from .match_group_ui import ColumnFilterDialog
 from .table_clipboard import attach_copy_feedback
 from .table_selection import RangeSelectionTableView
-from .widgets import ScriptEditor, selection_history_button
+from .appearance import fit_window_to_screen
+from .widgets import ScriptPanel, TableToolbar, selection_history_button
 from .selection_script import context_frame, export_script, import_script, selection_view
 
 
 _PARTICIPATION_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 _USE_FLAGS = _PARTICIPATION_FLAGS | Qt.ItemFlag.ItemIsUserCheckable
 
+_RAW_KEYS = (
+    ("waferid", "wafer", "waferno"),
+    ("lotid", "lot", "lotno"),
+    ("padname", "pad"),
+    ("dieseq", "diesequence", "dieid", "die"),
+    ("fieldx", "colx", "refdiecol", "relativecolumn", "diecol", "chipx"),
+    ("fieldy", "rowy", "refdierow", "relativerow", "dierow", "chipy"),
+)
+
+
+def _selection_column_order(column):
+    source, separator, field = str(column).partition(" / ")
+    if not separator or source == "Raw Data":
+        name = normalized(field if separator else column)
+        for position, aliases in enumerate(_RAW_KEYS):
+            if name in aliases:
+                return 0, position
+        return 2, 0
+    return (1, 0) if source == "Reference" else (3, 0)
+
 
 def _selection_display(frame, state):
     shown = context_frame(frame, state)
-    if any(normalized(str(name).rsplit(" / ", 1)[-1]) in ("testflag", "testflags")
-           for name in shown.columns):
-        return shown
-    return shown.assign(**{"Order / TestFlag": ""})
+    if not any(normalized(str(name).rsplit(" / ", 1)[-1]) in ("testflag", "testflags")
+               for name in shown.columns):
+        shown = shown.assign(**{"Order / TestFlag": ""})
+    positions = sorted(range(len(shown.columns)), key=lambda i: _selection_column_order(shown.columns[i]))
+    return shown.iloc[:, positions]
 
 
 class _ParticipationEdit(QUndoCommand):
@@ -66,9 +88,9 @@ class ParticipationModel(QAbstractTableModel):
         self.locked_unchecked = frozenset(locked_unchecked)
         self.checked = set(checked)
         self.history = QUndoStack(self)
-        self.headers = ["Use", "Source row"] + list(frame.columns)
+        self.headers = ["Use"] + list(frame.columns)
         self.rows = list(range(len(frame)))
-        self.sort_column, self.sort_order = 1, Qt.SortOrder.AscendingOrder
+        self.sort_column, self.sort_order = -1, Qt.SortOrder.AscendingOrder
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -79,6 +101,8 @@ class ParticipationModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole:
             return self.headers[section] if orientation == Qt.Orientation.Horizontal else section + 1
+        if role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Horizontal:
+            return self.headers[section]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
@@ -91,9 +115,7 @@ class ParticipationModel(QAbstractTableModel):
                 if role == Qt.ItemDataRole.ToolTipRole and self.ids[row] in self.locked_unchecked:
                     return "Excluded by the Wafers panel. Enable the wafer to restore its point choices."
                 return "Participates" if role == Qt.ItemDataRole.ToolTipRole and self.ids[row] in self.checked else ""
-            if column == 1:
-                return str(row + 1)
-            value = self.frame.iat[row, column - 2]
+            value = self.frame.iat[row, column - 1]
             return "" if pd.isna(value) else str(value)
 
     def flags(self, index):
@@ -145,12 +167,13 @@ class ParticipationModel(QAbstractTableModel):
         self.endResetModel()
 
     def _sort(self):
+        if self.sort_column == -1:
+            self.rows.sort()
+            return
         if self.sort_column == 0:
             values = pd.Series([key in self.checked for key in self.ids])
-        elif self.sort_column == 1:
-            values = pd.Series(range(len(self.frame)))
         else:
-            values = self.frame.iloc[:, self.sort_column - 2].fillna("").astype(str)
+            values = self.frame.iloc[:, self.sort_column - 1].fillna("").astype(str)
             numeric = pd.to_numeric(values, errors="coerce")
             if numeric.notna().sum() == values.str.strip().ne("").sum():
                 values = numeric
@@ -194,6 +217,16 @@ class ParticipationView(RangeSelectionTableView):
         super().keyPressEvent(event)
 
 
+class _SelectionSearch(QLineEdit):
+    def sizeHint(self):
+        # Let TableToolbar wrap before the search prompt is clipped, without
+        # forcing a wider dialog when the toolbar is already stacked.
+        size = super().sizeHint()
+        prompt = self.fontMetrics().horizontalAdvance(self.placeholderText())
+        size.setWidth(max(size.width(), prompt + 12))
+        return size
+
+
 class SelectionDialog(QDialog):
     """Shared row/column selection body over one displayed table."""
     selectionChanged = pyqtSignal()
@@ -205,7 +238,7 @@ class SelectionDialog(QDialog):
                  locked_unchecked=()):
         super().__init__(parent, objectName=object_name)
         self.setWindowTitle(title)
-        self.resize(1100, 650)
+        fit_window_to_screen(self, (1360, 700))
         self._base_frame = frame
         self._selection_context = deepcopy(context or [])
         frame = _selection_display(frame, {"filters": groups or [], "context": self._selection_context})
@@ -217,7 +250,11 @@ class SelectionDialog(QDialog):
         self.filter_bool_combos = []
         self.filter_group_combos = []
         layout = QVBoxLayout(self)
-        conditions = QHBoxLayout()
+        layout.setSpacing(10)
+        toolbar = TableToolbar()
+        layout.addWidget(toolbar)
+        conditions = toolbar.primary
+        tools = toolbar.secondary
         # Boolean matrix: a row combines its own conditions first, then the
         # rows are combined by the connectors between them.
         self.filter_menu = QMenu(self)
@@ -228,36 +265,19 @@ class SelectionDialog(QDialog):
                 QTimer.singleShot(0, lambda: self.add_row(name))
             )
         self.add_row_button = QToolButton(objectName="addFilterRow")
-        self.add_row_button.setText("Add row")
+        self.add_row_button.setText("Add filter row")
         self.add_row_button.setMinimumWidth(96)
         self.add_row_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.add_row_button.setMenu(self.filter_menu)
         conditions.addWidget(self.add_row_button)
         clear = QPushButton("Clear filters")
         conditions.addWidget(clear)
-        history = self.model.history
-        for name, operation, enabled in (
-            ("undo", history.undo, history.canUndoChanged),
-            ("redo", history.redo, history.canRedoChanged),
-        ):
-            button = selection_history_button(name == "redo", f"{name.title()} selection")
-            button.setEnabled(False)
-            button.clicked.connect(operation)
-            enabled.connect(button.setEnabled)
-            setattr(self, f"{name}_button", button)
-            conditions.addWidget(button)
-        conditions.addStretch(1)
-        self.script_dialog = None
-        self.selection_script_button = QPushButton("Selection Script…", objectName="selectionScript")
-        self.selection_script_button.clicked.connect(self.open_selection_script)
-        conditions.addWidget(self.selection_script_button)
-        layout.addLayout(conditions)
         self.filter_rows = QVBoxLayout()
         self.filter_rows.setContentsMargins(0, 0, 0, 0)
         self.filter_rows.setSpacing(4)
         layout.addLayout(self.filter_rows)
-        tools = QHBoxLayout()
-        self.search = QLineEdit(objectName="dataSelectionSearch")
+        self.search = _SelectionSearch(objectName="dataSelectionSearch")
+        self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("Find across Order, Reference and Raw Data…")
         self.search.setText(search)
         self.show_rows = QComboBox(objectName="dataSelectionShow")
@@ -271,13 +291,25 @@ class SelectionDialog(QDialog):
             "Checked rows / Unchecked rows show current "
             "participation across the source data. Search refines every view; "
             "Check Visible / Uncheck Visible act on exactly the displayed rows.")
-        tools.addWidget(self.search, 1)
+        conditions.addSpacing(6)
+        conditions.addWidget(self.search, 1)
         tools.addWidget(self.show_rows)
         for title, checked_value in (("Check Visible", True), ("Uncheck Visible", False)):
             button = QPushButton(title)
             button.clicked.connect(lambda _=False, value=checked_value: self.check_visible(value))
             tools.addWidget(button)
-        layout.addLayout(tools)
+        tools.addSpacing(6)
+        history = self.model.history
+        for name, operation, enabled in (
+            ("undo", history.undo, history.canUndoChanged),
+            ("redo", history.redo, history.canRedoChanged),
+        ):
+            button = selection_history_button(name == "redo", f"{name.title()} selection")
+            button.setEnabled(False)
+            button.clicked.connect(operation)
+            enabled.connect(button.setEnabled)
+            setattr(self, f"{name}_button", button)
+            tools.addWidget(button)
         self.table = ParticipationView()
         self.table.setModel(self.model)
         attach_copy_feedback(self.table)
@@ -286,26 +318,30 @@ class SelectionDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.horizontalHeader().setSortIndicatorClearable(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.table.setSortingEnabled(True)
-        self.table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
-        self.table.setColumnWidth(0, 56)
-        self.table.setColumnWidth(1, 86)
-        for i in range(2, self.model.columnCount()):
-            self.table.setColumnWidth(i, 160)
-        layout.addWidget(self.table, 1)
-        self.status = QLabel(objectName="hint")
-        layout.addWidget(self.status)
+        self._size_columns()
+        self.script_panel = ScriptPanel("Selection Script", self.selection_script, self.apply_selection_script)
+        layout.addWidget(self.script_panel.beside(self.table), 1)
+        self.selectionChanged.connect(self.script_panel.refresh_script)
+        self.status = QLabel(objectName="tableSummary")
+        self.status.setWordWrap(True)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        apply = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        apply = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.ApplyRole)
         apply.setObjectName("primary")
-        buttons.accepted.connect(self.accept)
+        apply.clicked.connect(self.accept)
+        apply.setDefault(True)
+        for button in buttons.buttons():
+            button.setMinimumWidth(88)
         buttons.rejected.connect(self.reject)
         self.hide_excluded = QCheckBox("Hide excluded rows in tables", objectName="hideExcludedRows")
         self.hide_excluded.setChecked(hide_excluded)
         self.hide_excluded.setToolTip("Hide unchecked records in this window's tables. Source data is retained.")
         footer = QHBoxLayout()
+        footer.setSpacing(16)
+        footer.addWidget(self.status, 1)
         footer.addWidget(self.hide_excluded)
-        footer.addStretch(1)
         footer.addWidget(buttons)
         layout.addLayout(footer)
         clear.clicked.connect(self.clear_filters)
@@ -322,6 +358,13 @@ class SelectionDialog(QDialog):
         self._rebuild_filter_rows()
         self.refresh_rows()
 
+    def _size_columns(self):
+        self.table.setColumnWidth(0, 56)
+        metrics = self.table.horizontalHeader().fontMetrics()
+        for i, header in enumerate(self.model.headers[1:], 1):
+            minimum = 106 if _selection_column_order(header)[0] in (0, 3) else 148
+            self.table.setColumnWidth(i, min(260, max(minimum, metrics.horizontalAdvance(str(header)) + 30)))
+
     def view_state(self):
         view = {"filters": deepcopy(self.filter_groups),
                 "row_bools": [self._normalized_row_bools(i) for i in range(len(self.filter_groups))],
@@ -336,17 +379,22 @@ class SelectionDialog(QDialog):
         state = {"checked": [i for i, key in enumerate(self.model.ids) if key in self.model.checked], **self.view_state()}
         return export_script(self.model.frame, state)
 
-    def apply_selection_script(self, text, *, allow_partial=False):
-        state = import_script(self._base_frame, text, allow_partial=allow_partial,
+    def apply_selection_script(self, text, *, allow_partial=False, confirm_partial=None):
+        state = import_script(self._base_frame, text, allow_partial=allow_partial, confirm_partial=confirm_partial,
                               current_checked=[i for i, key in enumerate(self.model.ids) if key in self.model.checked])
         frame = _selection_display(self._base_frame, state)
         self._selection_context = deepcopy(state.get("context", []))
+        sort_name = self.model.headers[self.model.sort_column] if self.model.sort_column >= 0 else None
+        headers = ["Use"] + list(frame.columns)
+        changed_columns = headers != self.model.headers
         self.model.beginResetModel()
         self.model.frame = frame
-        self.model.headers = ["Use", "Source row"] + list(frame.columns)
-        if self.model.sort_column >= len(self.model.headers):
-            self.model.sort_column = 1
+        self.model.headers = headers
+        self.model.sort_column = headers.index(sort_name) if sort_name in headers else -1
         self.model.endResetModel()
+        if changed_columns:
+            self.table.horizontalHeader().setSortIndicator(self.model.sort_column, self.model.sort_order)
+            self._size_columns()
         self.filter_menu.clear()
         for column in frame.columns:
             action = self.filter_menu.addAction(column)
@@ -362,13 +410,6 @@ class SelectionDialog(QDialog):
         self._rebuild_filter_rows()
         self.refresh_rows()
         return state
-
-    def open_selection_script(self):
-        if self.script_dialog is None:
-            self.script_dialog = SelectionScriptDialog(self)
-        self.script_dialog.show()
-        self.script_dialog.refresh_script()
-        self.script_dialog.raise_()
 
     def update_status(self):
         text = (f"{len(self.model.frame):,} rows × {len(self.model.frame.columns)} columns · "
@@ -566,7 +607,7 @@ class SelectionDialog(QDialog):
                 chip_layout.setSpacing(6)
                 chip_layout.addWidget(QLabel(spec["column"], objectName="filterColumn"))
                 chip_layout.addWidget(
-                    QLabel(self._filter_detail(spec) or "(no condition)", objectName="hint"))
+                    QLabel(self._filter_detail(spec) or "(no condition)", objectName="tableSummary"))
                 edit = QPushButton("Edit", objectName="filterChipEdit")
                 edit.clicked.connect(
                     lambda _checked=False, target=row_index, spot=position:
@@ -686,67 +727,6 @@ class SelectionDialog(QDialog):
         found = self._condition_index(column)
         if found is not None:
             self._remove_condition(*found)
-
-class SelectionScriptDialog(QDialog):
-    """A live, copyable recipe; imports edit the surrounding selection draft."""
-    def __init__(self, selection):
-        super().__init__(selection, objectName="selectionScriptDialog")
-        self.selection = selection
-        self.setWindowTitle("Selection Script")
-        self.resize(760, 560)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Copy this selection to another window, or paste a script and apply it here."))
-        self.editor = ScriptEditor(objectName="selectionScriptText")
-        layout.addWidget(self.editor, 1)
-        self.message = QLabel(objectName="hint")
-        self.message.setWordWrap(True)
-        layout.addWidget(self.message)
-        buttons = QHBoxLayout()
-        self.copy_button = QPushButton("Copy Selection Script")
-        self.copy_button.clicked.connect(self.copy_script)
-        buttons.addWidget(self.copy_button)
-        self.paste_button = QPushButton("Paste from Clipboard")
-        self.paste_button.clicked.connect(self.editor.paste_script)
-        buttons.addWidget(self.paste_button)
-        self.undo_button, self.redo_button = self.editor.add_history_buttons(buttons)
-        buttons.addStretch(1)
-        self.apply_button = QPushButton("Apply Script", objectName="primary")
-        self.apply_button.clicked.connect(self.apply_script)
-        buttons.addWidget(self.apply_button)
-        close = QPushButton("Close")
-        close.clicked.connect(self.hide)
-        buttons.addWidget(close)
-        layout.addLayout(buttons)
-        selection.selectionChanged.connect(self.refresh_script)
-
-    def refresh_script(self):
-        if self.isVisible() and not self.editor.applying:
-            try:
-                text = self.selection.selection_script()
-            except ValueError as error:
-                self.editor.sync_script(None)
-                self.message.setText(str(error))
-                self.copy_button.setEnabled(False)
-                return False
-            self.editor.sync_script(text)
-            self.copy_button.setEnabled(True)
-            self.message.clear()
-            return True
-
-    def copy_script(self):
-        if not self.refresh_script():
-            return
-        QApplication.clipboard().setText(self.editor.toPlainText())
-        self.message.setText("Selection script copied.")
-
-    def apply_script(self):
-        try:
-            self.editor.apply_script(self.selection.selection_script, self.selection.apply_selection_script)
-        except ValueError as error:
-            self.message.setText(str(error))
-            return
-        self.accept()
-
 
 def selection_frame(plan):
     frames = [("Order", plan.order_frame), ("Reference", plan.reference), ("Raw Data", plan.raw)]

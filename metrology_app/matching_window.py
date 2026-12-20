@@ -80,7 +80,7 @@ from .excel_export import write_workbook
 from .trend import MAGNITUDE_RATIO_LIMIT, ZOOM_BAR_Y_AXIS, parse_unit
 from .diagnostics import get_logger
 from .matching import MATCH_TYPES, MAX_ROWS, PARAMETER_UNITS, MatchWorkbook, ParameterMapping, extrema_sample_indices
-from .match_groups import copy_group_state, group_state, row_ids, stage_rows_align, trim_match_raw_tail
+from .match_groups import copy_group_state, group_state, por_group_defaults, row_ids, stage_rows_align, trim_match_raw_tail
 from .match_wafer_statistics_page import MatchWaferStatisticsPage
 from .measurements import compare_match_row_order
 from .metadata_locks import is_metadata_column
@@ -931,7 +931,7 @@ class MatchingWindow(QMainWindow):
         self.reference_model = SheetModel()
         self.raw_model = SheetModel()
         self.final_raw_model = SheetModel()
-        self.group_controls = GroupControls(self, wafer_radius_order=True)
+        self.group_controls = GroupControls(self, wafer_radius_order=True, initial_state=por_group_defaults())
         self._group_proxies = {"reference": ProjectedSheetModel(self.reference_model, self),
                                "preview": ProjectedSheetModel(self.raw_model, self),
                                "final": ProjectedSheetModel(self.final_raw_model, self)}
@@ -1554,7 +1554,7 @@ class MatchingWindow(QMainWindow):
         from .group_settings_ui import GroupSettingsDialog
         self.group_settings_dialog = GroupSettingsDialog(
             self, self.group_controls, "Group settings — Match Workbook",
-            hint="Edit TestFlag here, or select rows and click Set Test Flag. Head, Mark and Group are calculated.",
+            hint=None,
             objectName="groupSettingsDialog")
         self.order_view = self.group_settings_dialog.table
         self.group_controls.attach_header(self.order_view, "order", column_offset=4)
@@ -1775,7 +1775,9 @@ class MatchingWindow(QMainWindow):
         self.document.refresh_identity()
 
     def _set_chart_flags(self, rows, value):
-        self._edit_test_flags(rows, self, value)
+        if value is not None and self.group_controls.apply_chart_flags(rows, value):
+            self._stage_sync_inputs = None
+            self._apply_wafer_participation()
 
     def test_flag_values(self):
         from .match_groups import DEFAULT_FLAGS, flag_order
@@ -2190,6 +2192,10 @@ class MatchingWindow(QMainWindow):
         self.expand_wafer_ids.toggled.connect(self._expand_sequence_plots)
         corner_layout.addWidget(self.expand_wafer_ids)
         self.wafer_width = WaferWidthSpinBox()
+        self.wafer_width.setToolTip(
+            "Auto fits the captions. On Wafer Mean / Sigma, enter extra spacing "
+            "beyond the minimum plot spacing. On Trend, extra width is added to the fitted captions."
+        )
         self.wafer_width.valueChanged.connect(self._resize_expanded_sequence_plots)
         corner_layout.addWidget(self.wafer_width)
         self.results_tabs.setCornerWidget(corner)
@@ -2230,6 +2236,7 @@ class MatchingWindow(QMainWindow):
         self._resize_expanded_sequence_plots()
 
     def _resize_expanded_sequence_plots(self, *_):
+        self.match_statistics_page.set_wafer_expansion(self.expand_wafer_ids.isChecked(), self.wafer_width.value())
         groups = [*self.plot_groups.values(), *self.group_plot_page.plot_groups.values()]
         groups += [detail for group in self.plot_groups.values() for detail in group.get("wafer_details", {}).values()]
         for group in groups:
@@ -7390,7 +7397,7 @@ class MatchingWindow(QMainWindow):
             self.reveal_wkb_action.setEnabled(False)
             snapshot = WorkspaceSnapshot("match_workbook", {
                 "reference": pd.DataFrame(), "raw": pd.DataFrame(),
-            }, {"match": {**settings, "draft": True}, "match_ui": {}})
+            }, {"match": {**settings, "draft": True, "grouping_state": por_group_defaults()}, "match_ui": {}})
             self.restore_workspace(snapshot)
             self.document.mark_clean()
             return snapshot

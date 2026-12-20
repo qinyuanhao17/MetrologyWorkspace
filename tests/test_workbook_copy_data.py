@@ -987,6 +987,17 @@ class WorkbookCopyDataTests(unittest.TestCase):
         self.assertEqual(child._group_plan.flags, ("1", "0", "0", "0"))
         self.assertTrue(child.manage_groups_action.isEnabled())
 
+        from PyQt6.QtWidgets import QDialogButtonBox
+        dialog = child.display_options.open_groups()
+        controls = child.display_options.controls
+        controls.set_test_flags([3], "9")
+        child._write_chart_flags({2}, "-1")
+        self.assertEqual(child._group_plan.flags, ("1", "0", "-1", "0"))
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
+        self.assertEqual(controls.flags_frame().TestFlag.tolist(), ["1", "0", "-1", "0"])
+        self.assertFalse(controls.pending)
+        self.assertEqual(parent.group_controls.flags_frame().TestFlag.tolist(), ["0"] * 4)
+
         child.copy_from_wkb_action.trigger()
         child.set_table(raw.copy(), "Manual Raw Data")
         child.set_reference_table(reference.copy())

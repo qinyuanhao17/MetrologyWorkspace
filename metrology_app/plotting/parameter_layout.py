@@ -203,14 +203,17 @@ class ParameterPlotArea(DockArea):
             plot.setMinimumWidth(width)
             dock.setMinimumWidth(max(120, width))
 
+        self.fit_dock_widths(enabled)
+        if not enabled and self._compact_sizes:
+            self._compact_restore_timer.start(0)
+
+    def fit_dock_widths(self, enabled):
         def minimum_width(node):
             if isinstance(node, Dock):
                 return node.minimumWidth()
             sizes = [minimum_width(node.widget(i)) for i in range(node.count())]
             return sum(sizes) + node.handleWidth() * (len(sizes) - 1) if node.type() == "horizontal" else max(sizes, default=0)
         self.setMinimumWidth(minimum_width(self.topContainer) if enabled else 0)
-        if not enabled and self._compact_sizes:
-            self._compact_restore_timer.start(0)
 
     def _restore_compact_sizes(self):
         # Only surviving splitters are restored. A plot deliberately moved

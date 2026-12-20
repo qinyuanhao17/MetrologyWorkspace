@@ -5,7 +5,7 @@ import pandas as pd
 from PyQt6.QtCore import QObject, QSignalBlocker
 from PyQt6.QtWidgets import QDialog, QMessageBox
 from .match_group_ui import CombinedGroupDialog, GroupControls
-from .match_groups import row_ids, participation_source_keys, copy_group_state
+from .match_groups import row_ids, participation_source_keys, copy_group_state, por_group_defaults
 from .group_settings_ui import GroupSettingsDialog
 
 
@@ -25,8 +25,7 @@ class CorrelationOptions(QObject):
         self.wafer_group_plan = None
         self.dialog = None
         self.controls = GroupControls(owner, wafer_radius_order=not self.is_wafer)
-        self.controls.restore({'mark_values':[{'id':n,'name':n} for n in ('POR','POR+','POR-')],
-                               'mark_enabled':False})
+        self.controls.restore(por_group_defaults())
         self.controls.hide()
         self.controls.apply_requested.connect(self.apply_groups)
         self.controls.changed.connect(owner.document.refresh_identity)
@@ -113,21 +112,20 @@ class CorrelationOptions(QObject):
     def set_source_test_flags(self, rows, value):
         """Keep an independent child's local Group settings on chart edits."""
         raw, reference = self.frames()
-        if self.has_workbook and not self.local_applied:
-            if self.workbook_context is not None:
+        if not self.local_applied or (self.has_workbook and self.follow_groups.isChecked()):
+            if self.follow_groups.isChecked() and self.workbook_context is not None:
                 self._load_local_groups(self.workbook_context)
             else:
                 self.local_applied = True
                 self.local_identities = list(row_ids(raw))
             with QSignalBlocker(self.follow_groups):
                 self.follow_groups.setChecked(False)
+            self.controls.setEnabled(True)
             self.settings_action.setEnabled(True)
             self._follow_user_choice = True
             self._follow_disabled_without_data = False
         self.controls.set_sources(reference, raw)
-        self.controls.set_test_flags(rows, value)
-        self.controls.accept_changes()
-        if self.local_applied:
+        if self.controls.apply_chart_flags(rows, value):
             self._context_cache = None
             self.refresh()
 
@@ -373,8 +371,8 @@ class CorrelationOptions(QObject):
         self.local_identities = deepcopy(saved.get('local_identities'))
         if not self.follow_labels.isEnabled():
             self.workbook_labels = dict(saved.get('workbook_labels',{'pad':True,'lot':True}))
-        self.controls.restore(saved.get('grouping') or {'mark_values':[{'id':n,'name':n} for n in ('POR','POR+','POR-')],
-                              'mark_enabled':False},pd.DataFrame({'TestFlag':saved.get('flags',[])}))
+        self.controls.restore(saved.get('grouping') or por_group_defaults(),
+                              pd.DataFrame({'TestFlag':saved.get('flags',[])}))
         self._context_cache = None
         self.settings_action.setEnabled(not (self.has_workbook and self.follow_groups.isChecked()))
         self.apply_labels()

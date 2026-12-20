@@ -68,6 +68,8 @@ class MatchWaferStatisticsPage(QWidget):
         self.raw_legend = ""
         self.plot_type = self.DEFAULT_PLOT_TYPE
         self.zoom_bar_y_axis = False
+        self._expanded = False
+        self._extra_width = 0
         self._dirty = True
         self._render_timer = QTimer(self, interval=0, singleShot=True)
         self._render_timer.timeout.connect(self.render)
@@ -118,6 +120,29 @@ class MatchWaferStatisticsPage(QWidget):
             self._dirty = True
             if self.isVisible():
                 self._render_timer.start()
+
+    def set_wafer_expansion(self, enabled, extra_width):
+        self._expanded = enabled
+        self._extra_width = extra_width
+        for area in self.parameter_areas.values():
+            self._fit_wafer_width(area)
+
+    def _fit_wafer_width(self, area):
+        width = 120
+        if self._expanded:
+            # Statistics use one equally spaced position per span. Keep paired
+            # bars clear even when a single Group caption covers many wafers.
+            pitch = 2 * self.BAR_STEP_PIXELS if self.plot_type == "bar" else 32
+            # Only Auto reserves room for every caption. With manual spacing
+            # the linked axis fits labels to the available plot width.
+            if self._extra_width:
+                pitch += self._extra_width
+            else:
+                pitch = max(pitch, self._caption_pitch)
+            width = max(360, round(160 + (self._span_count + .2) * pitch))
+        for dock in area.docks.values():
+            dock.setMinimumWidth(width)
+        area.fit_dock_widths(self._expanded)
 
     def set_plot_type(self, plot_type):
         if plot_type not in self.PLOT_TYPES:
@@ -174,6 +199,11 @@ class MatchWaferStatisticsPage(QWidget):
         outer.setSpacing(10)
         stats = self._series_statistics(spans)
         caption_spans = self._caption_spans(spans)
+        self._span_count = len(spans)
+        metrics = QFontMetricsF(self.font())
+        self._caption_pitch = max(
+            ((metrics.horizontalAdvance(line) + 12) / (end - start)
+             for start, end, label in caption_spans for line in label.splitlines()), default=0)
         for parameter in self.rendered_parameters:
             row = self._statistics_for_parameter(parameter, stats)
             plots = {}
@@ -212,6 +242,7 @@ class MatchWaferStatisticsPage(QWidget):
             )
             if parameter in self.layouts:
                 area.restoreState(self.layouts[parameter])
+            self._fit_wafer_width(area)
             area.layoutChanged.connect(
                 lambda name=parameter, target=area:
                 self._layout_changed(name, target)
@@ -237,6 +268,7 @@ class MatchWaferStatisticsPage(QWidget):
         self.stack.setCurrentWidget(self.scroll)
 
     def _layout_changed(self, parameter, area):
+        self._fit_wafer_width(area)
         state = area.saveState()
         self.layouts[parameter] = state
         card = self.parameter_cards.get(parameter)

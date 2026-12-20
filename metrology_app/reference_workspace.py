@@ -57,11 +57,13 @@ def snapshot(window):
             continue
         orders = ((page.ref_wafers.keys(), page.raw_wafers.keys()) if dataset is page._dataset else dataset.orders)
         entry.update(links=[[list(ref), list(raw)] for ref, raw in dataset.links.items()],
+                     suspended_links=[[list(ref), list(raw)] for ref, raw in dataset.suspended_links.items()],
                      orders=[[None if key is None else list(key) for key in order] for order in orders],
                      plotted=bool(dataset.results), data_selection=dataset.data_selection)
         for name, sheet in (("ref", dataset.ref), ("raw", dataset.raw)):
             frames[f"{name}.{index}"] = sheet.frame()
             entry[name] = {"vendor": sheet.vendor, "rows": list(sheet.source_rows),
+                           "deleted_wafers": [list(key) for key in sorted(sheet.deleted_wafers)],
                            "columns": asdict(sheet.columns()),
                            "coordinate_pair": sheet.coordinate_pair.currentData()}
     report = None
@@ -107,6 +109,8 @@ def _read_sheet(snapshot, entry, name, index):
         raise ValueError("Invalid source row order in Reference workspace.")
     if columns.unit not in ("", "mm", "µm", "nm"):
         raise ValueError("Invalid coordinate unit in Reference workspace.")
+    if None in _keys(state.get("deleted_wafers", [])):
+        raise ValueError("Invalid deleted wafer in Reference workspace.")
     return frame, state, columns
 
 
@@ -213,6 +217,10 @@ def prepare(snapshot):
         if (None in links or None in links.values() or len(links) != len(entry["links"])
                 or len(set(links.values())) != len(links)):
             raise ValueError("The saved wafer links must be one-to-one.")
+        suspended = entry.get("suspended_links", [])
+        suspended_links = dict(zip(_keys([pair[0] for pair in suspended]), _keys([pair[1] for pair in suspended])))
+        if None in suspended_links or None in suspended_links.values():
+            raise ValueError("Invalid deleted wafer link in Reference workspace.")
         orders = tuple(_keys(order) for order in entry["orders"])
         results = []
         if entry["plotted"]:
@@ -221,7 +229,7 @@ def prepare(snapshot):
             if not results:
                 raise ValueError("Saved XY Bias results could not be recovered.")
         data_selection = group_state({'data_selection': entry.get('data_selection')})['data_selection']
-        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, orders, results, data_selection))
+        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, suspended_links, orders, results, data_selection))
     if active not in entries or entries[active][2] is None:
         raise ValueError("Reference workspace has no active data sheet.")
     return ui, sources, checked, parent, report, entries, active
@@ -230,6 +238,7 @@ def prepare(snapshot):
 def _restore_sheet(sheet, frame, state):
     with QSignalBlocker(sheet):
         sheet.set_frame(frame, state["vendor"])
+        sheet.deleted_wafers = set(_keys(state.get("deleted_wafers", [])))
         sheet.source_rows = state["rows"].copy()
         with QSignalBlocker(sheet.coordinate_pair):
             sheet.coordinate_pair.setCurrentIndex(sheet.coordinate_pair.findData(state["coordinate_pair"]))
@@ -270,10 +279,11 @@ def install(window, prepared):
             if ref is not None:
                 page._saved_output_frames[path] = ref
             continue
-        ref_state, raw, raw_state, links, orders, results, data_selection = state
+        ref_state, raw, raw_state, links, suspended_links, orders, results, data_selection = state
         dataset = page._new_dataset()
         dataset.path, dataset.links, dataset.orders, dataset.results = path, links, orders, results
         dataset.data_selection = data_selection
+        dataset.suspended_links = suspended_links
         _restore_sheet(dataset.ref, ref, ref_state)
         _restore_sheet(dataset.raw, raw, raw_state)
         if path is not None:

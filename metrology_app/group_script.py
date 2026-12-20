@@ -5,7 +5,7 @@ import json
 import pandas as pd
 
 from .match_groups import GroupPlan, flag_value, group_state, normalized, row_ids
-from .selection_script import canonical_die
+from .selection_script import canonical_die, confirm_script_coverage
 
 FIELDS = ('waferid', 'lotid', 'padname', 'dieseq')
 OPTIONS = ('enabled', 'mark_enabled', 'head_names', 'mark_values', 'combined_groups',
@@ -44,7 +44,7 @@ def export_group_script(raw, flags, state):
                        'records':list(records.values())}, ensure_ascii=False, indent=2)
 
 
-def import_group_script(text, raw, current):
+def import_group_script(text, raw, current, *, current_flags=None, confirm_partial=None):
     try:
         script = json.loads(text)
         if (not isinstance(script, dict) or script.get('format') != 'metrology-group-script'
@@ -74,83 +74,37 @@ def import_group_script(text, raw, current):
             records[identity] = value
         identities = _identities(raw)
         missing = sum(identity not in records for identity in identities)
-        if missing:
+        if missing and confirm_partial is None:
             raise ValueError(f'Group Script has no assignment for {missing} target rows; no changes applied.')
+        if missing and missing == len(identities):
+            raise ValueError('No Group Script records match this table. Nothing was imported.')
+        if missing:
+            draft = GroupPlan(raw, current_flags, {k:v for k,v in current.items() if k not in ('applied','flags')})
+            by_name = {s['name'].casefold(): s['id'] for s in state['mark_values']}
         state['mark_rows'] = {}
         flags = []
-        for identity, identifier in zip(identities, row_ids(raw)):
-            mark, flag = records[identity]
+        for index, (identity, identifier) in enumerate(zip(identities, row_ids(raw))):
+            if identity in records:
+                mark, flag = records[identity]
+            else:
+                # Keep local Mark names even when the incoming definition reuses an ID.
+                flag = current_flags.iat[index, 0] if current_flags is not None else draft.flags[index]
+                original = draft.marks[index]
+                name = draft.mark_names[original]
+                mark = by_name.get(name.casefold())
+                if mark is None:
+                    mark = original
+                    while mark in known:
+                        mark += '_local'
+                    state['mark_values'].append({'id': mark, 'name': name})
+                    known.add(mark)
+                    by_name[name.casefold()] = mark
             state['mark_rows'].setdefault(mark, []).append(identifier)
             flags.append(flag)
         state.pop('flags', None)
         GroupPlan(raw, pd.DataFrame({'TestFlag':flags}), {k:v for k,v in state.items() if k != 'applied'})
+        if confirm_partial is not None:
+            confirm_script_coverage(identities, records, confirm_partial)
         return state, pd.DataFrame({'TestFlag':flags})
     except (TypeError, KeyError, AttributeError, json.JSONDecodeError) as error:
         raise ValueError('Invalid Group Script. Paste a complete exported script.') from error
-
-
-def open_group_script(controls):
-    from PyQt6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
-
-    from .widgets import ScriptEditor
-    class GroupScriptDialog(QDialog):
-        def __init__(self):
-            super().__init__(controls, objectName='groupScriptDialog')
-            self.setWindowTitle('Group Script')
-            self.resize(760,560)
-            layout = QVBoxLayout(self)
-            layout.addWidget(QLabel('Copy Groups to another window, or paste a script. Match by Wafer / Lot / PAD / Die.'))
-            self.editor = ScriptEditor(objectName='groupScriptText')
-            layout.addWidget(self.editor,1)
-            self.message = QLabel(objectName='hint')
-            self.message.setWordWrap(True)
-            layout.addWidget(self.message)
-            row = QHBoxLayout()
-            for attr, label, slot in (
-                ('copy_button','Copy Group Script',self.copy_script),
-                ('paste_button','Paste from Clipboard',self.editor.paste_script),
-                ('apply_button','Apply Script',self.apply_script),
-                ('close_button','Close',self.hide)):
-                button = QPushButton(label)
-                if attr == 'apply_button':
-                    button.setStyleSheet('QPushButton { background-color: #000000; color: #ffffff; '
-                                        'border: 1px solid #000000; border-radius: 4px; padding: 6px 12px; } '
-                                        'QPushButton:hover { background-color: #242424; } '
-                                        'QPushButton:pressed { background-color: #404040; } '
-                                        'QPushButton:focus { border: 2px solid #5b9bd5; } '
-                                        'QPushButton:disabled { background-color: #767676; border-color: #767676; }')
-                setattr(self,attr,button)
-                button.clicked.connect(slot)
-                row.addWidget(button)
-                if attr == 'paste_button':
-                    self.undo_button, self.redo_button = self.editor.add_history_buttons(row)
-            layout.addLayout(row)
-
-        def refresh_script(self):
-            try:
-                self.editor.sync_script(controls.group_script())
-                self.message.clear()
-                return True
-            except ValueError as error:
-                self.message.setText(str(error))
-                return False
-
-        def copy_script(self):
-            if self.refresh_script():
-                QApplication.clipboard().setText(self.editor.toPlainText())
-                self.message.setText('Group script copied.')
-
-        def apply_script(self):
-            try:
-                self.editor.apply_script(controls.group_script, controls.apply_group_script)
-            except ValueError as error:
-                self.message.setText(str(error))
-            else:
-                self.accept()
-
-    if getattr(controls,'script_dialog',None) is None:
-        controls.script_dialog = GroupScriptDialog()
-    controls.script_dialog.refresh_script()
-    controls.script_dialog.showNormal()
-    controls.script_dialog.raise_()
-    return controls.script_dialog

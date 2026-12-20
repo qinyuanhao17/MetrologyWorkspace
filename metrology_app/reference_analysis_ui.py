@@ -71,17 +71,6 @@ class ReferenceAnalysisPages(CorrelationWindow):
         changed = self.owner.change_analysis_rows(set(matched.values()), checked)
         return {row for row, position in matched.items() if position in changed}
 
-    def _write_chart_flags(self, rows, value):
-        raw_rows, _reference_rows = self._chart_source_rows(rows)
-        super()._write_chart_flags(rows, value)
-        if not raw_rows:
-            return
-        controls = self.display_options.controls
-        controls.set_test_flags(sorted(raw_rows), value)
-        if self.display_options.local_applied:
-            self.display_options._context_cache = None
-            self.display_options.refresh()
-
     def _build_reference_sheet_card(self):
         card = super()._build_reference_sheet_card()
         controls = card.layout().itemAt(0).layout()

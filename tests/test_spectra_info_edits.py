@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 from PyQt6.QtCore import QPoint, Qt
@@ -16,6 +17,83 @@ from tests import test_spectra_info as fixtures
 
 
 class SpectraInfoEditTests(unittest.TestCase):
+    def test_flag_spreadsheet_shortcuts_follow_report_rows_and_group_warning(self):
+        viewer, _, sources = self.viewer()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
+        table = info.tables[1]
+        info.activateWindow()
+        table.setFocus()
+        QTest.qWait(20)
+        model = table.model()
+        col = model.frame.columns.get_loc("Test Flag")
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        clip = fixtures.APP.clipboard()
+        table.setCurrentIndex(model.index(0, col))
+        self.assertTrue(info.flag_warning.isHidden())
+        QTest.keyClick(table, Qt.Key.Key_1)
+        self.assertFalse(info.flag_warning.isHidden())
+        self.assertIn("1", info.flag_warning.text())
+        self.assertEqual(viewer.test_flags, {sources[1].key: 1})
+        info.to_group_button.click()
+        self.assertTrue(info.flag_warning.isHidden())
+        table.setCurrentIndex(model.index(0, col))
+        clip.setText("TestFlag\r\n-1\r\n7\r\n")
+        QTest.keyClick(table, Qt.Key.Key_V, ctrl)
+        fixtures.APP.processEvents()
+        self.assertEqual(viewer.test_flags, {sources[1].key: -1, sources[0].key: 7})
+        self.assertEqual(len(table.selectedIndexes()), 2)
+        self.assertIn("2", info.flag_warning.text())
+        self.assertFalse(info.flag_warning.isHidden())
+        QTest.keyClick(table, Qt.Key.Key_C, ctrl)
+        self.assertEqual(clip.text().splitlines(), ["-1", "7"])
+        QTest.keyClick(table, Qt.Key.Key_Z, ctrl)
+        self.assertTrue(info.flag_warning.isHidden())
+        QTest.keyClick(table, Qt.Key.Key_Y, ctrl)
+        self.assertFalse(info.flag_warning.isHidden())
+        QTest.keyClick(table, Qt.Key.Key_X, ctrl)
+        self.assertEqual(clip.text().splitlines(), ["-1", "7"])
+        self.assertEqual(viewer.test_flags, {})
+        QTest.keyClick(table, Qt.Key.Key_Z, ctrl)
+        QTest.keyClick(table, Qt.Key.Key_Z, ctrl | Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(viewer.test_flags, {})
+        for key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            QTest.keyClick(table, Qt.Key.Key_1)
+            self.assertEqual(viewer.test_flags, {s.key: 1 for s in sources})
+            QTest.keyClick(table, key)
+            self.assertEqual(viewer.test_flags, {})
+        header = table.horizontalHeader()
+        table.scrollTo(model.index(0, col))
+        fixtures.APP.processEvents()
+        QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton,
+                         pos=QPoint(header.sectionViewportPosition(col) + 10, header.height() // 2))
+        QTest.keyClick(table, Qt.Key.Key_C, ctrl)
+        self.assertEqual(clip.text().splitlines(), ["Test Flag", "0", "0"])
+        clip.setText("Test Flag\n1\n-1")
+        QTest.keyClick(table, Qt.Key.Key_V, ctrl)
+        self.assertEqual(model.frame["Test Flag"].tolist(), [1, -1])
+
+    def test_invalid_flag_paste_is_atomic_and_other_columns_are_read_only(self):
+        viewer, _, _ = self.viewer()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
+        table = info.tables[1]
+        model = table.model()
+        before = model.frame.copy()
+        table.setCurrentIndex(model.index(0, model.frame.columns.get_loc("Test Flag")))
+        for text in ("1\ninvalid", "1\t2", "1\n\n", "1\n2\n3"):
+            with self.subTest(text=text), patch("PyQt6.QtWidgets.QMessageBox.warning") as warning:
+                fixtures.APP.clipboard().setText(text)
+                QTest.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+                warning.assert_called_once()
+        table.setCurrentIndex(model.index(0, 0))
+        fixtures.APP.clipboard().setText("1")
+        QTest.keyClick(table, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(viewer.test_flags, {})
+        pd.testing.assert_frame_equal(model.frame, before)
+
     def viewer(self):
         viewer = SpectraViewerWindow()
         viewer.document.force_close = True

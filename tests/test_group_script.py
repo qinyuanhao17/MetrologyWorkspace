@@ -1,9 +1,10 @@
 """Copyable grouping recipes shared by analytical windows and Spectra."""
 import unittest
 import json
+from unittest.mock import patch
 
 import pandas as pd
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from metrology_app.match_group_ui import GroupControls
 from metrology_app.match_groups import row_ids
@@ -12,10 +13,70 @@ APP = QApplication.instance() or QApplication([])
 
 
 class GroupScriptTests(unittest.TestCase):
+    def test_group_script_extra_only_short_only_and_no_match(self):
+        raw = pd.DataFrame({"Wafer ID": ["W", "W"], "Die Seq": [1, 2]})
+        target = self.controls(raw)
+        panel = target.settings.script_panel
+        for dies, expected in (([3, 2, 1], ("1", "1")), ([2], ("7", "1")), ([3], ("7", "8"))):
+            with self.subTest(dies=dies):
+                target.set_test_flag_assignments({0: 7, 1: 8})
+                source = self.controls(pd.DataFrame({"Wafer ID": "W", "Die Seq": dies}))
+                source.set_test_flags(range(len(dies)), "1")
+                panel.editor.setPlainText(source.group_script())
+                with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok) as ask:
+                    panel.apply_button.click()
+                self.assertEqual(target.plan.flags, expected)
+                if dies == [3]:
+                    ask.assert_not_called()
+                    self.assertIn("Nothing was imported", panel.message.text())
+                else:
+                    ask.assert_called_once()
+
+    def test_partial_group_script_confirms_both_sides_and_keeps_unmatched_flags_and_marks(self):
+        raw = pd.DataFrame({"Wafer ID": ["W", "W"], "Die Seq": [1, 2]})
+        target = self.controls(raw)
+        target.restore({"mark_enabled": True, "mark_values": [{"id": "Local", "name": "Local"}]},
+                       pd.DataFrame({"TestFlag": ["7", "8"]}))
+        target.accept_changes()
+        before = target.group_script()
+        source = self.controls(raw.assign(**{"Die Seq": [2, 3]}))
+        source.set_test_flags([0], "-1")
+        text = source.group_script()
+        panel = target.settings.script_panel
+        panel.editor.setPlainText(text)
+        messages = []
+        def cancel(box):
+            messages.append(box.text())
+            return QMessageBox.StandardButton.Cancel
+        with patch.object(QMessageBox, "exec", cancel):
+            panel.apply_button.click()
+        self.assertIn("Import 1 matched row?", messages[0])
+        self.assertIn("Current Group rows (2)", messages[0])
+        self.assertIn("1 has no match in the Group Script", messages[0])
+        self.assertIn("Group Script records (2)", messages[0])
+        self.assertIn("1 script record has no match", messages[0])
+        self.assertEqual(target.group_script(), before)
+        self.assertEqual(panel.editor.toPlainText(), text)
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok):
+            panel.apply_button.click()
+        self.assertEqual(target.plan.flags, ("7", "-1"))
+        self.assertEqual(tuple(target.plan.marks), ("Local", "Old"))
+        self.assertEqual(target.state["applied"]["flags"], ["7", "8"])
+        panel.copy_button.click()
+        records = json.loads(APP.clipboard().text())["records"]
+        self.assertEqual([(r["identity"][-1], r["flag"], r["mark"]) for r in records],
+                         [("1", "7", "Local"), ("2", "-1", "Old")])
+        panel.undo_button.click()
+        panel.apply_button.click()
+        self.assertEqual(target.group_script(), before)
+
     def test_group_script_undo_and_redo_preserve_text_and_wait_for_apply(self):
         controls = self.controls(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
-        controls.script_button.click()
-        dialog = controls.script_dialog
+        dialog = controls.settings.script_panel
+        self.assertFalse(dialog.isWindow())
+        splitter = controls.settings.table.parentWidget()
+        self.assertIs(splitter.widget(0), dialog)
+        self.assertIs(splitter.widget(1), controls.settings.table)
         start = dialog.editor.toPlainText()
         pasted = json.loads(start)
         pasted["records"][0]["flag"] = "1"
@@ -38,8 +99,7 @@ class GroupScriptTests(unittest.TestCase):
 
     def test_group_script_can_restore_an_applied_version(self):
         controls = self.controls(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
-        controls.script_button.click()
-        dialog = controls.script_dialog
+        dialog = controls.settings.script_panel
         before = dialog.editor.toPlainText()
         replacement = json.loads(before)
         replacement["records"][0]["flag"] = "1"
@@ -52,7 +112,6 @@ class GroupScriptTests(unittest.TestCase):
         after = controls.group_script()
         self.assertNotEqual(after, before)
 
-        controls.script_button.click()
         self.assertTrue(dialog.undo_button.isEnabled())
         dialog.undo_button.click()
         self.assertEqual(dialog.editor.toPlainText(), before)
@@ -60,7 +119,6 @@ class GroupScriptTests(unittest.TestCase):
         dialog.apply_button.click()
         self.assertEqual(controls.group_script(), before)
 
-        controls.script_button.click()
         self.assertTrue(dialog.redo_button.isEnabled())
         dialog.redo_button.click()
         self.assertEqual(dialog.editor.toPlainText(), after)
@@ -119,9 +177,14 @@ class GroupScriptTests(unittest.TestCase):
         self.assertEqual(viewer.test_flags,{})
 
     def controls(self, raw):
+        from metrology_app.group_settings_ui import GroupSettingsDialog
         controls = GroupControls()
-        self.addCleanup(controls.deleteLater)
+        controls.settings = GroupSettingsDialog(None, controls, "Group settings")
+        self.addCleanup(controls.settings.deleteLater)
+        self.addCleanup(controls.settings.close)
         controls.set_sources(pd.DataFrame(), raw)
+        controls.settings.set_rows(raw)
+        controls.settings.show()
         return controls
 
     def test_clipboard_recipe_maps_classification_by_identity_and_keeps_selection(self):
@@ -133,14 +196,12 @@ class GroupScriptTests(unittest.TestCase):
                         'combined_groups':[{'id':'combined:both','name':'Both','members':['New:1','Old:-1']}],
                         'show_wafer_groups':['combined:both']},
                        pd.DataFrame({'TestFlag':['1','-1']}))
-        source.script_button.click()
-        source.script_dialog.copy_button.click()
+        source.settings.script_panel.copy_button.click()
         target_raw = raw.iloc[::-1].reset_index(drop=True)
         target = self.controls(target_raw)
         selection = target.state['data_selection'].copy()
-        target.script_button.click()
-        target.script_dialog.paste_button.click()
-        target.script_dialog.apply_button.click()
+        target.settings.script_panel.paste_button.click()
+        target.settings.script_panel.apply_button.click()
         self.assertEqual(list(target.plan.flags), ['-1','1'])
         self.assertEqual(list(target.plan.labels), ['Old Unknown','New Accuracy'])
         self.assertEqual(list(target.plan.rows('combined:both')),[0,1])

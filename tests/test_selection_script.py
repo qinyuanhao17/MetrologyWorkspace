@@ -24,6 +24,71 @@ def pool_values(pool):
 
 
 class SelectionScriptTests(unittest.TestCase):
+    def test_selection_script_confirms_short_and_long_imports_without_resetting_unmatched_checks(self):
+        from PyQt6.QtWidgets import QMessageBox
+        frame = pd.DataFrame({"Wafer ID": ["W1", "W2"]})
+        for wafers in (["W2"], ["W3", "W2", "W1"], ["W3", "W2"]):
+            with self.subTest(wafers=wafers):
+                dialog = FrameSelectionDialog(frame)
+                self.addCleanup(dialog.close)
+                dialog.show()
+                dialog.check_visible(False)
+                panel = dialog.script_panel
+                text = export_script(pd.DataFrame({"Wafer ID": wafers}),
+                                     {"checked": [wafers.index("W2")], "search": "W2"})
+                panel.editor.setPlainText(text)
+                with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel) as ask:
+                    panel.apply_button.click()
+                ask.assert_called_once()
+                self.assertEqual(panel.editor.toPlainText(), text)
+                self.assertEqual(dialog.search.text(), "")
+                self.assertFalse(dialog.model.checked)
+                with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok):
+                    panel.apply_button.click()
+                self.assertEqual(dialog.model.checked, {dialog.model.ids[1]})
+                self.assertEqual(dialog.search.text(), "W2")
+                panel.copy_button.click()
+                records = json.loads(APP.clipboard().text())["records"]
+                self.assertEqual([(r["wafer_id"], r["use"]) for r in records], [("W1", False), ("W2", True)])
+                panel.undo_button.click()
+                panel.apply_button.click()
+                self.assertFalse(dialog.model.checked)
+                self.assertEqual(dialog.search.text(), "")
+
+    def test_data_selection_shows_raw_keys_then_reference_then_other_raw_columns(self):
+        raw = pd.DataFrame({"Time": ["T1", "T2"], "Field Y": [-1, 2], "CD": ["1.200", "2.300"],
+                            "Die Seq": [10, 2], "PAD Name": ["P", "P"], "Wafer ID": ["W2", "W1"],
+                            "Lot ID": ["L", "L"], "Field X": [3, 4]})
+        reference = pd.DataFrame({"CD": ["5.000", "6.000"], "Wafer ID": ["R1", "R2"]})
+        order = pd.DataFrame({"TestFlag": [1, 0]})
+        dialog = FrameSelectionDialog(raw, extra_frames=[("Order", order), ("Reference", reference)])
+        self.addCleanup(dialog.deleteLater)
+        model = dialog.model
+        headers = ["Use", "Raw Data / Wafer ID", "Raw Data / Lot ID", "Raw Data / PAD Name",
+                   "Raw Data / Die Seq", "Raw Data / Field X", "Raw Data / Field Y",
+                   "Reference / CD", "Reference / Wafer ID", "Raw Data / Time", "Raw Data / CD",
+                   "Order / TestFlag"]
+        self.assertEqual(model.headers, headers)
+        self.assertEqual([model.index(0, i).data() for i in range(1, model.columnCount())],
+                         ["W2", "L", "P", "10", "3", "-1", "5.000", "R1", "T1", "1.200", "1"])
+        dialog.table.sortByColumn(headers.index("Raw Data / Die Seq"), Qt.SortOrder.AscendingOrder)
+        self.assertEqual(model.rows, [1, 0])
+        dialog.apply_selection_script(dialog.selection_script())
+        self.assertEqual(model.headers, headers)
+        self.assertEqual(model.index(0, 1).data(), "W1")
+        dialog.table.selectRow(0)
+        QTest.keyClick(dialog.table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(APP.clipboard().text(), "\tW1\tL\tP\t2\t4\t2\t6.000\tR2\tT2\t2.300\t0\n")
+        dialog.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
+        self.assertEqual(model.rows, [0, 1])
+
+    def test_unprefixed_selection_prioritizes_available_field_coordinates(self):
+        dialog = FrameSelectionDialog(pd.DataFrame({"CD": ["1.200"], "Relative Row": [1],
+                                                    "Wafer ID": ["W"], "Relative Column": [-2]}))
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.model.headers, ["Use", "Wafer ID", "Relative Column", "Relative Row",
+                                                "CD", "Order / TestFlag"])
+
     def test_data_selection_undo_redo_uses_source_ids_and_one_batch_per_click(self):
         dialog = FrameSelectionDialog(pd.DataFrame({"Die Seq": ["3", "1", "2"]}), set())
         self.addCleanup(dialog.deleteLater)
@@ -35,7 +100,7 @@ class SelectionScriptTests(unittest.TestCase):
         initial = set(dialog.model.ids)
         after_first = initial - {dialog.model.ids[0]}
         self.assertEqual(dialog.model.checked, after_first)
-        dialog.table.sortByColumn(2, Qt.SortOrder.DescendingOrder)
+        dialog.table.sortByColumn(dialog.model.headers.index("Die Seq"), Qt.SortOrder.DescendingOrder)
         dialog.check_visible(False)
         self.assertFalse(dialog.model.checked)
         dialog.undo_button.click()
@@ -411,10 +476,13 @@ class SelectionScriptTests(unittest.TestCase):
         self.addCleanup(dialog.deleteLater)
         self.addCleanup(dialog.close)
         dialog.show()
-        dialog.selection_script_button.click()
         QApplication.clipboard().setText("retain clipboard")
         dialog.model.setData(dialog.model.index(0, 0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
-        panel = dialog.script_dialog
+        panel = dialog.script_panel
+        self.assertFalse(panel.isWindow())
+        self.assertIs(panel.parentWidget(), dialog.table.parentWidget())
+        self.assertEqual(panel.parentWidget().indexOf(panel), 0)
+        self.assertEqual(panel.parentWidget().indexOf(dialog.table), 1)
         self.assertIn("conflicting", panel.message.text())
         self.assertFalse(panel.copy_button.isEnabled())
         self.assertEqual(panel.editor.toPlainText(), "")
@@ -462,12 +530,40 @@ class SelectionScriptTests(unittest.TestCase):
         self.assertEqual(restored, {"checked": [0, 1], **view})
         self.assertEqual(frame.iloc[0, 2], "1.200")
 
+    def test_selection_toolbar_wraps_on_small_screens(self):
+        dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
+        self.addCleanup(dialog.close)
+        dialog.resize(1700, 650)
+        dialog.show()
+        APP.processEvents()
+        self.assertLess(abs(dialog.search.geometry().center().y() -
+                            dialog.undo_button.geometry().center().y()), 4)
+        dialog.resize(820, 520)
+        APP.processEvents()
+        self.assertLessEqual(dialog.width(), 820)
+        self.assertGreater(dialog.undo_button.y(), dialog.search.geometry().bottom())
+        self.assertTrue(dialog.search.isClearButtonEnabled())
+
+    def test_table_refresh_keeps_unapplied_script_until_reload(self):
+        dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        panel = dialog.script_panel
+        APP.clipboard().setText("unfinished draft")
+        panel.paste_button.click()
+        dialog.check_visible(False)
+        self.assertEqual(panel.editor.toPlainText(), "unfinished draft")
+        self.assertTrue(panel.reload_button.isVisible())
+        panel.reload_button.click()
+        self.assertEqual(panel.editor.toPlainText(), dialog.selection_script())
+        self.assertFalse(panel.reload_button.isVisible())
+
     def test_selection_script_buttons_undo_and_redo_whole_clipboard_paste(self):
         dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))
         self.addCleanup(dialog.deleteLater)
         self.addCleanup(dialog.close)
-        dialog.selection_script_button.click()
-        script = dialog.script_dialog
+        dialog.show()
+        script = dialog.script_panel
         before = script.editor.toPlainText()
         replacement = json.loads(before)
         replacement["records"][0]["use"] = False
@@ -486,6 +582,7 @@ class SelectionScriptTests(unittest.TestCase):
         script.redo_button.click()
         self.assertEqual(script.editor.toPlainText(), pasted)
         script.apply_button.click()
+        self.assertTrue(script.isVisible())
         self.assertFalse(dialog.model.checked)
 
     def test_selection_script_can_restore_an_applied_version(self):
@@ -493,8 +590,8 @@ class SelectionScriptTests(unittest.TestCase):
         dialog = FrameSelectionDialog(frame)
         self.addCleanup(dialog.deleteLater)
         self.addCleanup(dialog.close)
-        dialog.selection_script_button.click()
-        script = dialog.script_dialog
+        dialog.show()
+        script = dialog.script_panel
         before = script.editor.toPlainText()
         replacement = export_script(frame, {
             "checked": [], "filters": [[{"column": "Wafer ID", "values": ["W1"]}]],
@@ -507,7 +604,7 @@ class SelectionScriptTests(unittest.TestCase):
         after = dialog.selection_script()
         self.assertNotEqual(after, before)
 
-        dialog.selection_script_button.click()
+        dialog.show()
         self.assertTrue(script.undo_button.isEnabled())
         script.undo_button.click()
         self.assertEqual(script.editor.toPlainText(), before)
@@ -518,7 +615,7 @@ class SelectionScriptTests(unittest.TestCase):
         script.apply_button.click()
         self.assertEqual(dialog.selection_script(), before)
 
-        dialog.selection_script_button.click()
+        dialog.show()
         self.assertTrue(script.redo_button.isEnabled())
         script.redo_button.click()
         self.assertEqual(script.editor.toPlainText(), after)
@@ -534,8 +631,7 @@ class SelectionScriptTests(unittest.TestCase):
             self.addCleanup(dialog.deleteLater)
             self.addCleanup(dialog.close)
         source.show()
-        source.selection_script_button.click()
-        editor = source.script_dialog
+        editor = source.script_panel
         source.search.setText("W1")
         source.check_visible(False)
         source.hide_excluded.setChecked(True)
@@ -544,17 +640,17 @@ class SelectionScriptTests(unittest.TestCase):
         self.assertEqual(recipe["search"], "W1")
         self.assertTrue(recipe["hide_excluded"])
         editor.copy_button.click()
-        target.selection_script_button.click()
-        target.script_dialog.paste_button.click()
-        target.script_dialog.apply_button.click()
+        target.show()
+        target.script_panel.paste_button.click()
+        target.script_panel.apply_button.click()
         self.assertEqual(target.model.checked, {target.model.ids[0]})
         self.assertEqual(target.search.text(), "W1")
         self.assertTrue(target.hide_excluded.isChecked())
         before = target.selection_script()
-        target.script_dialog.editor.setPlainText('{"version":999}')
-        target.script_dialog.apply_button.click()
+        target.script_panel.editor.setPlainText('{"version":999}')
+        target.script_panel.apply_button.click()
         self.assertEqual(target.selection_script(), before)
-        self.assertIn("Unsupported", target.script_dialog.message.text())
+        self.assertIn("Unsupported", target.script_panel.message.text())
 
     def test_invalid_recipes_are_rejected_before_selection_is_changed(self):
         frame = pd.DataFrame({"Wafer ID": ["W1", "W2"]})

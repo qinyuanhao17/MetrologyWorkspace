@@ -5,7 +5,7 @@ import re
 
 import pandas as pd
 
-from .match_groups import GroupPlan, applied_state, group_state, normalized, row_ids
+from .match_groups import GroupPlan, applied_state, group_state, normalized, por_group_defaults, row_ids
 from .selection_script import canonical_die
 from .sme_spectra import file_metadata_dataframe
 
@@ -24,8 +24,7 @@ def _definition(state):
 
 
 def empty_groups():
-    definition = _definition(None)
-    definition['mark_values'] = [{'id':name,'name':name} for name in ('POR','POR+','POR-')]
+    definition = _definition(por_group_defaults())
     return {'enabled':True, 'definition':definition, 'records':{}}
 
 
@@ -168,11 +167,55 @@ class SpectraGroupOptions:
         if before != saved or previous_flags != next_flags:
             self.owner.record_edit(title, lambda:apply(before,previous_flags), lambda:apply(saved,next_flags))
 
-    def flags_changed(self):
+    def applied_test_flags(self):
+        """Only a local Apply establishes a refresh value, not a Mark or WKB copy."""
+        records = self.saved['records']
+        return {s.key: int(record['flag'] or 0) for s in self.owner.catalog.spectra
+                if (record := records.get(s.key)) and record.get('flag_applied') is True
+                and record['identity'] == _identity(s)}
+
+    def apply_test_flags(self, updates, *, from_chart=False):
+        """Change only the applied flags of matching report rows, preserving Group drafts."""
+        before = self.saved['records']
+        after = before.copy()
+        previous = {}
+        fallback = self.saved['definition']['mark_values'][0]['id']
+        for source in self.owner.catalog.spectra:
+            if source.key not in updates:
+                continue
+            if from_chart:
+                previous[source.key] = self.owner.test_flags.get(source.key, 0)
+            identity = _identity(source)
+            record = before.get(source.key, {})
+            if record.get('identity') != identity:
+                record = {'identity': identity, 'mark': fallback}
+            after[source.key] = {**record, 'flag': str(updates[source.key]), 'flag_applied': True}
+
+        def apply(records, flags):
+            self.saved['records'] = records
+            if not from_chart:
+                self.flags_changed()
+                return
+            self.owner._apply_test_flags(flags, from_chart=True)
+
+        if before != after or any(updates[key] != value for key, value in previous.items()):
+            title = 'Set Test Flag' if from_chart else 'Apply TestFlag to Group'
+            self.owner.record_edit(title, lambda: apply(before, previous), lambda: apply(after, updates))
+
+    def _group_flags(self):
+        return {**self.owner.test_flags, **self.applied_test_flags()}
+
+    def flags_changed(self, *, chart_keys=()):
         self._cache = None
         if self.dialog is not None:
-            self.controls.order_model.load(pd.DataFrame({'TestFlag':[
-                str(self.owner.test_flags.get(s.key,0)) for s in self.owner.catalog.spectra]}))
+            flags = self._group_flags()
+            if chart_keys and self.dialog.isVisible() and self.controls.pending:
+                self.controls.set_test_flag_assignments({
+                    i: flags.get(s.key, 0) for i, s in enumerate(self._detail_spectra) if s.key in chart_keys
+                })
+            elif not self.dialog.isVisible() or self.controls.order_model.undo.isClean():
+                self.controls.restore(self.controls.state, pd.DataFrame({'TestFlag': [
+                    str(flags.get(s.key, 0)) for s in self.owner.catalog.spectra]}))
         self.owner.refresh_group_labels()
 
     def _enable(self, checked):
@@ -207,7 +250,7 @@ class SpectraGroupOptions:
     def labels(self):
         sources = self.owner.catalog.spectra
         if self._cache is None or self._cache[0] is not sources:
-            labels = display_groups(sources,self.saved,self.owner.test_flags)
+            labels = display_groups(sources,self.saved,self._group_flags())
             members = defaultdict(set)
             for source in sources:
                 i = source.identity
@@ -246,7 +289,7 @@ class SpectraGroupOptions:
         for source in sources:
             if source.key in keys:
                 previous = saved['records'].get(source.key,{})
-                saved['records'][source.key] = {'identity':_identity(source),'mark':mark,'flag':previous.get('flag','0')}
+                saved['records'][source.key] = {**previous, 'identity':_identity(source),'mark':mark,'flag':previous.get('flag','0')}
         saved['enabled'], saved['definition']['mark_enabled'] = True, True
         self.commit(saved,'Set Mark')
 
@@ -314,7 +357,8 @@ class SpectraGroupOptions:
             self.controls = GroupControls(self.owner)
             self.dialog = GroupSettingsDialog(self.owner,self.controls,'Group settings — Spectra Viewer',
                 trend=False, number_source_rows=False,
-                hint='Test Flag is shared with Spectra Info. Edit flags below, then Apply.')
+                hint='Apply updates Spectra Info. Cancel discards changes.')
+            self.dialog.rejected.connect(self._load_details)
             self.controls.apply_requested.connect(self.apply_settings)
             self.details = self.dialog.table
         self._load_details()
@@ -323,19 +367,30 @@ class SpectraGroupOptions:
         return self.dialog
 
     def _load_details(self):
+        self.controls.configured_flags = None
         self._detail_spectra = self.owner.catalog.spectra
-        frame,state,flags = materialized_groups(self._detail_spectra,self.saved,self.owner.test_flags)
+        self.controls.table_rows = self.owner.spectra_group_rows()
+        frame,state,flags = materialized_groups(self._detail_spectra,self.saved,self._group_flags())
         state.pop('flags',None)
         self.controls.restore(state,flags)
         self.controls.set_sources(pd.DataFrame(),frame)
-        self.details_model = self.dialog.set_rows(frame, self.owner.spectra_group_rows())
+        self._show_rows()
+
+    def _show_rows(self):
+        rows = self.controls.table_rows
+        self.details_model = self.dialog.set_rows(self.controls.raw, rows)
+        self.dialog.set_flags_button.setEnabled(bool(rows))
 
     def refresh_order(self):
         if self.dialog is not None and self.dialog.isVisible():
             if self._detail_spectra is not self.owner.catalog.spectra:
                 self._load_details()
             else:
-                self.dialog.set_rows(self.controls.raw, self.owner.spectra_group_rows())
+                rows = self.owner.spectra_group_rows()
+                if rows != self.controls.table_rows:
+                    self.controls.table_rows = rows
+                    self.controls.refresh()
+                    self._show_rows()
 
     def apply_settings(self):
         if self.controls.plan is None:
@@ -344,11 +399,22 @@ class SpectraGroupOptions:
         definition = _definition(self.controls.state)
         frame = file_metadata_dataframe(self.owner.catalog.spectra)
         plan = GroupPlan(frame,self.controls.flags_frame(),definition)
-        records = {s.key:{'identity':_identity(s),'mark':plan.marks[i],'flag':plan.flags[i]}
+        records = {s.key:{'identity':_identity(s),'mark':plan.marks[i],'flag':plan.flags[i], 'flag_applied':True}
                    for i,s in enumerate(self.owner.catalog.spectra)}
+        flags = dict(self.owner.test_flags)
+        visible = set(self.controls.table_rows)
+        for i, source in enumerate(self.owner.catalog.spectra):
+            record = records[source.key]
+            if i in visible:
+                flags[source.key] = int(record['flag'] or 0)
+            else:
+                previous = self.saved['records'].get(source.key, {})
+                record['flag'] = previous.get('flag', '0')
+                record['flag_applied'] = previous.get('flag_applied', False)
         definition['mark_rows'] = {}
         definition.pop('flags',None)
-        self.commit({'enabled':True,'definition':definition,'records':records},'Apply Group settings',
-                    {key:int(record['flag'] or 0) for key,record in records.items()})
+        if self.controls.configured_flags is not None:
+            self.owner.test_flag_values = self.controls.configured_flags
+        self.commit({'enabled':True,'definition':definition,'records':records},'Apply Group settings',flags)
         if self.dialog is not None and self.dialog.isVisible():
             self.dialog.accept()

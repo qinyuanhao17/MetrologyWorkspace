@@ -4,6 +4,7 @@ from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -13,6 +14,7 @@ from tests.test_spectra_viewer import APP
 from metrology_app.spectra_viewer import SpectraViewerWindow
 from metrology_app.sme_spectra import LoadResult
 from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QMessageBox
 from PyQt6.QtCore import QPoint, Qt, QTimer
 
 
@@ -76,6 +78,153 @@ class SpectraInfoTests(unittest.TestCase):
 
 
 class SpectraInfoWorkflowTests(unittest.TestCase):
+    def test_sync_only_applied_viewer_group_flags_with_undo_redo(self):
+        from metrology_app.matching_window import MatchingWindow
+
+        owner = MatchingWindow()
+        owner.document.force_close = True
+        self.addCleanup(owner.close)
+        raw, sources = SpectraInfoTests().sources()
+        owner.set_raw_frame(raw)
+        owner.set_reference_frame(pd.DataFrame({"Depth": ["8", "9"]}))
+        owner.group_controls.set_test_flags([0], 1)
+        viewer = owner.open_spectra_workspace()
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
+        viewer.set_test_flags({sources[0].key: 1})
+        self.assertEqual(info.table_frame()["Test Flag"].tolist(), [0, 1])
+        self.assertFalse(info.from_group_button.isEnabled())
+        self.assertIn("1 without an applied Group value", info.flag_warning.text())
+        self.assertIn("No applied Group values", info.from_group_button.toolTip())
+        self.assertEqual(info.row_summary.text(), "2 total rows · 2 visible")
+        groups = viewer.group_options
+        groups.open_settings()
+        model = groups.details_model
+        self.assertTrue(model.setData(model.index(1, 4), "-1"))
+        groups.controls.apply_button.click()
+        viewer.set_test_flags({source.key: 1 for source in sources})
+        self.assertEqual(info.table_frame()["Test Flag"].tolist(), [1, 1])
+        self.assertFalse(info.flag_warning.isHidden())
+        self.assertIn("2", info.flag_warning.text())
+        self.assertTrue(info.from_group_button.isEnabled())
+        self.assertIn("2 TestFlag mismatches", info.flag_warning.text())
+        groups.open_settings()
+        self.assertEqual(model.index(1, 4).data(), "-1")
+        self.assertTrue(model.setData(model.index(1, 4), "0"))
+        info.from_group_button.click()
+        self.assertEqual(info.models[1].frame["Test Flag"].tolist(), [0, -1])
+        self.assertTrue(info.flag_warning.isHidden())
+        self.assertEqual(model.index(1, 4).data(), "0")
+        info.undo_button.click()
+        self.assertEqual(info.table_frame()["Test Flag"].tolist(), [1, 1])
+        info.redo_button.click()
+        self.assertEqual(info.table_frame()["Test Flag"].tolist(), [0, -1])
+        info.undo_button.click()
+        viewer.set_spectrum_checks({sources[0].key: False})
+        info.refresh()
+        self.assertEqual(info.row_summary.text(), "2 total rows · 1 visible")
+        info.to_group_button.click()
+        self.assertEqual(groups.applied_test_flags(), {sources[0].key: -1, sources[1].key: 1})
+        self.assertEqual(model.index(1, 4).data(), "0")
+        self.assertTrue(info.flag_warning.isHidden())
+        info.undo_button.click()
+        APP.processEvents()
+        self.assertEqual(groups.applied_test_flags()[sources[1].key], 0)
+        self.assertFalse(info.flag_warning.isHidden())
+        info.redo_button.click()
+        self.assertEqual(groups.applied_test_flags()[sources[1].key], 1)
+        self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].tolist(), ["1", "0"])
+
+    def test_load_spectra_info_matches_shuffled_csv_and_preserves_flags_when_absent(self):
+        raw, sources = SpectraInfoTests().sources()
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        reference = pd.DataFrame({"Depth": ["8.100", "9.200"]})
+        viewer.set_spectra_info_source(lambda: (raw, reference))
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shuffled.csv"
+            info.export_csv(path)
+            rows = pd.read_csv(path, dtype=str, keep_default_na=False).iloc[::-1].copy()
+            rows["Test Flag"] = ["7", "-1"]
+            rows["Depth"] = ["21.300", "22.400"]
+            rows["Extra"] = ["NA", "003"]
+            rows.to_csv(path, index=False, encoding="utf-8-sig")
+            with patch.object(QMessageBox, "exec") as warning:
+                info.load_csv(path)
+                warning.assert_not_called()
+            self.assertEqual(info.table_frame()["Die Seq"].tolist(), [2, 1])
+            self.assertEqual(info.table_frame()["Test Flag"].tolist(), [-1, 7])
+            self.assertEqual(info.table_frame()["Depth"].tolist(), ["22.400", "21.300"])
+            self.assertEqual(info.table_frame()["Extra"].tolist(), ["003", "NA"])
+            self.assertEqual(viewer.test_flags, {sources[0].key: 7, sources[1].key: -1})
+            viewer.edit_history.undo()
+            self.assertEqual(viewer.test_flags, {})
+            self.assertEqual(info.table_frame()["Depth"].tolist(), ["8.100", "9.200"])
+            self.assertNotIn("Extra", info.table_frame())
+            viewer.edit_history.redo()
+            rows["Depth"] = ["31.300", "32.400"]
+            rows.drop(columns="Test Flag").to_csv(path, index=False)
+            info.load_csv(path)
+            self.assertEqual(info.table_frame()["Depth"].tolist(), ["32.400", "31.300"])
+            self.assertEqual(viewer.spectra_info().with_flags["Test Flag"].tolist(), [-1, 7])
+            self.assertEqual(reference["Depth"].tolist(), ["8.100", "9.200"])
+            for invalid, message in ((pd.concat([rows, rows]), "Duplicate"),
+                                     (rows.assign(Time=["wrong", ""]), "No CSV rows"),
+                                     (rows.assign(**{"Test Flag": ["1", "invalid"]}), "integer")):
+                invalid.to_csv(path, index=False)
+                with self.assertRaisesRegex(ValueError, message):
+                    info.load_csv(path)
+                self.assertEqual(viewer.spectra_info().with_flags["Test Flag"].tolist(), [-1, 7])
+            rows.iloc[:1].rename(columns={"Test Flag": "TestFlag"}).assign(TestFlag=0).to_csv(path, index=False)
+            history = viewer.edit_history.index()
+            before = info.table_frame().copy()
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel) as warning:
+                info.load_csv(path)
+                warning.assert_called_once()
+            self.assertEqual(viewer.edit_history.index(), history)
+            pd.testing.assert_frame_equal(info.table_frame(), before)
+            self.assertEqual(viewer.spectra_info().with_flags["Test Flag"].tolist(), [-1, 7])
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok):
+                info.load_csv(path)
+            self.assertEqual(viewer.spectra_info().with_flags["Test Flag"].tolist(), [-1, 0])
+
+            extra = rows.assign(**{"Wafer ID": "Other", "Test Flag": ""})
+            pd.concat([extra, rows]).to_csv(path, index=False)
+            prompts = []
+
+            def respond(box):
+                prompts.append(box.text() + box.informativeText())
+                return QMessageBox.StandardButton.Cancel if len(prompts) == 1 else QMessageBox.StandardButton.Ok
+
+            history = viewer.edit_history.index()
+            with patch.object(QMessageBox, "exec", respond):
+                info.load_csv(path)
+                self.assertEqual(viewer.edit_history.index(), history)
+                self.assertIn("All 2 checked spectra matched", prompts[-1])
+                self.assertIn("2 CSV rows have no match", prompts[-1])
+                info.load_csv(path)
+                self.assertEqual(info.table_frame()["Test Flag"].tolist(), [-1, 7])
+                self.assertEqual(info.table_frame()["Depth"].tolist(), ["32.400", "31.300"])
+                viewer.edit_history.undo()
+                pd.concat([extra, rows.iloc[:1].assign(Depth="42.000")]).to_csv(path, index=False)
+                info.load_csv(path)
+                self.assertIn("1 has no match in the CSV", prompts[-1])
+                self.assertIn("CSV rows (3)", prompts[-1])
+                self.assertIn("Checked spectra (2)", prompts[-1])
+                self.assertIn("2 CSV rows have no match", prompts[-1])
+                self.assertEqual(info.table_frame()["Depth"].tolist(), ["32.400", "42.000"])
+                viewer.edit_history.undo()
+                self.assertEqual(info.table_frame()["Test Flag"].tolist(), [-1, 0])
+
     def test_workbook_report_uses_checked_reference_mappings_and_updates_live(self):
         from PyQt6.QtWidgets import QTabWidget
         from metrology_app.matching import ParameterMapping
@@ -172,10 +321,35 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         self.assertEqual(column(0), ["W1", "W1", "A"])
         self.assertEqual(column(3), ["2", "1", "1"])
         self.assertEqual(info.models[1].frame["Die Seq"].tolist(), [2, 1])
+        viewer._data_selection_view["hide_excluded"] = True
+        viewer.set_spectrum_checks({sources[0].key: False})
+        QTest.qWait(30)
+        self.assertEqual(column(3), ["2"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "visible.csv"
+            viewer.spectra_info().with_flags.assign(**{"Test Flag": 1}).to_csv(path, index=False)
+            from metrology_app.spectra_info_ui import TestFlagDialog
+            def load(editor):
+                editor.load_test_flags(path)
+                return editor.DialogCode.Accepted
+            with patch.object(TestFlagDialog, "exec", load):
+                dialog.set_flags_button.click()
+            standalone = TestFlagDialog(viewer)
+            standalone.load_test_flags(path)
+            self.assertEqual(standalone.assignments, {sources[1].key: 1})
+            standalone.reject()
+            self.assertEqual(viewer.test_flags, {})
+        self.assertEqual(column(4), ["1"])
+        self.assertEqual(options.controls.flags_frame()["TestFlag"].tolist(), ["0", "0", "1"])
+        options.controls.order_model.undo.undo()
+        viewer._data_selection_view["hide_excluded"] = False
+        viewer.set_spectrum_checks({sources[0].key: True})
+        QTest.qWait(30)
         viewer.set_test_flags({sources[0].key: -1})
         self.assertEqual(column(4), ["0", "-1", "0"])
         viewer.test_flag_values.append(7)
         self.assertTrue(model.setData(model.index(0, 4), "7"))
+        table.scrollTo(model.index(0, 4))
         header = table.horizontalHeader()
         position = QPoint(header.sectionViewportPosition(4) + 10, header.height() // 2)
         QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=position)
@@ -295,6 +469,22 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             exported = pd.read_csv(path, dtype=str)
             self.assertEqual(exported["Time"].tolist(), ["\t20260408113211126", "\t20260408113209999"])
             self.assertEqual(exported["Test Flag"].tolist(), ["0", "-1"])
+        table = info.tables[1]
+        table.selectAll()
+        QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        shortcut = pd.read_csv(StringIO(APP.clipboard().text()), sep="\t", dtype=str)
+        pd.testing.assert_frame_equal(shortcut, exported)
+        pd.testing.assert_frame_equal(copied, exported)
+        column = info.models[1].frame.columns.get_loc("Time")
+        table.clearSelection()
+        menu = info.build_column_menu(1, column, header=True)
+        next(action for action in menu.actions() if action.text() == "Copy Column").trigger()
+        times = pd.read_csv(StringIO(APP.clipboard().text()), sep="\t", dtype=str)
+        pd.testing.assert_frame_equal(times, exported[["Time"]])
+        table.setCurrentIndex(table.model().index(1, column))
+        QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(APP.clipboard().text().strip("\r\n"), '"\t20260408113209999"')
+        self.assertEqual(table.currentIndex().data(), "20260408113209999")
         viewer.set_spectrum_checks({updated.key: False})
         QTest.qWait(20)
         self.assertEqual(info.models[0].frame["Die Seq"].tolist(), [2])
@@ -337,40 +527,72 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         self.assertEqual(viewer.test_flags, flags)
         self.assertEqual({s.key for s in viewer.checked_spectra()}, {sources[i].key for i in (0, 2, 4, 5)})
 
-    def test_flag_editor_supports_values_grouping_and_safe_wheel_without_changing_live_state(self):
-        from PyQt6.QtCore import QPoint, QPointF, Qt
-        from PyQt6.QtGui import QWheelEvent
+    def test_flag_editor_only_manages_values(self):
         from metrology_app.spectra_info_ui import TestFlagDialog
         viewer = SpectraViewerWindow()
         viewer.document.force_close = True
         self.addCleanup(viewer.close)
-        sources = (make_spectrum(1), make_spectrum(2, wafer="W2"))
+        sources = (make_spectrum(1), make_spectrum(2))
         viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.set_test_flags({sources[0].key: 1})
         flags = TestFlagDialog(viewer)
         self.addCleanup(flags.close)
-        flags.show()
-        APP.processEvents()
+        self.assertFalse(hasattr(flags, "group_picker"))
+        self.assertFalse(hasattr(flags, "table"))
+        self.assertTrue(flags.values.isHeaderHidden())
+        default = flags.values.topLevelItem(0)
+        self.assertEqual(default.text(0), "0")
+        self.assertEqual(flags.values.itemDelegate().displayText(default.text(0), flags.locale()), "0 (Fallback)")
+        self.assertTrue(default.flags() & Qt.ItemFlag.ItemIsEditable)
+        flags.values.setCurrentItem(default)
+        self.assertFalse(flags.delete_flag_button.isEnabled())
+        self.assertTrue(flags.values.topLevelItem(1).flags() & Qt.ItemFlag.ItemIsEditable)
         flags.add_flag_button.click()
         self.assertEqual(flags.flag_values(), [0, 1, -1, 2])
-        next(a for a in flags.group_menu.actions() if a.text() == "Wafer ID").setChecked(False)
-        self.assertEqual(flags.tree.topLevelItemCount(), 1)
-        flags.batch_value.setCurrentIndex(flags.batch_value.findData(2))
-        flags.assign_visible()
-        combo = flags.combos[0][1]
-        combo.setFocus()
-        event = QWheelEvent(QPointF(combo.rect().center()), QPointF(combo.mapToGlobal(combo.rect().center())),
-                            QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
-                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
-        APP.sendEvent(combo, event)
-        self.assertEqual(combo.currentData(), 2)
-        self.assertEqual(viewer.test_flags, {})
-        flags.accept()
-        viewer.set_test_flags(flags.assignments)
-        self.assertEqual(viewer.test_flags, {s.key: 2 for s in sources})
-        flags.values.setCurrentItem(flags.values.topLevelItem(3))
+        item = flags.values.topLevelItem(1)
+        item.setText(0, "7")
+        self.assertEqual(flags.assignments[sources[0].key], 7)
+        flags.values.setCurrentItem(item)
         flags.delete_flag_button.click()
-        self.assertEqual(flags.flag_values(), [0, 1, -1])
-        self.assertEqual(set(flags.assignments.values()), {0})
+        self.assertEqual(flags.flag_values(), [0, -1, 2])
+        self.assertEqual(flags.assignments[sources[0].key], 0)
+        self.assertEqual(viewer.test_flags, {sources[0].key: 1})
+
+    def test_double_click_zero_updates_implicit_flags_only_after_apply(self):
+        from PyQt6.QtWidgets import QLineEdit
+        from metrology_app.spectra_info_ui import TestFlagDialog
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        sources = (make_spectrum(1), make_spectrum(2))
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.set_test_flags({sources[0].key: 1})
+        dialog = TestFlagDialog(viewer)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        APP.processEvents()
+        tree = dialog.values
+        point = tree.visualItemRect(tree.topLevelItem(0)).center()
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        editor = tree.findChild(QLineEdit)
+        self.assertIsNotNone(editor)
+        self.assertEqual(editor.text(), "0")
+        editor.selectAll()
+        QTest.keyClicks(editor, "2")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        APP.processEvents()
+        self.assertEqual(dialog.assignments, {sources[0].key: 1, sources[1].key: 2})
+        self.assertEqual(dialog.flag_values().count(0), 1)
+        self.assertTrue(dialog.delete_flag_button.isEnabled())
+        self.assertEqual(viewer.test_flags, {sources[0].key: 1})
+        with patch.object(TestFlagDialog, "exec", return_value=dialog.DialogCode.Accepted), \
+                patch("metrology_app.spectra_info_ui.TestFlagDialog", return_value=dialog):
+            viewer.open_test_flags()
+        self.assertEqual(viewer.test_flags, {sources[0].key: 1, sources[1].key: 2})
+        viewer.edit_history.undo()
+        self.assertEqual(viewer.test_flags, {sources[0].key: 1})
 
     def test_workbook_info_filters_copy_export_flags_and_spec_restore(self):
         from metrology_app.matching_window import MatchingWindow
@@ -403,6 +625,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         QTimer.singleShot(0, choose)
         viewer.data_selection_action.trigger()
         self.assertEqual(errors, [])
+        self.assertIn("1 checked · 1 hidden", viewer.tree_summary.text())
         info = viewer.open_spectra_info()
         self.assertFalse(info.problems)
         self.assertEqual(info.tabs.count(), 3)
@@ -415,7 +638,6 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             dialog = APP.activeModalWidget()
             try:
                 dialog.add_flag_button.click()
-                next(a for a in dialog.group_menu.actions() if a.text() == "Tool SN").setChecked(True)
                 dialog.accept()
             except Exception as error:
                 errors.append(error)
@@ -443,7 +665,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             restored.load_workspace(saved)
             self.assertEqual(restored.test_flags, {sources[1].key: 1})
             self.assertEqual(restored.test_flag_values, [0, 1, -1, 2])
-            self.assertEqual(restored.test_flag_grouping, ["wafer", "lot", "tool_sn", "pad"])
+            self.assertEqual(restored.test_flag_grouping, viewer.test_flag_grouping)
             self.assertFalse(restored.verify_spectra_time_action.isChecked())
 
     def test_info_blocks_export_for_extra_checked_spectra_and_flag_dialog_has_local_cancel(self):
@@ -468,13 +690,10 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             self.assertFalse(path.exists())
         flags = TestFlagDialog(viewer)
         self.addCleanup(flags.close)
-        flags.batch_value.setCurrentIndex(flags.batch_value.findData(-1))
-        flags.search.setText("W1")
-        flags.assign_visible()
+        flags.add_flag()
         flags.reject()
         self.assertEqual(viewer.test_flags, {})
-        self.assertEqual(flags.assignments[sources[0].key], -1)
-        self.assertNotIn(extra.key, flags.assignments)
+        self.assertNotIn(2, viewer.test_flag_values)
 
     def test_die_map_sets_flags_without_replacing_maps_or_changing_checks(self):
         viewer = SpectraViewerWindow()

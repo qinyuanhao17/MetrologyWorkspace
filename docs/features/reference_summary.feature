@@ -83,6 +83,14 @@ Feature: Summarize multi-vendor reference exports
 
   Rule: Coordinate comparison uses explicit one-to-one wafer links
 
+    # Automation: ReferenceAlignmentTests.test_wafer_views_sort_filter_delete_and_recover_without_rewriting_sources
+    # Automation: ReferenceAlignmentTests.test_recover_individual_wafer_keeps_new_link_and_respects_other_hidden_rows
+    Scenario: Manage whole wafers on either side of Wafer Alignment
+      When the engineer filters or sorts the Ref or Raw wafer list
+      Then the corresponding table follows the visible wafers without changing source row identities
+      And deleting selected wafers excludes their links and retains their measurements for recovery
+      And reopening the workspace allows individual or bulk recovery without overwriting newer links
+
     Scenario: Align Ref wafer blocks while Raw order is fixed
       Given Summary output has loaded into Ref and Raw Data has been pasted
       And wafers are identified by selected Wafer, Lot and PAD or Slot columns

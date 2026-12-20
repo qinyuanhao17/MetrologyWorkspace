@@ -52,6 +52,81 @@ class MatchWaferStatisticsTests(unittest.TestCase):
         self.window.set_raw_frame(raw)
         configure_match_fixture(self.window, *mappings)
 
+    def test_manual_spacing_is_independent_of_long_wafer_labels(self):
+        window = self.window
+        values = np.arange(80, dtype=float)
+        window.set_reference_frame(pd.DataFrame({"CD Reference": values + 1}))
+        window.set_raw_frame(pd.DataFrame({
+            "Wafer ID": [f"AI01750.00-{i // 2:02d}" for i in range(80)],
+            "Lot ID": ["AI01750.00"] * 80, "PAD Name": ["ARRAY"] * 80,
+            "Die Seq": [1, 2] * 40, "CD": values,
+        }))
+        configure_match_fixture(window, ParameterMapping("CD", "CD Reference", "CD"))
+        window.run_analysis()
+        page = window.match_statistics_page
+        window.results_tabs.setCurrentWidget(page)
+        window.show()
+        window.expand_wafer_ids.setChecked(True)
+
+        def pitches(extra):
+            window.wafer_width.setValue(extra)
+            for _ in range(5):
+                APP.processEvents()
+            return [plot.getViewBox().width() / 40 for plot in page.plots_by_parameter["CD"]]
+
+        auto = pitches(0)
+        compact = pitches(1)
+        self.assertEqual(len(compact), 4)
+        for fitted, manual in zip(auto, compact):
+            self.assertGreater(fitted, manual)
+            self.assertGreaterEqual(manual, 50)
+            self.assertLess(manual, 56)
+        for small, large in zip(compact, pitches(12)):
+            self.assertAlmostEqual(large - small, 11, delta=0.5)
+        self.assertEqual(pitches(0), auto)
+
+    def test_expand_wafers_spaces_all_statistics_plots_and_restores_compact_layout(self):
+        window = self.window
+        values = np.arange(178, dtype=float)
+        window.set_reference_frame(pd.DataFrame({"CD Reference": values + 1}))
+        window.set_raw_frame(pd.DataFrame({
+            "Wafer ID": [f"W{i // 2}" for i in range(178)],
+            "Die Seq": [1, 2] * 89, "CD": values,
+        }))
+        configure_match_fixture(window, ParameterMapping("CD", "CD Reference", "CD"))
+        window.group_controls.restore(
+            {"enabled": True, "trend_order": "groups", "show_wafer_groups": [],
+             "head_names": {"0": "Old", "1": "New"}},
+            pd.DataFrame({"TestFlag": [0] * 126 + [1] * 52}),
+        )
+        window.run_analysis()
+        page = window.match_statistics_page
+        window.results_tabs.setCurrentWidget(page)
+        window.show()
+
+        def widths():
+            for _ in range(5):
+                APP.processEvents()
+            return [plot.width() for plot in page.plots_by_parameter["CD"]]
+
+        compact = widths()
+        window.wafer_width.setValue(0)
+        window.expand_wafer_ids.setChecked(True)
+        auto = widths()
+        window.wafer_width.setValue(12)
+        expanded = widths()
+        self.assertTrue(all(b - a >= 89 * 12 for a, b in zip(auto, expanded)))
+        self.assertGreater(page.scroll.horizontalScrollBar().maximum(), 0)
+        for plot in page.plots_by_parameter["CD"]:
+            self.assertGreater(plot.getViewBox().width() / 89, 45)
+        window.wafer_width.setValue(24)
+        self.assertTrue(all(b > a for a, b in zip(expanded, widths())))
+        page.set_plot_type("line")
+        self.assertTrue(all(b > a for a, b in zip(compact, widths())))
+        window.expand_wafer_ids.setChecked(False)
+        self.assertEqual(widths(), compact)
+        self.assertEqual(page.scroll.horizontalScrollBar().maximum(), 0)
+
     def test_main_window_has_four_statistics_plots(self):
         self.load(second=False)
         from metrology_app.settings import apply_theme

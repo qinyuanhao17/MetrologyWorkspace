@@ -28,7 +28,7 @@ def selection_bounds(view):
             max(i.row() for i in indexes), max(i.column() for i in indexes))
 
 
-def copy_selection(view, role=Qt.ItemDataRole.DisplayRole, *, cell_text=None):
+def copy_selection(view, role=Qt.ItemDataRole.DisplayRole, *, cell_text=None, include_headers=None):
     """Copy exact source strings where available, displayed values elsewhere."""
     bounds = selection_bounds(view)
     if bounds is None:
@@ -38,8 +38,9 @@ def copy_selection(view, role=Qt.ItemDataRole.DisplayRole, *, cell_text=None):
     uniform = getattr(model, "uniform_selectable", False)
     output = StringIO()
     writer = csv.writer(output, delimiter="\t", lineterminator="\n")
-    if (getattr(view, "copy_headers_for_full_columns", False)
-            and top == 0 and bottom == model.rowCount() - 1):
+    if include_headers is None:
+        include_headers = getattr(view, "copy_headers_for_full_columns", False)
+    if include_headers and top == 0 and bottom == model.rowCount() - 1:
         writer.writerow([
             model.headerData(column, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
             for column in range(left, right + 1)
@@ -61,7 +62,7 @@ def copy_selection(view, role=Qt.ItemDataRole.DisplayRole, *, cell_text=None):
 
 
 class _CopyFeedback(QObject):
-    """Computed/configuration grids can copy, but never cut their results."""
+    """Block cuts unless the view handles its own editable cells."""
 
     def __init__(self, view):
         super().__init__(view)
@@ -73,11 +74,12 @@ class _CopyFeedback(QObject):
 
     def eventFilter(self, _watched, event):
         if event.type() == QEvent.Type.KeyPress:
-            if event.matches(QKeySequence.StandardKey.Copy):
-                copy_selection(self.view)
+            if (event.matches(QKeySequence.StandardKey.Copy)
+                    and not getattr(self.view, "handles_copy_cut", False)):
+                copy_selection(self.view, cell_text=getattr(self.view.model(), "clipboard_cell", None))
                 return True
             if event.matches(QKeySequence.StandardKey.Cut):
-                return True
+                return not getattr(self.view, "handles_copy_cut", False)
             if event.key() == Qt.Key.Key_Escape:
                 self.view.clipboard_outline.clear()
         return False

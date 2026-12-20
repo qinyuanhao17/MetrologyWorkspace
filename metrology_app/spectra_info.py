@@ -1,5 +1,6 @@
 """Pair SME metadata to original Workbook rows without changing source data."""
 from collections import defaultdict
+import csv
 from dataclasses import dataclass
 import re
 
@@ -43,7 +44,11 @@ class SpectraInfo:
 
 def spectrum_time(spectrum):
     """Use the time read from SME metadata, never its external file's mtime."""
-    text = str(spectrum.identity.timestamp or "").strip()
+    return _time_text(spectrum.identity.timestamp)
+
+
+def _time_text(value):
+    text = _text(value)
     if re.fullmatch(r"\d{17}", text):
         return text
     if re.fullmatch(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,3})?", text):
@@ -59,6 +64,115 @@ def _filename_time(value):
 
 def _text(value):
     return "" if pd.isna(value) else str(value).strip()
+
+
+def _read_spectra_info_csv(path):
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        headers = ["Test Flag" if normalized(c) == "testflag" else c.strip()
+                   for c in next(reader, [])]
+        missing = [name for name in INFO_COLUMNS if name not in headers]
+        if missing:
+            raise ValueError("Missing Spectra Info columns: " + ", ".join(missing))
+        if len(set(headers)) != len(headers) or "" in headers:
+            raise ValueError("Spectra Info contains duplicate or blank column names.")
+        rows = []
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(headers):
+                raise ValueError(f"CSV row {reader.line_num} has the wrong number of fields.")
+            rows.append(row)
+    if not rows:
+        raise ValueError("Spectra Info CSV contains no measurements.")
+    return pd.DataFrame(rows, columns=headers)
+
+
+def _validate_csv_flags(frame):
+    if "Test Flag" in frame:
+        for i, value in frame["Test Flag"].items():
+            if not re.fullmatch(r"[+-]?\d+", value.strip()):
+                raise ValueError(f"Test Flag must be an integer at CSV row {i + 2}.")
+
+
+def group_test_flags_from_csv(path, raw):
+    """Return Group source row assignments and the count of unrelated CSV rows."""
+    frame = _read_spectra_info_csv(path)
+    if "Test Flag" not in frame:
+        raise ValueError("Missing Test Flag column. Export the With Test Flag tab in Spectra Info.")
+    names = {normalized(name): name for name in raw}
+    aliases = {
+        "Wafer ID": ("waferid", "wafer", "waferno"),
+        "Lot ID": ("lotid", "lot", "lotno"),
+        "PAD Name": ("padname", "pad", "slot"),
+        "Die Seq": ("dieseq", "diesequence", "seq"),
+        "Relative Column": ("fieldx", "relativecolumn", "colx", "refdiecol"),
+        "Relative Row": ("fieldy", "relativerow", "rowy", "refdierow"),
+        "Tool SN": ("toolsn",),
+        "Type": ("type",),
+        "Time": ("time", "cursmefilepath"),
+    }
+    columns = {name: next((names[a] for a in options if a in names), None)
+               for name, options in aliases.items()}
+    if not columns["Wafer ID"] or not columns["Die Seq"]:
+        raise ValueError("Group data requires Wafer ID and Die Seq to load Test Flags.")
+    columns = {name: source for name, source in columns.items() if source is not None}
+
+    target = pd.DataFrame({name: raw[source] for name, source in columns.items()})
+    if columns.get("Time") is not None and columns["Time"] == names.get("cursmefilepath"):
+        target["Time"] = target["Time"].map(_filename_time)
+    if "Type" not in target:
+        target["Type"] = "Accuracy"  # Same default as build_spectra_info.
+    matched, ignored = _match_info_rows(frame, target, range(len(raw)))
+    return matched["Test Flag"].to_dict(), ignored
+
+
+def load_spectra_info_csv(path, report):
+    """Return matched rows in report order and the number of unrelated CSV rows."""
+    if report.issues or not report.spectrum_keys:
+        raise ValueError("Check spectra and resolve matching issues before loading Spectra Info.")
+    return _match_info_rows(_read_spectra_info_csv(path), report.with_flags, report.spectrum_keys)
+
+
+def _match_info_rows(frame, target, keys):
+    """Match both import destinations using the identity fields available on the target."""
+    columns = [name for name in INFO_COLUMNS if name in target]
+
+    def identities(data):
+        for values in data[columns].itertuples(index=False, name=None):
+            identity = []
+            for name, value in zip(columns, values):
+                text = _text(value)
+                if name in ("Die Seq", "Relative Column", "Relative Row"):
+                    text = canonical_die(text)
+                elif name == "Time":
+                    text = _time_text(text)
+                identity.append(text)
+            yield tuple(identity)
+
+    candidates = defaultdict(list)
+    for identity, key in zip(identities(target), keys):
+        candidates[identity].append(key)
+    positions = {}
+    for i, identity in enumerate(identities(frame)):
+        matches = candidates.get(identity, ())
+        if not matches:
+            continue
+        if len(matches) > 1:
+            raise ValueError(f"CSV row {i + 2} must match exactly one target row "
+                             f"(found {len(matches)}). Check the identifiers and full Time value.")
+        if matches[0] in positions:
+            raise ValueError(f"Duplicate measurement at CSV row {i + 2}.")
+        positions[matches[0]] = i
+    if not positions:
+        raise ValueError("No CSV rows match the current data. Check the identifiers and full Time value.")
+    matched_keys = [key for key in keys if key in positions]
+    result = frame.iloc[[positions[key] for key in matched_keys]].drop(columns=list(INFO_COLUMNS))
+    _validate_csv_flags(result)
+    if "Test Flag" in result:
+        result["Test Flag"] = result["Test Flag"].map(int)
+    result.index = matched_keys
+    return result, len(frame) - len(result)
 
 
 def _raw_pairs(raw, spectra, required, verify_timestamp, *, coordinates=True):
@@ -123,7 +237,7 @@ def group_rows_in_raw_order(raw, spectra, *, verify_timestamp=True):
 
 
 def build_spectra_info(raw, reference, spectra, *, checked_keys, visible_keys=None,
-                       verify_timestamp=True, flags=None, reference_columns=None):
+                       verify_timestamp=True, flags=None, reference_columns=None, imported=None):
     """Return original Raw-order tables, or natural SME order without Raw Data.
 
     Matching uses Wafer/Lot/PAD/Die/FIELD X/FIELD Y, optionally disambiguated by
@@ -171,6 +285,13 @@ def build_spectra_info(raw, reference, spectra, *, checked_keys, visible_keys=No
                             identity.field_x, identity.field_y, source.x_mm, source.y_mm])
         rows.append(row)
         keys.append(source.key)
-    return SpectraInfo(pd.DataFrame(records, columns=[*INFO_COLUMNS, *ref_columns, "Test Flag"]),
+    frame = pd.DataFrame(records, columns=[*INFO_COLUMNS, *ref_columns, "Test Flag"])
+    if imported:
+        for name, values in imported.items():
+            original = frame[name].tolist() if name in frame else [""] * len(keys)
+            frame[name] = [values.get(key, value) for key, value in zip(keys, original)]
+        frame["Test Flag"] = frame.pop("Test Flag")
+        available_reference_columns = tuple(dict.fromkeys((*available_reference_columns, *imported)))
+    return SpectraInfo(frame,
                        tuple(rows), tuple(issues), pd.DataFrame(coordinates, columns=XY_COLUMNS),
                        raw_order, tuple(keys), available_reference_columns)
