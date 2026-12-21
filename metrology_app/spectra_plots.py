@@ -320,7 +320,11 @@ class ResizablePlotSplitter(QSplitter):
             return
         weights = self._default_sizes if len(self._default_sizes) == self.count() else (1,) * self.count()
         extent = self.width() if self.orientation() == Qt.Orientation.Horizontal else self.height()
-        extent = max(1, extent - self.handleWidth() * (self.count() - 1))
+        # A nested splitter can be shown before its parent assigns any space.
+        # Seed proportional sizes instead of collapsing all weights to one.
+        extent = extent - self.handleWidth() * (self.count() - 1)
+        if extent <= 0:
+            extent = 640
         self.setSizes([max(1, round(extent * weight / sum(weights))) for weight in weights])
 
     def showEvent(self, event):
@@ -488,7 +492,10 @@ class SpectrumPlotPanel(QWidget):
             for action in actions:
                 child = action.menu()
                 menu.removeAction(action)
-                (child if child is not None else action).deleteLater()
+                # Baseline actions are shared with the viewer and floating windows.
+                owned = child if child is not None else action
+                if owned.parent() is menu:
+                    owned.deleteLater()
             previous = set(menu.actions())
             add_selection_actions(menu, lambda: self._selected_keys, lambda: self._removed_spectra,
                                   self._remove_spectra, self._restore_spectra, set, self.data_point_edits,
@@ -958,26 +965,33 @@ class SpectrumPlotPanel(QWidget):
 
 
 class FloatingPlotWindow(QMainWindow):
-    """A modeless enlarged copy of one spectrum plot."""
+    """Enlarge a single plot or the paired Psi and Delta plots."""
 
-    def __init__(self, source: SpectrumPlotPanel):
+    def __init__(self, source: SpectrumPlotPanel, companion=None):
         super().__init__(None, Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.source = source
-        self.setWindowTitle(f"{source.title} — Spectrum Plot")
+        self.sources = (source,) if companion is None else (source, companion)
         self.resize(900, 620)
-        self.panel = SpectrumPlotPanel(
-            source.title,
-            dual=source.secondary is not None,
-            compact=False,
-            context_menu=source.context_menu,
+        self.panels = tuple(
+            SpectrumPlotPanel(item.title, dual=item.secondary is not None,
+                              compact=False, context_menu=item.context_menu)
+            for item in self.sources
         )
-        self.setCentralWidget(self.panel)
-        self.panel.data_point_edits = source.data_point_edits
-        self.panel.uncheckRequested.connect(source.uncheckRequested.emit)
-        self.panel.apply_theme(source.palette())
-        self.sync_from(source)
+        self.panel = self.panels[0]
+        if companion is None:
+            self.setCentralWidget(self.panel)
+        else:
+            stack = ResizablePlotSplitter(Qt.Orientation.Vertical)
+            for panel in self.panels:
+                stack.addWidget(panel)
+            self.setCentralWidget(stack)
+        for item, panel in zip(self.sources, self.panels):
+            panel.data_point_edits = item.data_point_edits
+            panel.uncheckRequested.connect(item.uncheckRequested.emit)
+            panel.apply_theme(item.palette())
+            self.sync_from(item)
         from .floating_editor import WindowPin
         self.window_pin = WindowPin(self, source.window())
 
@@ -986,29 +1000,34 @@ class FloatingPlotWindow(QMainWindow):
         return result if result is not None else (False, 0)
 
     def sync_from(self, source):
-        self.source = source
-        self.panel.set_analysis_mode(source._analysis_mode)
-        self.setWindowTitle(f"{source.display_title} — Spectrum Plot")
-        self.panel.set_curves(
-            source._all_groups,
-            secondary=source._all_secondary_groups,
-            selected_keys=source.selected_keys,
-            hidden_keys=source._hidden_keys,
-            wavelength_range=source.wavelength_range,
-        )
-        self.panel.set_emphasized_keys(source._emphasized_keys)
+        title = " / ".join(item.display_title for item in self.sources)
+        self.setWindowTitle(f"{title} — Spectrum Plot")
+        for item, panel in zip(self.sources, self.panels):
+            if source is not item:
+                continue
+            panel.set_analysis_mode(item._analysis_mode)
+            panel.set_curves(
+                item._all_groups,
+                secondary=item._all_secondary_groups,
+                selected_keys=item.selected_keys,
+                hidden_keys=item._hidden_keys,
+                wavelength_range=item.wavelength_range,
+            )
+            panel.set_emphasized_keys(item._emphasized_keys)
 
     def closeEvent(self, event):
-        self.panel.cancel_rendering()
+        for panel in self.panels:
+            panel.cancel_rendering()
         super().closeEvent(event)
 
     def apply_theme(self, palette):
-        self.panel.apply_theme(palette)
+        for panel in self.panels:
+            panel.apply_theme(palette)
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "panel"):
-            self.panel.apply_theme(self.palette())
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "panels"):
+            self.apply_theme(self.palette())
 
 
 class MuellerPanel(QWidget):

@@ -49,6 +49,12 @@ def infer_alignment_columns(frame, vendor="Raw"):
                             find("fieldy", "refdierow", "rowy", "chipy", "dierow"), x, y, unit)
 
 
+def wafer_label(key):
+    # Keep missing Lot and PAD positions distinct, even for identical values.
+    parts = key if key[2] else key[:2] if key[1] else key[:1]
+    return " · ".join(part.replace("·", "··") for part in parts)
+
+
 def wafer_groups(frame, columns):
     if frame.empty:
         return {}

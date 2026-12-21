@@ -52,7 +52,11 @@ Feature: Review spectral measurements by wafer
       When the engineer chooses Color by Folder or Color by TestFlag
       Then spectra in the same category and channel share a color and labeled legend entry
       And full folder paths distinguish folders with the same short name
-      And choosing a parent folder for Filter By leaves the source subfolder colors intact
+      And each immediate subfolder of the selected folder has one color across channels and deeper folders
+      And Filter By Folder lists each subfolder separately and skips shared wrapper folders by default
+      And the path list includes every single-child level up to the first branch or last folder
+      And unchecking a subfolder excludes only its spectra, including those in deeper folders
+      And changing the selected folder regroups the tree and the main and floating plots
       And unassigned spectra belong to TestFlag 0
       And measured samples, checks and selection are retained
       And TestFlag edits and Undo update main and floating plots
@@ -101,7 +105,7 @@ Feature: Review spectral measurements by wafer
       Then the classification captions update without altering spectral measurements
       And Enable Groups can hide and restore those captions
       When the engineer drags a legend divider
-      Then legend widths and height can be adjusted and a double-click restores default proportions
+      Then the legend column width and section heights can be adjusted and a double-click restores default proportions
       And classification and divider proportions survive Spectra document or Workbook child saving
 
     Scenario: Append a durable composite Mark instead of replacing it
@@ -248,9 +252,28 @@ Feature: Review spectral measurements by wafer
       And the view choices stay open for further changes
       And the legend section is hidden when all of its plots are disabled
 
+    # Automation: SpectraGroupInteractionTests.test_double_click_legend_swatch_updates_curves_and_saved_palette
+    # Automation: SpectraGroupInteractionTests.test_spectrum_palette_has_sixteen_presets_and_eight_reusable_custom_slots
+    Scenario: Recolor a spectrum from its legend
+      When the engineer double-clicks a color block and chooses a color
+      Then the legend and the main and floating plots use the new color
+      And the picker offers two rows of eight preset colors and a row of eight custom slots
+      And check marks identify colors of visible curves and their tooltips name the corresponding legend entries
+      And custom colors stay available when the picker reopens in the same viewer
+      And cancelling a color change keeps the previous color
+      And reopening the workspace restores the chosen color
+
+    # Automation: SpectraViewerTreeTests.test_vertical_legends_and_paired_psi_delta_plots
+    Scenario: Review Psi and Delta independently
+      Given the engineer has enabled all spectrum views
+      Then the plot column shows N, C, S, Psi, Delta and Reflectance from top to bottom
+      And Psi and Delta share a resizable section and retain separate axes
+      When I double-click either plot
+      Then one enlarged window shows Psi above Delta
+
     Scenario: Hide a channel
       Given several checked spectra contain the same instrument channel
-      When the engineer double-clicks its channel legend
+      When the engineer double-clicks its channel legend text
       Then all curves for that channel are hidden
       When the engineer double-clicks the legend again
       Then the curves are restored
@@ -325,7 +348,7 @@ Feature: Review spectral measurements by wafer
       Then an enlarged floating copy opens
 
     Scenario: Align measurement plot axes
-      Given N, C, S, Psi Delta and Reflectance plots are visible
+      Given N, C, S, Psi, Delta and Reflectance plots are visible
       When the engineer compares their frames
       Then every plot has a complete four-sided axis frame
       And their X axes have the same visible length
@@ -372,10 +395,19 @@ Feature: Review spectral measurements by wafer
       When the engineer chooses Check Selected
       Then those spectra contribute again without changing other spectra
 
+    # Automation: SpectraViewerTreeTests.test_duplicate_and_empty_legends_collapse_and_drag_back_without_hiding_plots
+    # Automation: SpectraViewerTreeTests.test_distinct_legends_stay_open_and_empty_mueller_collapses
+    Scenario: Keep only distinct channel legends expanded by default
+      Given the Mueller legend and the other channel legends have identical entries or the other legends are empty
+      When the engineer views the plots
+      Then only the Mueller legend is expanded and all enabled plots remain visible
+      And dragging a divider restores the corresponding legend
+      And legends with different entries from Mueller remain expanded by default
+
     Scenario: Browse channel legends by plot family
       Given several instruments supply different spectral measurements
       When the engineer compares the channel legends
-      Then NCS, Psi Delta, Mueller and Reflectance have separate legend sections
+      Then the legend column between the tree and plots lists Mueller, NCS, Psi Delta and Reflectance from top to bottom
       And each section lists only channels that supply its measurements
       And overflowing channel lists can be browsed with the mouse wheel
 
@@ -409,7 +441,8 @@ Feature: Review spectral measurements by wafer
       And neighbouring panes can narrow or collapse so another plot occupies their space
       When the engineer double-clicks any splitter handle
       Then its panes return to their default proportions
-      And the main tree occupies approximately one quarter of the initial width
+      And the tree occupies approximately one eighth of the initial width
+      And the six spectrum rows occupy approximately one fifth of the initial width
 
     Scenario: Color spectra by wafer identity or individual SME file
       Given several checked spectra have Wafer, Lot, PAD and channel identities
@@ -448,6 +481,16 @@ Feature: Review spectral measurements by wafer
       And channels in unrelated legend sections remain hidden
       And no Show All buttons occupy the legend headers
 
+    # Automation: SpectraGroupInteractionTests.test_baseline_and_plot_mode_shortcuts_from_main_and_floating_plot
+    Scenario: Control the baseline and plot modes from the keyboard
+      Given the engineer has selected one spectrum
+      When the engineer presses B
+      Then the spectrum becomes the baseline and Residual is active
+      And Alt+O, Alt+R, Alt+S and Alt+A select Original, Residual, 3-Sigma and Wafer Average respectively
+      And C clears the baseline
+      And typing in a text field does not change the baseline
+
+    # Automation: SpectraGroupInteractionTests.test_residual_skips_only_the_baseline_even_when_another_source_matches_exactly
     Scenario: Calculate residuals from a single baseline spectrum
       Given exactly one spectrum is selected in the tree
       When the engineer chooses Set as BSL
@@ -455,6 +498,8 @@ Feature: Review spectral measurements by wafer
       And plots switch to Residual without checking the BSL
       And its matching BSL channel is subtracted from each checked spectrum at exactly equal wavelengths
       And the residual is measured minus BSL
+      And the baseline itself is omitted without changing its check state
+      And a different spectrum with zero residual remains visible
       And missing values and unmatched wavelengths remain gaps without interpolation
       And ambiguous or unmatched channels are reported
       When the engineer deletes the BSL from the session

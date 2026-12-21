@@ -220,7 +220,7 @@ def _validate_ui(viewer, draft):
         raise ValueError("Invalid Spectra views.")
     panels = {**viewer.plot_panels, **viewer.mueller_panel.mij_plots}
     for name, saved in ui.get("ranges", {}).items():
-        if name not in panels:
+        if name not in panels and name != "psi_delta":
             raise ValueError("Unknown Spectra plot.")
         for settings in (saved, saved.get("secondary")):
             if settings is None:
@@ -357,14 +357,32 @@ def restore(viewer, draft):
     viewer._refresh_plots()
     viewer.select_spectrum_keys(viewer._selected_keys)
     panels = {**viewer.plot_panels, **viewer.mueller_panel.mij_plots}
-    for name, saved in ui.get("ranges", {}).items():
-        view = panels[name].plot.getViewBox()
-        _restore_range(view, saved)
-        if saved.get("secondary") is not None and panels[name].secondary is not None:
-            _restore_range(panels[name].secondary, saved["secondary"])
+    ranges = ui.get("ranges", {})
+    for name, saved in ranges.items():
+        if name == "psi_delta":
+            # The former dual-axis panel shared its wavelength axis.
+            _restore_range(panels["psi"].plot.getViewBox(), saved)
+            right = saved.get("secondary") or saved
+            _restore_range(panels["delta"].plot.getViewBox(), {
+                "range": [saved["range"][0], right["range"][1]],
+                "auto": [saved["auto"][0], right["auto"][1]],
+            })
+        else:
+            _restore_range(panels[name].plot.getViewBox(), saved)
     for splitter, sizes in zip(_splitters(viewer), ui.get("splitters", ())):
+        if "psi_delta" in ranges:
+            if splitter is viewer.legend_splitter:
+                continue
+            if splitter in (viewer.left_plot_splitter, viewer.legend_plot_splitter):
+                splitter.reset_sizes()
+                continue
+        if splitter is viewer.left_plot_splitter and len(sizes) == splitter.count() + 1 and "psi" in viewer.visible_view_keys():
+            # Older layouts stored separate heights for Psi and Delta.
+            index = splitter.indexOf(viewer.psi_delta_stack)
+            sizes = [*sizes[:index], sum(sizes[index:index + 2]), *sizes[index + 2:]]
         splitter._initial_sizes_applied = True
         splitter.setSizes(sizes)
+    viewer._sync_wavelength_label()
 
 
 def capture(owner, scope, viewer):

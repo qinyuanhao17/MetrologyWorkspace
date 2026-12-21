@@ -230,14 +230,14 @@ class ViewerHighlightTests(unittest.TestCase):
         APP.processEvents()
 
     def test_highlight_syncs_all_mueller_axes_and_floating_plot_in_both_color_modes(self):
-        floating = self.window.open_plot_window(self.window.plot_panels['psi_delta'])
+        floating = self.window.open_plot_window(self.window.plot_panels['delta'])
         for mode in ('wafer', 'sme'):
             self.window.set_color_mode(mode)
             self.window.select_spectrum_keys({self.sources[0].key, self.sources[2].key})
             self.window.highlight_selected_spectra(True)
             self.window.select_spectrum_keys(set())
             for panel in (*self.window.mueller_panel.mij_plots.values(),
-                          *self.window.plot_panels.values(), floating.panel):
+                          *self.window.plot_panels.values(), *floating.panels):
                 if panel._all_groups:
                     self.assertTrue(panel._emphasis_items, panel.title)
                     for item in panel._emphasis_items:

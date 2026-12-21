@@ -1,12 +1,13 @@
 """Reference Summarizer session data in the shared SQLite workspace format."""
 
 from dataclasses import asdict
+from math import isfinite
 from pathlib import Path
 from zipfile import BadZipFile
 
 from PyQt6.QtCore import QSignalBlocker, Qt
 
-from .reference_alignment import AlignmentColumns, coordinate_bias, load_alignment_output
+from .reference_alignment import AlignmentColumns, coordinate_bias, load_alignment_output, wafer_groups, wafer_label
 from .trend import MAGNITUDE_RATIO_LIMIT
 from .workspace_store import WorkspaceSnapshot
 
@@ -57,13 +58,12 @@ def snapshot(window):
             continue
         orders = ((page.ref_wafers.keys(), page.raw_wafers.keys()) if dataset is page._dataset else dataset.orders)
         entry.update(links=[[list(ref), list(raw)] for ref, raw in dataset.links.items()],
-                     suspended_links=[[list(ref), list(raw)] for ref, raw in dataset.suspended_links.items()],
                      orders=[[None if key is None else list(key) for key in order] for order in orders],
                      plotted=bool(dataset.results), data_selection=dataset.data_selection)
         for name, sheet in (("ref", dataset.ref), ("raw", dataset.raw)):
             frames[f"{name}.{index}"] = sheet.frame()
             entry[name] = {"vendor": sheet.vendor, "rows": list(sheet.source_rows),
-                           "deleted_wafers": [list(key) for key in sorted(sheet.deleted_wafers)],
+                           "wafer_filter": sheet.wafer_filter.copy(),
                            "columns": asdict(sheet.columns()),
                            "coordinate_pair": sheet.coordinate_pair.currentData()}
     report = None
@@ -109,9 +109,20 @@ def _read_sheet(snapshot, entry, name, index):
         raise ValueError("Invalid source row order in Reference workspace.")
     if columns.unit not in ("", "mm", "µm", "nm"):
         raise ValueError("Invalid coordinate unit in Reference workspace.")
-    if None in _keys(state.get("deleted_wafers", [])):
+    deleted = set(_keys(state.get("deleted_wafers", [])))
+    if None in deleted:
         raise ValueError("Invalid deleted wafer in Reference workspace.")
-    return frame, state, columns
+    spec = state.get("wafer_filter", {})
+    if deleted:
+        spec = {"values": [wafer_label(key) for key in wafer_groups(frame, columns) if key not in deleted]}
+    if (not isinstance(spec, dict) or spec.keys() - {"query", "values", "minimum", "maximum"}
+            or not isinstance(spec.get("query", ""), str)
+            or not isinstance(spec.get("values", []), list)
+            or not all(isinstance(value, str) for value in spec.get("values", []))
+            or any(type(spec[k]) not in (int, float) or not isfinite(spec[k])
+                   for k in ("minimum", "maximum") if k in spec)):
+        raise ValueError("Invalid wafer filter in Reference workspace.")
+    return frame, {**state, "wafer_filter": spec}, columns
 
 
 def _validate_analysis_options(options):
@@ -221,6 +232,10 @@ def prepare(snapshot):
         suspended_links = dict(zip(_keys([pair[0] for pair in suspended]), _keys([pair[1] for pair in suspended])))
         if None in suspended_links or None in suspended_links.values():
             raise ValueError("Invalid deleted wafer link in Reference workspace.")
+        # Older workspaces suspended links when wafers were deleted.
+        for ref_key, raw_key in suspended_links.items():
+            if ref_key not in links and raw_key not in links.values():
+                links[ref_key] = raw_key
         orders = tuple(_keys(order) for order in entry["orders"])
         results = []
         if entry["plotted"]:
@@ -229,7 +244,7 @@ def prepare(snapshot):
             if not results:
                 raise ValueError("Saved XY Bias results could not be recovered.")
         data_selection = group_state({'data_selection': entry.get('data_selection')})['data_selection']
-        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, suspended_links, orders, results, data_selection))
+        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, orders, results, data_selection))
     if active not in entries or entries[active][2] is None:
         raise ValueError("Reference workspace has no active data sheet.")
     return ui, sources, checked, parent, report, entries, active
@@ -238,7 +253,7 @@ def prepare(snapshot):
 def _restore_sheet(sheet, frame, state):
     with QSignalBlocker(sheet):
         sheet.set_frame(frame, state["vendor"])
-        sheet.deleted_wafers = set(_keys(state.get("deleted_wafers", [])))
+        sheet.wafer_filter = state["wafer_filter"].copy()
         sheet.source_rows = state["rows"].copy()
         with QSignalBlocker(sheet.coordinate_pair):
             sheet.coordinate_pair.setCurrentIndex(sheet.coordinate_pair.findData(state["coordinate_pair"]))
@@ -279,11 +294,10 @@ def install(window, prepared):
             if ref is not None:
                 page._saved_output_frames[path] = ref
             continue
-        ref_state, raw, raw_state, links, suspended_links, orders, results, data_selection = state
+        ref_state, raw, raw_state, links, orders, results, data_selection = state
         dataset = page._new_dataset()
         dataset.path, dataset.links, dataset.orders, dataset.results = path, links, orders, results
         dataset.data_selection = data_selection
-        dataset.suspended_links = suspended_links
         _restore_sheet(dataset.ref, ref, ref_state)
         _restore_sheet(dataset.raw, raw, raw_state)
         if path is not None:
@@ -302,10 +316,12 @@ def install(window, prepared):
     page._set_output_indexes(page.output_picker.findData(str(active)) if active is not None else -1)
     page._rebuild_wafer_lists(page._dataset.orders)
     trend.source_output = active
-    trend.show_results(page.results, defer=ui["tab"] != 2)
+    page._show_filtered_results(defer=ui["tab"] != 2)
     page.active_output_changed.emit(active)
     window._saved_analysis_ui = ui
     page.alignment_changed.emit()
     window._restore_analysis_controls()
+    if ui["tab"] >= window._first_analysis_tab:
+        # Restore the actual page and its controls before recording the clean state.
+        window._load_analysis()
     window.tabs.setCurrentIndex(ui["tab"])
-    window._analysis_tab_opened(ui["tab"])

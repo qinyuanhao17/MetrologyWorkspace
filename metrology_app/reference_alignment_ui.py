@@ -18,7 +18,7 @@ from .widgets import CheckableListWidget, LinkedVerticalScroll, ScrollSafeComboB
 from .sheet import SheetModel, SheetView, DuplicateHeaderBanner
 from .appearance import fit_window_to_screen, help_title_label
 from .file_dialogs import choose_folders, choose_save_file
-from .reference_alignment import (AlignmentColumns, infer_alignment_columns, wafer_groups,
+from .reference_alignment import (AlignmentColumns, infer_alignment_columns, wafer_groups, wafer_label,
     wafer_row_order, coordinate_row_order, coordinate_bias, load_alignment_output,
     scan_alignment_outputs, aligned_reference_data, linked_row_order,
     export_wafer_links, import_wafer_links)
@@ -33,7 +33,6 @@ class AlignmentSheet(QFrame):
         self.vendor = 'Raw'
         self._loading = False
         self.source_rows = []
-        self.deleted_wafers = set()
         self.wafer_filter = {}
         self._wafer_rows = None
         self._excluded_rows = set()
@@ -102,7 +101,6 @@ class AlignmentSheet(QFrame):
         return AlignmentColumns(**{name: combo.currentData() for name, combo in self.pickers.items()})
 
     def set_frame(self, frame, vendor='Raw'):
-        self.deleted_wafers.clear()
         self.wafer_filter.clear()
         self._wafer_rows = None
         self._excluded_rows = set()
@@ -187,18 +185,13 @@ class AlignmentSheet(QFrame):
 
 class WaferOrderList(QListWidget):
     moved = pyqtSignal(object)
-    delete_requested = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.count_label = QLabel(objectName="hint")
         self.count_label.setToolTip("Visible wafers / total wafers")
-        self.delete_button = QPushButton("Delete")
-        self.delete_button.setToolTip("Remove selected wafers from alignment. Source files are retained.")
-        self.delete_button.clicked.connect(self._delete_selected)
         self.filter_button = QPushButton()
-        self.itemSelectionChanged.connect(self._selection_changed)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.model().rowsMoved.connect(self._moved)
@@ -209,26 +202,8 @@ class WaferOrderList(QListWidget):
             self.sort_by.addItem(name + " ascending", (index, False))
             self.sort_by.addItem(name + " descending", (index, True))
 
-    def _selection_changed(self):
-        self.delete_button.setEnabled(any(item.data(Qt.ItemDataRole.UserRole) for item in self.selectedItems()))
-
-    def _delete_selected(self):
-        keys = {item.data(Qt.ItemDataRole.UserRole) for item in self.selectedItems() if not item.isHidden()}
-        keys.discard(None)
-        if keys:
-            self.delete_requested.emit(keys)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Delete:
-            self._delete_selected()
-            return
-        super().keyPressEvent(event)
-
     def wafer_labels(self):
-        # Keep missing Lot and PAD positions distinct, even for identical values.
-        return {key: " · ".join(part.replace("·", "··") for part in
-                                (key if key[2] else key[:2] if key[1] else key[:1]))
-                for key in self.order if key}
+        return {key: wafer_label(key) for key in self.order if key}
 
     def matching_keys(self, spec):
         from .match_groups import filter_mask
@@ -258,20 +233,17 @@ class WaferOrderList(QListWidget):
                 self.setCurrentItem(item)
 
     def filter_rows(self, linked, status, fixed, sheet):
-        deleted = sheet.deleted_wafers
         matches = self.matching_keys(sheet.wafer_filter) if sheet.wafer_filter else None
-        filtered = bool(matches is not None or status or deleted)
+        filtered = bool(matches is not None or status)
         text = self.filter_button.accessibleName()
         if matches is not None:
             text += " (active)"
-        if deleted:
-            text += f" · {len(deleted):,} deleted"
         self.filter_button.setText(text + "…")
         self.filter_button.setEnabled(any(self.order))
         for row in range(self.count()):
             item = self.item(row)
             key = item.data(Qt.ItemDataRole.UserRole)
-            hide = filtered and (not key or key in deleted or (matches is not None and key not in matches)
+            hide = filtered and (not key or (matches is not None and key not in matches)
                                  or (status == 1 and key not in linked)
                                  or (status == 2 and key in linked))
             item.setHidden(hide)
@@ -279,7 +251,6 @@ class WaferOrderList(QListWidget):
                 item.setSelected(False)
                 if item is self.currentItem():
                     self.setCurrentRow(-1, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self._selection_changed()
         visible = sum(bool(key) for key in self.visible_keys())
         self.count_label.setText(f"{visible:,} / {sum(bool(key) for key in self.order):,}")
         locked = fixed or filtered or self.sort_by.currentIndex() != 0
@@ -338,7 +309,6 @@ class AlignmentDataset:
     raw: AlignmentSheet
     path: Path | None = None
     links: dict = field(default_factory=dict)
-    suspended_links: dict = field(default_factory=dict)
     orders: tuple = ((), ())
     results: list = field(default_factory=list)
     data_selection: dict | None = None
@@ -377,6 +347,7 @@ class ReferenceAlignmentPage(QWidget):
         self.sheet_stack = QStackedWidget()
         vertical.addWidget(self.sheet_stack)
         self._dataset = self._new_dataset()
+        self.results = []
         link_panel = QFrame(objectName='panel')
         link_layout = QVBoxLayout(link_panel)
         link_layout.setContentsMargins(16,14,16,12)
@@ -407,19 +378,16 @@ class ReferenceAlignmentPage(QWidget):
             toolbar.sections.setContentsMargins(0, 0, 0, 0)
             controls = toolbar.primary
             widget.filter_button.setAccessibleName(f"Filter {name} wafers")
-            widget.filter_button.setToolTip("Filter by Wafer ID, Lot ID or PAD / Slot and restore deleted wafers.")
+            widget.filter_button.setToolTip("Filter by Wafer ID, Lot ID or PAD / Slot for alignment and analysis.")
             widget.filter_button.clicked.connect(lambda _, w=widget: self._edit_wafer_filter(w))
             widget.sort_by.setAccessibleName(f"Sort {name} wafers")
-            widget.delete_button.setAccessibleName(f"Delete selected {name} wafers")
             controls.addWidget(widget.filter_button)
             controls.addWidget(widget.sort_by)
             actions = toolbar.secondary
             actions.addWidget(widget.count_label)
             actions.addStretch()
-            actions.addWidget(widget.delete_button)
             lists.addWidget(toolbar, 0, column)
             lists.addWidget(widget, 1, column)
-            widget.delete_requested.connect(lambda keys, w=widget: self._change_wafers(w, keys, False))
             lists.setColumnStretch(column, 1)
             widget.sort_by.currentIndexChanged.connect(widget.display_order)
             widget.sort_by.currentIndexChanged.connect(self._filter_lists)
@@ -497,9 +465,15 @@ class ReferenceAlignmentPage(QWidget):
     def links(self):
         return self._dataset.links
 
-    @property
-    def results(self):
-        return self._dataset.results
+    def _show_filtered_results(self, *, defer=False):
+        # Keep all plotted pairs so clearing either filter can restore them without relinking.
+        results = self._dataset.results
+        for side, (widget, sheet) in enumerate(((self.ref_wafers, self.ref), (self.raw_wafers, self.raw))):
+            if sheet.wafer_filter:
+                matches = widget.matching_keys(sheet.wafer_filter)
+                results = [pair for pair in results if pair[side] in matches]
+        self.results = results
+        self.trend_page.show_results(results, defer=defer)
 
     def _new_dataset(self):
         sheets = QSplitter(Qt.Orientation.Horizontal)
@@ -672,10 +646,7 @@ class ReferenceAlignmentPage(QWidget):
         self._set_output_indexes(index)
         self.trend_page.source_output = path
         self._rebuild_wafer_lists(dataset.orders)
-        if dataset.results:
-            self.trend_page.show_results(dataset.results)
-        else:
-            self.trend_page.clear()
+        self._show_filtered_results()
         self.active_output_changed.emit(path)
         self.alignment_changed.emit()
 
@@ -695,16 +666,11 @@ class ReferenceAlignmentPage(QWidget):
         sheet = self.ref if widget is self.ref_wafers else self.raw
         labels = pd.Series(list(widget.wafer_labels().values()), dtype=str)
         title = "Ref wafers" if sheet is self.ref else "Raw wafers"
-        dialog = ColumnFilterDialog(title, labels, sheet.wafer_filter, self)
+        dialog = ColumnFilterDialog(title, labels, sheet.wafer_filter, self, select_all_by_default=True)
         if pd.to_numeric(labels, errors="coerce").isna().all():
             form = dialog.layout().itemAt(0).layout()
             for field in (dialog.minimum, dialog.maximum):
                 form.setRowVisible(field, False)
-        restore = QCheckBox(f"Restore deleted wafers matching this filter ({len(sheet.deleted_wafers):,} deleted)",
-                            objectName="restoreMatchingWafers")
-        restore.setToolTip("Leave the filter empty to restore all deleted wafers on this side.")
-        if sheet.deleted_wafers:
-            dialog.layout().insertWidget(dialog.layout().count() - 1, restore)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
@@ -713,13 +679,11 @@ class ReferenceAlignmentPage(QWidget):
             except ValueError as error:
                 QMessageBox.warning(self, "Wafer filter", str(error))
                 return
-            sheet.wafer_filter = spec
-            if restore.isChecked():
-                keys = sheet.deleted_wafers & widget.matching_keys(spec)
-                if keys:
-                    self._change_wafers(widget, keys, True)
-                    return
-            self._filter_lists()
+            if sheet.wafer_filter != spec:
+                sheet.wafer_filter = spec
+                self._filter_lists()
+                self._show_filtered_results()
+                self.alignment_changed.emit()
         finally:
             dialog.deleteLater()
 
@@ -730,7 +694,7 @@ class ReferenceAlignmentPage(QWidget):
                 (self.raw_wafers, self.raw, set(self.links.values()), self.raw_fixed.isChecked())):
             widget.filter_rows(linked, status, fixed, sheet)
             sorted_view = widget.sort_by.currentIndex() != 0
-            projected = sorted_view or status or sheet.wafer_filter or sheet.deleted_wafers
+            projected = sorted_view or status or sheet.wafer_filter
             try:
                 sheet.show_wafers(widget.visible_keys() if projected else None, sorted_view)
             except ValueError:
@@ -738,30 +702,8 @@ class ReferenceAlignmentPage(QWidget):
                 sheet.show_wafers(None, False)
         self.canvas.update()
 
-    def _change_wafers(self, widget, keys, recover):
-        sheet = self.ref if widget is self.ref_wafers else self.raw
-        suspended = self._dataset.suspended_links
-        if recover:
-            sheet.deleted_wafers.difference_update(keys)
-            occupied = set(self.links.values())
-            for ref, raw in list(suspended.items()):
-                if ref in self.ref.deleted_wafers or raw in self.raw.deleted_wafers:
-                    continue
-                if ref not in self.links and raw not in occupied:
-                    self.links[ref] = raw
-                    occupied.add(raw)
-                del suspended[ref]
-        else:
-            sheet.deleted_wafers.update(keys)
-            for ref, raw in list(self.links.items()):
-                if ref in self.ref.deleted_wafers or raw in self.raw.deleted_wafers:
-                    suspended[ref] = self.links.pop(ref)
-        self._invalidate()
-        self._set_status()
-
     def _csv_groups(self):
-        groups = [{key: rows for key, rows in wafer_groups(sheet.frame(), sheet.columns()).items()
-                   if key not in sheet.deleted_wafers} for sheet in (self.ref, self.raw)]
+        groups = [wafer_groups(sheet.frame(), sheet.columns()) for sheet in (self.ref, self.raw)]
         if not all(groups):
             raise ValueError("Load both Ref and Raw wafers first.")
         return groups
@@ -792,13 +734,13 @@ class ReferenceAlignmentPage(QWidget):
                     defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
             self._dataset.links = links
-            self._dataset.suspended_links.clear()
             self._invalidate()
         self._set_status(f"Imported {len(links)} pairs · {path}")
 
     def _invalidate(self):
         self._filter_lists()
         self._dataset.results = []
+        self.results = []
         self.trend_page.clear()
         self.alignment_changed.emit()
 
@@ -818,7 +760,6 @@ class ReferenceAlignmentPage(QWidget):
             size = max(map(len,groups))
             self._rebuilding = True
             for widget, sheet, group, old in zip((self.ref_wafers,self.raw_wafers),(self.ref,self.raw),groups,previous):
-                sheet.deleted_wafers.intersection_update(group)
                 order = [key for key in old if key is None or key in group]
                 order += [key for key in group if key not in order]
                 order = order[:size] if all(key in order[:size] for key in group) else list(group)
@@ -826,9 +767,6 @@ class ReferenceAlignmentPage(QWidget):
                 widget.order = order
                 widget.display_order()
             self._dataset.links = {r:d for r,d in self.links.items() if r in groups[0] and d in groups[1]}
-            self._dataset.suspended_links = {
-                r:d for r,d in self._dataset.suspended_links.items() if r in groups[0] and d in groups[1]
-                and (r in self.ref.deleted_wafers or d in self.raw.deleted_wafers)}
             self._set_status()
         except ValueError as error: self._set_status(str(error))
         finally: self._rebuilding = False
@@ -851,8 +789,6 @@ class ReferenceAlignmentPage(QWidget):
         self.canvas.update()
 
     def set_link(self, ref, raw):
-        if ref in self.ref.deleted_wafers or raw in self.raw.deleted_wafers:
-            raise ValueError("Recover deleted wafers before linking them.")
         if raw in self.links.values() and self.links.get(ref) != raw:
             raise ValueError('Raw wafer is already linked. Unlink it first; links must be one-to-one.')
         self.links[ref] = raw
@@ -888,7 +824,6 @@ class ReferenceAlignmentPage(QWidget):
         self._set_status()
 
     def clear_links(self):
-        self._dataset.suspended_links.clear()
         self.links.clear(); self._invalidate(); self.canvas.update()
         self._set_status()
 
@@ -950,10 +885,14 @@ class ReferenceAlignmentPage(QWidget):
             notes = []
             self._dataset.results = coordinate_bias(self.ref.frame(),self.raw.frame(),self.ref.columns(),self.raw.columns(),
                 self.links, ref_source_rows=self.ref.source_rows, raw_source_rows=self.raw.source_rows, notes=notes)
-            if not self.results:
+            if not self._dataset.results:
                 raise ValueError(notes[0] if notes else 'No aligned wafer points to plot.')
             self.trend_page.source_output = self._dataset.path
-            self.trend_page.show_results(self.results)
+            self._show_filtered_results()
+            if not self.results:
+                self._set_status("No linked wafer pairs match the wafer filters.")
+                self.alignment_changed.emit()
+                return
             if notes:
                 self._set_status(f'{len(notes)} alignment notes (hover for details)', '\n'.join(notes))
             else:

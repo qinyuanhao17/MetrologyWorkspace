@@ -9,6 +9,146 @@ from tests.test_spectra_viewer import APP, make_spectrum
 
 
 class SpectraGroupInteractionTests(unittest.TestCase):
+    def test_baseline_and_plot_mode_shortcuts_from_main_and_floating_plot(self):
+        from PyQt6.QtCore import QPointF
+
+        viewer, sources = self.viewer()
+        viewer.show()
+        viewer.activateWindow()
+        viewer.set_spectrum_checks({sources[1].key: False})
+        APP.processEvents()
+        panel = viewer.plot_panels["S"]
+        plot = panel.plot
+        point = plot.getViewBox().mapViewToScene(QPointF(300, .8))
+        QTest.mouseClick(plot.viewport(), Qt.MouseButton.LeftButton, pos=plot.mapFromScene(point))
+        self.assertEqual(viewer._selected_keys, {sources[0].key})
+        QTest.keyClick(plot, Qt.Key.Key_B)
+        self.assertIs(viewer.baseline_spectrum, sources[0])
+        self.assertEqual(viewer.analysis_mode, "residual")
+        viewer.wavelength_start_edit.setFocus()
+        QTest.keyClicks(viewer.wavelength_start_edit, "bc")
+        self.assertEqual(viewer.wavelength_start_edit.text(), "bc")
+        self.assertIs(viewer.baseline_spectrum, sources[0])
+        viewer.wavelength_start_edit.clear()
+        viewer.check_all_spectra()
+        plot.setFocus()
+        for key, mode in ((Qt.Key.Key_O, "original"), (Qt.Key.Key_A, "average"),
+                          (Qt.Key.Key_S, "3sigma"), (Qt.Key.Key_R, "residual")):
+            QTest.keyClick(plot, key, Qt.KeyboardModifier.AltModifier)
+            self.assertEqual(viewer.analysis_mode, mode)
+            self.assertTrue(viewer.analysis_actions[mode].isChecked())
+        floating = viewer.open_plot_window(panel)
+        APP.processEvents()
+        QTest.keyClick(floating.panel.plot, Qt.Key.Key_C)
+        self.assertIsNone(viewer.baseline_spectrum)
+        self.assertEqual(viewer.analysis_mode, "original")
+        QTest.keyClick(floating.panel.plot, Qt.Key.Key_R, Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(viewer.analysis_mode, "original")
+        QTest.keyClick(floating.panel.plot, Qt.Key.Key_A, Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(viewer.analysis_mode, "average")
+
+    def test_residual_skips_only_the_baseline_even_when_another_source_matches_exactly(self):
+        viewer, (baseline, other) = self.viewer()
+        viewer.set_color_mode("sme")
+        main = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(main)
+        checked = viewer.checked_spectra()
+        viewer.set_baseline(baseline.key)
+        for panel in (main, floating.panel):
+            segments = [segment for group in panel.groups for segment in group.segments]
+            self.assertEqual([segment.spectrum_key for segment in segments], [other.key])
+            self.assertTrue((segments[0].y == 0).all())
+        self.assertEqual(viewer.legends["NCS"].count(), 1)
+        self.assertEqual(viewer.checked_spectra(), checked)
+        viewer.set_baseline(other.key)
+        self.assertEqual(main.groups[0].segments[0].spectrum_key, baseline.key)
+        viewer.set_spectrum_checks({baseline.key: False})
+        self.assertFalse(main.groups)
+        self.assertFalse(floating.panel.groups)
+        viewer.set_analysis_mode("original")
+        self.assertEqual(main.groups[0].segments[0].spectrum_key, other.key)
+
+    def test_spectrum_palette_has_sixteen_presets_and_eight_reusable_custom_slots(self):
+        from PyQt6.QtGui import QColor
+        from metrology_app.spectra_color_dialog import SpectrumColorDialog
+
+        viewer, _ = self.viewer()
+        dialog = SpectrumColorDialog(QColor("#112233"), viewer)
+        dialog.show()
+        APP.processEvents()
+        self.assertEqual(len(dialog.swatches), 24)
+        self.assertEqual(len({b.y() for b in dialog.swatches}), 3)
+        self.assertTrue(all(button.isVisible() for button in dialog.swatches))
+        presets = []
+        for button in dialog.swatches[:16]:
+            button.click()
+            presets.append(dialog.currentColor().name())
+        self.assertEqual(len(set(presets)), 16)
+        self.assertEqual(viewer.custom_colors, [None] * 8)
+        dialog.setCurrentColor(QColor("#123456"))
+        dialog.add_color.click()
+        self.assertEqual(viewer.custom_colors[0], "#123456")
+        dialog.swatches[19].click()
+        dialog.setCurrentColor(QColor("#abcdef"))
+        dialog.add_color.click()
+        dialog.reject()
+        reopened = SpectrumColorDialog(QColor("white"), viewer)
+        for index, expected in ((16, "#123456"), (19, "#abcdef"), (0, presets[0])):
+            reopened.swatches[index].click()
+            self.assertEqual(reopened.currentColor().name(), expected)
+
+    def test_picker_marks_only_colors_of_visible_curves(self):
+        from PyQt6.QtGui import QColor
+        from metrology_app.spectra_color_dialog import SpectrumColorDialog, PRESETS
+
+        viewer, _ = self.viewer()
+        viewer.set_color_mode("sme")
+        first, second = viewer.plot_panels["S"].groups
+        viewer.toggle_channel(second.key)
+        viewer.custom_colors[0] = first.color.name()
+        dialog = SpectrumColorDialog(first.color, viewer)
+        for index, color in enumerate((*PRESETS, *viewer.custom_colors)):
+            used = bool(color and QColor(color) == first.color)
+            self.assertEqual(not dialog.swatches[index].icon().isNull(), used)
+        self.assertIn(first.key.sme_name, dialog.swatches[16].toolTip())
+        self.assertIn("In use", dialog.usage.text())
+        dialog.setCurrentColor(second.color)
+        self.assertIn("Available", dialog.usage.text())
+        self.assertTrue(dialog.swatches[16].isEnabled())
+
+    def test_double_click_legend_swatch_updates_curves_and_saved_palette(self):
+        from unittest.mock import patch
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtGui import QColor
+        from metrology_app.spectra_color_dialog import SpectrumColorDialog
+
+        viewer, _ = self.viewer()
+        viewer.show()
+        APP.processEvents()
+        panel = viewer.plot_panels["S"]
+        floating = viewer.open_plot_window(panel)
+        legend = viewer.legends["NCS"]
+        item = legend.item(0)
+        rect = legend.visualItemRect(item)
+        swatch = QPoint(rect.left() + 10, rect.center().y())
+        color = QColor("#294dbc")
+        with patch.object(SpectrumColorDialog, "pick", side_effect=[color, QColor()]) as choose:
+            for _ in range(2):
+                QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton, pos=swatch)
+                self.assertEqual(panel.groups[0].color, color)
+                self.assertEqual(floating.panel.groups[0].color, color)
+                self.assertFalse(viewer.channel_hidden(panel.groups[0].key))
+                self.assertEqual(item.icon().pixmap(24, 14).toImage().pixelColor(10, 2), color)
+            self.assertEqual(choose.call_count, 2)
+        snapshot = viewer.workspace_snapshot()
+        viewer.restore_workspace(snapshot)
+        self.assertEqual(panel.groups[0].color, color)
+        key = panel.groups[0].key
+        text = swatch + QPoint(60, 0)
+        QTest.mouseClick(legend.viewport(), Qt.MouseButton.LeftButton, pos=text)
+        QTest.mouseDClick(legend.viewport(), Qt.MouseButton.LeftButton, pos=text)
+        self.assertTrue(viewer.channel_hidden(key))
+
     def test_chart_flags_apply_to_viewer_group_and_undo_together(self):
         from PyQt6.QtWidgets import QMenu
         viewer, sources = self.viewer()
@@ -137,7 +277,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(viewer.test_flags, {sources[0].key: 12, sources[1].key: -12})
         self.assertFalse(dialog.isVisible())
 
-    def test_folder_colors_use_source_subfolders_at_any_saved_filter_level(self):
+    def test_folder_colors_follow_immediate_children_of_saved_folder_level(self):
         from dataclasses import replace
         from pathlib import Path, PureWindowsPath
         from tempfile import TemporaryDirectory
@@ -158,7 +298,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
                                path=path, key=str(path).casefold())
 
             with patch("metrology_app.sme_spectra.parse_sme_file", side_effect=parse) as reader:
-                viewer.start_loading([left, right, root / "L1"], replace=True)
+                viewer.start_loading([left, right, root], replace=True)
                 deadline = monotonic() + 5
                 while viewer._loader is not None and monotonic() < deadline:
                     QTest.qWait(5)
@@ -172,25 +312,103 @@ class SpectraGroupInteractionTests(unittest.TestCase):
             combo = viewer.folder_level_combo
             self.assertEqual([combo.itemText(i) for i in range(combo.count())],
                              list(map(str, (shared, *shared.parents))))
-            self.assertEqual(viewer.tree.topLevelItemCount(), 1)
-            self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
+            self.assertEqual(viewer.tree.topLevelItemCount(), 2)
+            first, second = (viewer.tree.topLevelItem(i) for i in range(2))
+            self.assertEqual([first.text(0), second.text(0)], ["First", "Second"])
+            self.assertEqual(first.toolTip(0), str(shared / "First"))
+            first.setExpanded(True)
+            self.assertEqual(first.childCount(), 1)
+            first.setCheckState(0, Qt.CheckState.Unchecked)
+            self.assertEqual([s.path.parent for s in viewer.checked_spectra()], [right])
+            first.setCheckState(0, Qt.CheckState.Checked)
             panel = viewer.plot_panels["S"]
             colors = {group.key.category_value: group.color.name() for group in panel.groups}
-            self.assertEqual(set(colors), {str(PureWindowsPath(str(folder))) for folder in (left, right)})
+            self.assertEqual(set(colors), {str(shared / name) for name in ("First", "Second")})
             self.assertEqual(len(set(colors.values())), 2)
 
-            snapshot = viewer.workspace_snapshot()
+            floating = viewer.open_plot_window(panel)
             combo.setCurrentIndex(1)
+            self.assertEqual(viewer.tree.topLevelItemCount(), 1)
+            self.assertEqual(viewer.tree.topLevelItem(0).text(0), "L1")
+            for plot in (panel, floating.panel):
+                self.assertEqual([group.key.category_value for group in plot.groups], [expected_path])
+                self.assertEqual(len(plot.groups[0].segments), 2)
+            snapshot = viewer.workspace_snapshot()
+            combo.setCurrentIndex(0)
             self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
             viewer.restore_workspace(snapshot)
+            self.assertEqual(combo.currentData(), str(shared.parent))
+            self.assertEqual([group.key.category_value for group in panel.groups], [expected_path])
+            combo.setCurrentIndex(0)
             self.assertEqual(combo.currentData(), expected_path)
-            self.assertEqual(viewer.tree.topLevelItem(0).text(0), expected_path)
+            self.assertEqual(viewer.tree.topLevelItem(0).text(0), "First")
             self.assertEqual({group.key.category_value: group.color.name() for group in panel.groups}, colors)
             sources = viewer.catalog.spectra[:1]
             viewer.apply_load_result(LoadResult(sources, ()), replace=True, folders=(left,))
             single = PureWindowsPath(str(left.resolve()))
             self.assertEqual([combo.itemText(i) for i in range(combo.count())],
                              list(map(str, (single, *single.parents))))
+
+    def test_folder_choices_include_every_single_child_until_branch_or_leaf(self):
+        from dataclasses import replace
+        from pathlib import Path, PureWindowsPath
+
+        viewer, _ = self.viewer()
+        root = Path.cwd() / "batch"
+        end = root / "Only" / "Nested" / "Run"
+        viewer.group_by_combo.setCurrentIndex(viewer.group_by_combo.findData("folder"))
+        viewer.set_color_mode("folder")
+        combo = viewer.folder_level_combo
+        for paths in ((end / "one.sme",), (root / "root.sme", end / "A/one.sme", end / "B/two.sme")):
+            sources = tuple(replace(make_spectrum(i), path=path) for i, path in enumerate(paths, 1))
+            viewer.apply_load_result(LoadResult(sources, ()), replace=True, folders=(root,))
+            viewer.check_all_spectra()
+            levels = [str(PureWindowsPath(str(folder))) for folder in (end, *end.parents)]
+            self.assertEqual([combo.itemData(i) for i in range(combo.count())], levels)
+            for index in (3, 2, 1, 0):
+                combo.setCurrentIndex(index)
+                self.assertEqual(len(viewer.checked_spectra()), len(paths))
+                self.assertEqual({viewer.tree.topLevelItem(i).toolTip(0)
+                                  for i in range(viewer.tree.topLevelItemCount())},
+                                 {group.key.category_value for group in viewer.plot_panels["S"].groups})
+            self.assertEqual(combo.currentData(), levels[0])
+            if len(paths) > 1:
+                self.assertEqual(viewer.tree.topLevelItemCount(), 3)
+
+    def test_folder_color_is_shared_across_channels_and_root_files_stay_separate(self):
+        from dataclasses import replace
+        from pathlib import Path, PureWindowsPath
+
+        viewer, _ = self.viewer()
+        root = Path("D:/spectra")
+        sources = []
+        for index, name in enumerate(("root.sme", "A/one.sme", "A/deeper/two.sme", "B/three.sme"), 1):
+            source = make_spectrum(index)
+            channel = source.channels[0]
+            if index == 3:
+                channel = replace(channel, metadata={**channel.metadata, "channel_id": 2})
+            sources.append(replace(source, path=root / name, channels=(channel,)))
+        viewer.apply_load_result(LoadResult(tuple(sources), ()), replace=True, folders=(root,))
+        viewer.check_all_spectra()
+        viewer.set_color_mode("folder")
+        self.assertFalse(viewer.folder_level_combo.isHidden())
+        colors = {}
+        for group in viewer.plot_panels["S"].groups:
+            colors.setdefault(PureWindowsPath(group.key.category_value).name, []).append(group.color.name())
+        self.assertEqual(set(colors), {"spectra", "A", "B"})
+        self.assertEqual(len(colors["A"]), 2)
+        self.assertEqual(colors["A"][0], colors["A"][1])
+        self.assertEqual(len({values[0] for values in colors.values()}), 3)
+        from unittest.mock import patch
+        from PyQt6.QtGui import QColor
+        from metrology_app.spectra_color_dialog import SpectrumColorDialog
+        groups = viewer.plot_panels["S"].groups
+        key = next(g.key for g in groups if PureWindowsPath(g.key.category_value).name == "A")
+        with patch.object(SpectrumColorDialog, "pick", return_value=QColor("#124589")):
+            viewer._choose_legend_color(key)
+        for group in viewer.plot_panels["S"].groups:
+            folder = PureWindowsPath(group.key.category_value).name
+            self.assertEqual(group.color.name(), "#124589" if folder == "A" else colors[folder][0])
 
     def test_click_point_then_enter_multi_digit_flag_and_reject_invalid_prefix(self):
         from PyQt6.QtCore import QPointF
@@ -479,10 +697,10 @@ class SpectraGroupInteractionTests(unittest.TestCase):
 
     def test_highlight_hidden_channels_and_batched_sme_colours_preserve_samples(self):
         viewer, sources = self.viewer()
-        from metrology_app.spectra_plots import CurveGroup, CurveSegment
+        from metrology_app.spectra_plots import CurveGroup, CurveSegment, SpectrumPlotPanel
         from PyQt6.QtGui import QColor
         import numpy as np
-        panel = viewer.plot_panels['psi_delta']
+        panel = SpectrumPlotPanel("Dual", dual=True, parent=viewer)
         groups = [CurveGroup(i,QColor('#0077bb'),(CurveSegment(str(i),np.arange(4.),np.arange(4.)+i),))
                   for i in range(40)]
         panel.set_curves(groups,secondary=groups)

@@ -462,7 +462,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         lot.setExpanded(True)
         APP.processEvents()
         self.assertAlmostEqual(self.window.main_splitter.sizes()[0] /
-                               sum(self.window.main_splitter.sizes()), .25, delta=.03)
+                               sum(self.window.main_splitter.sizes()), 1 / 8, delta=.01)
         self.assertEqual(pad.childCount(), 0)
         rect = tree.visualItemRect(pad)
         arrow = QPoint(rect.left() - tree.indentation() // 2, rect.center().y())
@@ -868,8 +868,8 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.check_all_spectra()
         panel = self.window.plot_panels["S"]
         floating = self.window.open_plot_window(panel)
-        dual = self.window.plot_panels["psi_delta"]
-        dual.secondary.setYRange(25, 35, padding=0)
+        delta = self.window.plot_panels["delta"].plot.getViewBox()
+        delta.setYRange(25, 35, padding=0)
         for target in (panel, floating.panel):
             target.plot.setXRange(250, 350, padding=0)
             target.plot.setYRange(.72, .85, padding=0)
@@ -877,7 +877,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         floating_unaffected = floating.panel.plot.listDataItems()[1]
         self.window.select_spectrum_keys({self.spectra[0].key})
         self.window.uncheck_selected_spectra()
-        self.assertEqual(dual.secondary.viewRange()[1], [25, 35])
+        self.assertEqual(delta.viewRange()[1], [25, 35])
         self.assertIn(unaffected, panel.plot.listDataItems())
         self.assertIn(floating_unaffected, floating.panel.plot.listDataItems())
         self.assertEqual({s.spectrum_key for g in panel.groups for s in g.segments},
@@ -1264,7 +1264,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         legend_colours = [self.window.legends["NCS"].item(index).icon().pixmap(24, 14)
                           .toImage().pixelColor(10, 7).name() for index in range(10)]
         self.assertEqual([group.color.name() for group in groups], legend_colours)
-        for panel in (self.window.plot_panels["psi_delta"],
+        for panel in (self.window.plot_panels["psi"], self.window.plot_panels["delta"],
                       *self.window.mueller_panel.mij_plots.values()):
             self.assertEqual([group.color.name() for group in panel.groups], legend_colours)
         self.window.toggle_channel(groups[0].key)
@@ -1663,7 +1663,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.select_spectrum_keys({self.spectra[0].key})
         matrix = self.window.mueller_panel.mij_plots["M01"]
         floating = self.window.open_plot_window(matrix)
-        for panel in (self.window.plot_panels["S"], self.window.plot_panels["psi_delta"], matrix, floating.panel):
+        for panel in (self.window.plot_panels["S"], self.window.plot_panels["psi"], self.window.plot_panels["delta"], matrix, floating.panel):
             with self.subTest(plot=panel.title, floating=panel is floating.panel):
                 colors = [group.color.name() for group in panel.groups]
                 self.assertEqual(len(set(colors)), 2)
@@ -1704,8 +1704,6 @@ class SpectraViewerTreeTests(unittest.TestCase):
                   floating_s.panel, floating_mueller.panel)
         for panel in panels:
             panel.plot.getViewBox().setRange(xRange=(250, 350), yRange=(-100, -90), padding=0)
-        secondary = self.window.plot_panels["psi_delta"].secondary
-        secondary.setYRange(-100, -90, padding=0)
 
         QTest.mouseClick(self.window.view_all_button, Qt.MouseButton.LeftButton)
         APP.processEvents()
@@ -1716,8 +1714,6 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 self.assertEqual(view.viewRange()[0], [200, 400])
                 self.assertGreater(view.viewRange()[1][0], -90)
                 self.assertTrue(view.autoRangeEnabled()[1])
-        self.assertGreater(secondary.viewRange()[1][0], -90)
-        self.assertTrue(secondary.autoRangeEnabled()[1])
         self.assertEqual(self.window.checked_spectra(), checked)
         self.assertEqual({item.data(0, ROLE_KEY) for item in self.window.tree.selectedItems()}, selected)
         self.assertEqual(floating_s.panel.selected_keys, selected)
@@ -1763,7 +1759,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         axes = (
             (self.window.plot_panels["S"], "left"),
             (self.window.mueller_panel.mij_plots["M12"], "left"),
-            (self.window.plot_panels["psi_delta"], "right"),
+            (self.window.plot_panels["delta"], "left"),
         )
         for panel, side in axes:
             with self.subTest(plot=panel.title, side=side):
@@ -1875,28 +1871,121 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.assertGreater(self.window.left_plot_splitter.handleWidth(), 0)
         self.assertIsInstance(self.window.mueller_panel.plot_splitter, QSplitter)
 
-    def test_legend_resize_gives_extra_height_to_lists(self):
+    def test_duplicate_and_empty_legends_collapse_and_drag_back_without_hiding_plots(self):
+        self.window.check_all_spectra()
+        self.window.resize(1500, 900)
+        self.window.show()
+        APP.processEvents()
+        splitter = self.window.legend_splitter
+        self.assertGreater(splitter.sizes()[0], 0)
+        self.assertEqual(splitter.sizes()[1:], [0, 0, 0])
+        self.assertTrue(all(panel.isVisible() for panel in self.window.plot_panels.values()))
+        self.assertTrue(all(splitter.handle(i).isVisible() for i in range(1, 4)))
+        handle = splitter.handle(1)
+        start = handle.rect().center()
+        end = start - QPoint(0, 150)
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(handle, end)
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=end)
+        APP.processEvents()
+        self.assertGreater(splitter.sizes()[1], 0)
+        self.window.set_color_mode("sme")
+        self.assertGreater(splitter.sizes()[1], 0)
+        self.window.view_actions["mueller"].setChecked(False)
+        APP.processEvents()
+        self.assertGreater(splitter.sizes()[1], 0)
+        self.assertGreater(splitter.sizes()[2], 0)
+        self.assertEqual(splitter.sizes()[3], 0)
+        self.window.view_actions["mueller"].setChecked(True)
+        APP.processEvents()
+        self.assertEqual(splitter.sizes()[1:], [0, 0, 0])
+
+    def test_distinct_legends_stay_open_and_empty_mueller_collapses(self):
+        source = make_spectrum(3, wafer="Other")
+        other = replace(source, channels=(replace(source.channels[0], spectrum_type="ellipsometry"),))
+        self.window.apply_load_result(LoadResult((self.spectra[0], other), ()), replace=True)
+        self.window.check_all_spectra()
+        self.window.show()
+        APP.processEvents()
+        splitter = self.window.legend_splitter
+        self.assertTrue(all(size > 0 for size in splitter.sizes()[:3]))
+        self.assertEqual(splitter.sizes()[3], 0)
+        self.window.set_spectrum_checks({self.spectra[0].key: False})
+        APP.processEvents()
+        self.assertEqual(splitter.sizes()[0], 0)
+        self.assertTrue(all(size > 0 for size in splitter.sizes()[1:3]))
+
+    def test_compact_spectrum_column_and_standard_legend_handles(self):
+        self.window.check_all_spectra()
+        self.window.resize(1560, 860)
+        self.window.show()
+        APP.processEvents()
+        legend = self.window.legend_splitter
+        self.assertEqual(legend.handleWidth(), self.window.left_plot_splitter.handleWidth())
+        self.assertEqual(legend.styleSheet(), "")
+        panels = self.window.plot_panels
+        for name, panel in panels.items():
+            self.assertLess(panel.plot.getAxis("right").width(), 12)
+            bottom = panel.plot.getAxis("bottom")
+            self.assertTrue(bottom.style["showValues"])
+            self.assertEqual(bottom.label.isVisible(), name == "reflectance")
+        self.window.view_actions["reflectance"].setChecked(False)
+        APP.processEvents()
+        self.assertTrue(panels["delta"].plot.getAxis("bottom").label.isVisible())
+        floating = self.window.open_plot_window(panels["N"])
+        self.assertTrue(floating.panel.plot.getAxis("bottom").label.isVisible())
+
+    def test_vertical_legends_and_paired_psi_delta_plots(self):
+        self.window.check_all_spectra()
         self.window.resize(1500, 950)
         self.window.show()
         APP.processEvents()
+        column = self.window.legend_splitter
         splitter = self.window.legend_plot_splitter
+        self.assertEqual(splitter.orientation(), Qt.Orientation.Horizontal)
+        self.assertIs(splitter.widget(0), column)
+        self.assertEqual(column.orientation(), Qt.Orientation.Vertical)
+        names = ["Mueller", "NCS", "Psi Delta", "Reflectance"]
+        self.assertEqual([column.widget(i) for i in range(column.count())],
+                         [self.window.legend_sections[name] for name in names])
+        plots = self.window.left_plot_splitter
+        widths = [self.window.main_splitter.widget(0).width(), column.width(),
+                  plots.width(), self.window.mueller_panel.width()]
+        for size, fraction in zip(widths, (.125, .15, .2, .525)):
+            self.assertAlmostEqual(size / sum(widths), fraction, delta=.015)
+        self.assertGreater(self.window.mueller_panel.width(), 2 * plots.width())
+        self.assertEqual(plots.count(), 5)
+        stack = plots.widget(3)
+        psi, delta = (self.window.plot_panels[key] for key in ("psi", "delta"))
+        self.assertIs(psi.parent(), stack)
+        self.assertIs(delta.parent(), stack)
+        self.assertLess(psi.y(), delta.y())
+        self.assertAlmostEqual(psi.height(), delta.height(), delta=1)
+        QTest.mouseDClick(delta.plot.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        floating = self.window.floating_plot_windows[psi]
+        QTest.mouseDClick(psi.plot.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        self.assertIs(self.window.floating_plot_windows[psi], floating)
+        APP.processEvents()
+        self.assertEqual(len(self.window.floating_plot_windows), 1)
+        self.assertEqual([panel.title for panel in floating.panels], ["Psi", "Delta"])
+        self.assertLess(floating.panels[0].y(), floating.panels[1].y())
+        for key, enlarged in zip(("psi", "delta"), floating.panels):
+            panel = self.window.plot_panels[key]
+            self.assertIsNone(panel.secondary)
+            self.assertGreater(panel.height(), 0)
+            expected = self.spectra[0].channels[0].series(key)
+            np.testing.assert_array_equal(panel.groups[0].segments[0].y, expected)
+            np.testing.assert_array_equal(enlarged.groups[0].segments[0].y, expected)
         splitter.setSizes([125, 700])
         APP.processEvents()
-        titles = {name: section.findChild(QLabel, "navigationLabel")
-                  for name, section in self.window.legend_sections.items()}
-        before = {name: (title.geometry(), self.window.legends[name].height())
-                  for name, title in titles.items()}
-
+        before = [self.window.legends[name].width() for name in names]
         splitter.setSizes([390, 435])
         APP.processEvents()
-
-        for name, title in titles.items():
-            with self.subTest(legend=name):
-                title_geometry, list_height = before[name]
-                legend = self.window.legends[name]
-                self.assertEqual(title.geometry(), title_geometry)
-                self.assertGreater(legend.height(), list_height + 100)
-                self.assertEqual(legend.geometry().bottom(), self.window.legend_sections[name].rect().bottom())
+        for name, width in zip(names, before):
+            self.assertGreater(self.window.legends[name].width(), width + 100)
+        self.window.view_actions["psi_delta"].setChecked(False)
+        self.assertEqual(plots.count(), 4)
+        self.assertFalse(self.window.legends["Psi Delta"].isVisible())
 
     def test_mueller_wavelength_major_labels_are_uniform_at_full_and_zoomed_ranges(self):
         axis = self.window.mueller_panel.mij_plots["M00"].plot.getAxis("bottom")
@@ -1913,7 +2002,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.show()
         APP.processEvents()
         main = self.window.main_splitter
-        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), .25, delta=.03)
+        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), 1 / 8, delta=.01)
 
         handle = main.handle(1)
         center = handle.rect().center()
@@ -1926,7 +2015,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.assertEqual(main.sizes()[0], 0)
         QTest.mouseDClick(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
         APP.processEvents()
-        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), .25, delta=.03)
+        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), 1 / 8, delta=.01)
         splitters = (main, self.window.plot_splitter, self.window.left_plot_splitter,
                      self.window.legend_splitter, self.window.mueller_panel.plot_splitter,
                      *self.window.mueller_panel.row_splitters)
@@ -1939,7 +2028,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 QTest.mouseDClick(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
                 APP.processEvents()
                 self.assertTrue(all(s > 0 for s in splitter.sizes()))
-        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), .25, delta=.03)
+        self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), 1 / 8, delta=.01)
 
     def test_zoom_clips_each_spectrum_without_changing_gaps_bounds_or_source_samples(self):
         self.window.check_all_spectra()

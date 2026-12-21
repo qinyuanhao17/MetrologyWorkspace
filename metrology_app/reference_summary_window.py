@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .appearance import fit_window_to_screen, help_title_label
+from .background_task import LatestTask
 from .cdsem1 import merge_cdsem1
 from .reference_alignment import aligned_raw_analysis_frame, ordered_source_pairs
 from .reference_merge import merge, scan_reference_files
@@ -184,6 +185,13 @@ class _SummaryBrowser(QTextBrowser):
         return None
 
 
+def _prepare_analysis_backend(_request, _cancelled):
+    # Font discovery and interpolation imports are expensive. Keep all Qt
+    # imports and widget construction in _load_analysis on the GUI thread.
+    from .plot import WaferPlot
+    return WaferPlot
+
+
 class ReferenceSummaryWindow(QMainWindow):
     """Select vendor exports, run in the background, and review a compact report."""
 
@@ -209,6 +217,9 @@ class ReferenceSummaryWindow(QMainWindow):
         self._aligned_inputs = None
         self._aligned_raw = None
         self._analysis = None
+        self._backend_ready = False
+        self._analysis_loader = LatestTask(
+            _prepare_analysis_backend, self._backend_loaded, self._backend_failed, self)
         self._saved_analysis_ui = None
         self._build_ui()
         self._vendor_changed()
@@ -237,8 +248,23 @@ class ReferenceSummaryWindow(QMainWindow):
         return self._analysis
 
     def _analysis_tab_opened(self, index):
-        if index >= self._first_analysis_tab:
+        if index < self._first_analysis_tab or self._analysis is not None:
+            return
+        if self._backend_ready:
             self._load_analysis()
+        else:
+            self._prepare_analysis()
+
+    def _prepare_analysis(self):
+        if self._analysis is None and not self._backend_ready and not self._analysis_loader.busy:
+            self._analysis_loader.submit(None)
+
+    def _backend_loaded(self, _backend):
+        self._backend_ready = True
+        self._analysis_tab_opened(self.tabs.currentIndex())
+
+    def _backend_failed(self, message):
+        self.statusBar().showMessage(f"Cannot load analysis: {message}")
 
     def _load_analysis(self):
         if self._analysis is not None:
@@ -317,7 +343,9 @@ class ReferenceSummaryWindow(QMainWindow):
         self.tabs.addTab(self.trend_page, '3. XY Bias')
         self._first_analysis_tab = self.tabs.count()
         for title in self.ANALYSIS_TAB_TITLES:
-            self.tabs.addTab(QWidget(), title)
+            placeholder = QLabel("Loading analysis…")
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tabs.addTab(placeholder, title)
         self.setCentralWidget(self.tabs)
         self.alignment.plotted.connect(lambda: self.tabs.setCurrentIndex(2))
         self.file_menu = self.menuBar().addMenu("File")
@@ -344,6 +372,8 @@ class ReferenceSummaryWindow(QMainWindow):
         self.addAction(cancel_action)
 
     def _refresh_analysis(self):
+        if self.alignment.links:
+            self._prepare_analysis()
         results = self.alignment.results or None
         if results is not self._aligned_results:
             try:
@@ -1027,6 +1057,7 @@ class ReferenceSummaryWindow(QMainWindow):
         if self._analysis is not None and not self._analysis.close():
             event.ignore()
             return
+        self._analysis_loader.close()
         self.document.closed()
         self.trend_page.close()
         super().closeEvent(event)

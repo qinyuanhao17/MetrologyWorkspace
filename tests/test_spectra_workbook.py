@@ -624,6 +624,22 @@ class SpectraWorkbookTests(unittest.TestCase):
             reopened.close()
             APP.processEvents()
 
+    def test_legacy_psi_delta_ranges_reopen_as_two_panels(self):
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        viewer.apply_load_result(LoadResult((make_spectrum(1),), ()), replace=True)
+        viewer.check_all_spectra()
+        draft = snapshot(viewer)
+        ranges = draft.states["ui"]["ranges"]
+        ranges.pop("psi")
+        ranges.pop("delta")
+        ranges["psi_delta"] = {"range": [[210, 345], [10, 40]], "auto": [0, 0],
+                               "secondary": {"range": [None, [-50, 75]], "auto": [1, 0]}}
+        restore(viewer, draft)
+        for key, y in (("psi", [10, 40]), ("delta", [-50, 75])):
+            self.assertEqual(viewer.plot_panels[key].plot.getViewBox().viewRange(), [[210, 345], y])
+
     def test_embedded_spectra_round_trip_preserves_samples_and_view_choices(self):
         viewer, restored = SpectraViewerWindow(), SpectraViewerWindow()
         try:
@@ -635,7 +651,7 @@ class SpectraWorkbookTests(unittest.TestCase):
             viewer.select_spectrum_keys({sources[1].key})
             key = viewer.plot_panels["S"].groups[0].key
             viewer.toggle_channel(key)
-            viewer.plot_panels["psi_delta"].secondary.setYRange(-50, 75, padding=0)
+            viewer.plot_panels["delta"].plot.getViewBox().setYRange(-50, 75, padding=0)
             draft = snapshot(viewer)
             restore(restored, draft)
             self.assertEqual(restored._checked_keys, viewer._checked_keys)
@@ -644,7 +660,7 @@ class SpectraWorkbookTests(unittest.TestCase):
             self.assertEqual(restored.analysis_mode, "residual")
             self.assertEqual(restored.color_mode, "sme")
             self.assertEqual(restored._hidden_channel_keys, viewer._hidden_channel_keys)
-            self.assertEqual(restored.plot_panels["psi_delta"].secondary.viewRange()[1], [-50, 75])
+            self.assertEqual(restored.plot_panels["delta"].plot.getViewBox().viewRange()[1], [-50, 75])
             for a, b in zip(viewer.catalog.spectra, restored.catalog.spectra):
                 self.assertEqual(a.identity, b.identity)
                 self.assertEqual(a.key, b.key)

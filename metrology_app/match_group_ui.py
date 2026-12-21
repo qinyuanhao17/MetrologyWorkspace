@@ -405,8 +405,9 @@ class _FilterValuePool(QListWidget):
 
 
 class ColumnFilterDialog(QDialog):
-    def __init__(self, name, series, spec, parent):
+    def __init__(self, name, series, spec, parent, *, select_all_by_default=False):
         super().__init__(parent)
+        self._select_all_by_default = select_all_by_default
         self.setWindowTitle(f"Filter · {name}")
         self.resize(700, 510)
         layout = QVBoxLayout(self)
@@ -523,7 +524,7 @@ class ColumnFilterDialog(QDialog):
     def _update_pools(self, criteria):
         rule = {**criteria, "values": self._value_filter}
         selected = set(self._labels[filter_mask(self._series, rule)]) if (
-            criteria or self._value_filter is not None) else set()
+            self._select_all_by_default or criteria or self._value_filter is not None) else set()
         if selected == self._pool_values:
             return
         self._pool_values = selected
@@ -544,13 +545,16 @@ class ColumnFilterDialog(QDialog):
             self.search.clear()
         else:
             selected = self._pool_values - values
-        self._apply_pool_filter([value for value in self._labels if value in selected] or None)
+        values = [value for value in self._labels if value in selected]
+        self._apply_pool_filter(values if self._select_all_by_default else values or None)
 
     def _swap_pools(self):
         self.search.clear()
         self._apply_pool_filter([value for value in self._labels if value not in self._pool_values])
 
     def _apply_pool_filter(self, values):
+        if self._select_all_by_default and len(values) == len(self._labels):
+            values = None
         self._value_filter = values
         for field in (self.query, self.minimum, self.maximum):
             with QSignalBlocker(field):

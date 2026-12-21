@@ -12,60 +12,154 @@ APP = QApplication.instance() or QApplication([])
 
 
 class ReferenceAlignmentTests(unittest.TestCase):
-    def filter_wafers(self, widget, query="", *, restore=False, pick=None, cancel=False):
+    def test_ref_data_waits_without_blocking_and_respects_the_current_tab(self):
+        from threading import Event
+        from time import monotonic
         from unittest.mock import patch
-        from PyQt6.QtWidgets import QDialog, QCheckBox, QPushButton
+        from PyQt6.QtTest import QTest
+        from metrology_app import reference_summary_window as ui
+
+        release = Event()
+        with patch.object(ui, "_prepare_analysis_backend", side_effect=lambda *_: release.wait(5)):
+            window = ui.ReferenceSummaryWindow()
+            window.document.force_close = True
+            self.addCleanup(window.close)
+            self.addCleanup(release.set)
+            page = window.alignment
+            frame = pd.DataFrame({"Wafer ID": ["W1"], "X(mm)": [1], "Y(mm)": [2], "CD": ["2.00"]})
+            page.ref.set_frame(frame)
+            page.raw.set_frame(frame)
+            page.link_aligned()
+            page.draw()
+            self.assertTrue(window._analysis_loader.busy)
+            window.tabs.setCurrentIndex(3)
+            self.assertIsNone(window._analysis)
+            window.tabs.setCurrentIndex(2)
+            release.set()
+            deadline = monotonic() + 5
+            while window._analysis_loader.busy and monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertFalse(window._analysis_loader.busy)
+            self.assertIsNone(window._analysis)
+            self.assertEqual(window.tabs.currentIndex(), 2)
+            window.tabs.setCurrentIndex(3)
+            self.assertIsNotNone(window._analysis)
+            self.assertEqual(window.analysis.reference_model.document_frame()["CD"].tolist(), ["2.00"])
+
+    def filter_wafers(self, widget, query="", *, cancel=False):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QDialog, QPushButton
         from metrology_app.match_group_ui import ColumnFilterDialog
 
         def edit(dialog):
-            if not query and pick is None and dialog.findChild(QPushButton, "removeColumnFilter"):
+            if not query and dialog.findChild(QPushButton, "removeColumnFilter"):
                 dialog.findChild(QPushButton, "removeColumnFilter").click()
             else:
                 dialog.query.setText(query)
-            if pick is not None:
-                pool = dialog.available_pool
-                item = next(pool.item(i) for i in range(pool.count()) if pool.item(i).text().startswith(pick))
-                item.setSelected(True)
-                dialog.to_filter.click()
-            if restore:
-                dialog.findChild(QCheckBox, "restoreMatchingWafers").setChecked(True)
             return QDialog.DialogCode.Rejected if cancel else QDialog.DialogCode.Accepted
 
         with patch.object(ColumnFilterDialog, "exec", edit):
             widget.filter_button.click()
 
-    def test_recover_individual_wafer_keeps_new_link_and_respects_other_hidden_rows(self):
+    def test_wafer_filter_starts_full_and_remembers_partial_and_empty_selections(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QDialog
+        from metrology_app.match_group_ui import ColumnFilterDialog
         from metrology_app.reference_alignment_ui import ReferenceAlignmentPage, CoordinateTrendPage
 
         page = ReferenceAlignmentPage(CoordinateTrendPage())
         self.addCleanup(page.close)
-        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["A", "B", "C"]}))
-        page.raw.set_frame(pd.DataFrame({"Wafer ID": ["X", "Y", "Z"]}))
-        refs = page.ref_wafers
-        a, b, c = refs.keys()
-        x = page.raw_wafers.keys()[0]
-        page.set_link(a, x)
-        refs.setCurrentRow(0)
-        refs.item(1).setSelected(True)
-        refs.delete_button.click()
-        self.assertEqual(refs.visible_keys(), [c])
-        page.set_link(c, x)
-        page.ref.hide_source_rows({4})
-        self.filter_wafers(refs, pick="A", restore=True, cancel=True)
-        self.assertEqual(refs.visible_keys(), [c])
-        self.filter_wafers(refs, pick="A", restore=True)
-        self.assertEqual(refs.visible_keys(), [a])
-        self.filter_wafers(refs)
-        self.assertEqual(page.links, {c: x})
-        self.assertEqual(refs.visible_keys(), [a, c])
-        self.assertEqual(page.ref.view.model().rows, (1,))
-        self.assertEqual(list(page._csv_groups()[0]), [a, c])
-        refs.sort_by.setCurrentIndex(2)
-        self.assertEqual(refs.visible_keys(), [c, a])
-        page.recover_sort()
-        self.assertEqual(refs.visible_keys(), [a, c])
+        for sheet, widget in ((page.ref, page.ref_wafers), (page.raw, page.raw_wafers)):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": ["A", "B"]}))
 
-    def test_wafer_views_sort_filter_delete_and_recover_without_rewriting_sources(self):
+            def edit(dialog):
+                pool = dialog.filter_pool
+                self.assertEqual([pool.item(i).text() for i in range(pool.count())], expected)
+                self.assertEqual(dialog.available_pool.count(), 2 - len(expected))
+                if expected:
+                    pool.item(0).setSelected(True)
+                    dialog.to_available.click()
+                else:
+                    dialog.swap_pools.click()
+                return QDialog.DialogCode.Accepted
+
+            self.filter_wafers(widget)
+            self.assertEqual(sheet.wafer_filter, {})
+            with patch.object(ColumnFilterDialog, "exec", edit):
+                for expected, remaining in ((["A", "B"], ["B"]), (["B"], []), ([], ["A", "B"])):
+                    page._edit_wafer_filter(widget)
+                    self.assertEqual([key[0] for key in widget.visible_keys() if key], remaining)
+            self.assertEqual(sheet.wafer_filter, {})
+
+    def test_wafer_filters_refresh_all_analysis_tabs_and_survive_reopen(self):
+        from metrology_app.reference_summary_window import ReferenceSummaryWindow
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        page = window.alignment
+        for sheet, prefix in ((page.ref, "R"), (page.raw, "D")):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": [prefix + n for n in "123"],
+                                          "Die Seq": [1, 1, 1], "X(mm)": [1, 2, 3],
+                                          "Y(mm)": [0, 0, 0], "CD": ["1.00", "2.10", "3"]}))
+        page.link_aligned()
+        links = page.links.copy()
+        page.draw()
+        analysis = window.analysis
+
+        def check(ids):
+            self.assertEqual(page.links, links)
+            self.assertEqual([raw[0] for _, raw, _ in page.results], ids)
+            self.assertEqual([raw[0] for _, raw, _ in window.trend_page._results], ids)
+            for model in (analysis.reference_model, analysis.raw_model):
+                self.assertEqual(model.document_frame().get("Wafer ID", pd.Series(dtype=str)).tolist(), ids)
+            for chart in (analysis.correlation_page, analysis.sequence_page,
+                          analysis.plot_page, analysis.radius_page):
+                expected = ids * 2 if chart in (analysis.correlation_page, analysis.sequence_page) else ids
+                self.assertEqual(chart.frame.get("Wafer ID", pd.Series(dtype=str)).tolist(), expected)
+
+        check(["D1", "D2", "D3"])
+        self.filter_wafers(page.ref_wafers, "R2", cancel=True)
+        check(["D1", "D2", "D3"])
+        self.filter_wafers(page.ref_wafers, "R2")
+        check(["D2"])
+        page.draw()
+        check(["D2"])
+        self.filter_wafers(page.raw_wafers, "D3")
+        check([])
+        self.filter_wafers(page.ref_wafers)
+        check(["D3"])
+        snapshot = window.workspace_snapshot()
+        window.restore_workspace(snapshot)
+        check(["D3"])
+        self.filter_wafers(page.raw_wafers)
+        check(["D1", "D2", "D3"])
+        self.assertEqual(page.ref.frame()["CD"].tolist(), ["1.00", "2.10", "3"])
+
+    def test_old_deleted_wafer_reopens_as_a_reversible_filter(self):
+        from metrology_app.reference_summary_window import ReferenceSummaryWindow
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        page = window.alignment
+        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["A", "B"]}))
+        page.raw.set_frame(pd.DataFrame({"Wafer ID": ["X", "Y"]}))
+        page.link_aligned()
+        original = page.links.copy()
+        snapshot = window.workspace_snapshot()
+        entry = snapshot.states["ui"]["outputs"][0]
+        pair = entry["links"].pop(0)
+        entry["ref"].pop("wafer_filter")
+        entry["ref"]["deleted_wafers"] = [pair[0]]
+        entry["suspended_links"] = [pair]
+        window.restore_workspace(snapshot)
+        self.assertEqual([key[0] for key in page.ref_wafers.visible_keys()], ["B"])
+        self.filter_wafers(page.ref_wafers)
+        self.assertEqual(page.ref_wafers.visible_keys(), list(original))
+        self.assertEqual(page.links, original)
+
+    def test_wafer_views_sort_and_filter_without_rewriting_sources(self):
         from PyQt6.QtCore import Qt
         from PyQt6.QtTest import QTest
         from metrology_app.reference_summary_window import ReferenceSummaryWindow
@@ -84,26 +178,13 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.filter_wafers(ref, "L")
         self.assertEqual([key[0] for key in ref.visible_keys()], ["R2", "R10"])
         self.assertEqual(page.ref.view.model().rows, (3, 1, 2))
-        ref.selectAll()
-        ref.delete_button.click()
-        self.assertEqual(ref.visible_keys(), [])
-        self.filter_wafers(ref)
-        self.assertEqual([key[0] for key in ref.visible_keys()], ["R3"])
-        self.assertEqual(page.ref.view.model().rows, (4,))
-        self.assertEqual(len(page.links), 1)
-        self.assertEqual(page.ref.frame()["CD"].tolist(), ["1.00", "2.10", "3", "4"])
-        raw.setCurrentRow(2)
-        QTest.keyClick(raw, Qt.Key.Key_Delete)
-        self.assertFalse(page.links)
-        restored = ReferenceSummaryWindow()
-        restored.document.force_close = True
-        self.addCleanup(restored.close)
-        restored.restore_workspace(window.workspace_snapshot())
-        page = restored.alignment
-        self.assertEqual([key[0] for key in page.ref_wafers.visible_keys() if key], ["R3"])
-        self.filter_wafers(page.ref_wafers, restore=True)
-        self.filter_wafers(page.raw_wafers, restore=True)
+        ref.setCurrentRow(1)
+        QTest.keyClick(ref, Qt.Key.Key_Delete)
         self.assertEqual(page.links, original)
+        self.assertEqual([key[0] for key in ref.visible_keys()], ["R2", "R10"])
+        self.assertEqual(page.ref.frame()["CD"].tolist(), ["1.00", "2.10", "3", "4"])
+        self.filter_wafers(ref)
+        ref.sort_by.setCurrentIndex(0)
         self.assertIs(page.ref.view.model(), page.ref.model)
         self.assertEqual(page.ref.source_rows, [2, 3, 4, 5])
 
