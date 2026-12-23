@@ -1,12 +1,15 @@
 """Application shell that supervises independent analysis components."""
 
+from dataclasses import dataclass
 from datetime import datetime
 import logging
 import platform
 from pathlib import Path
 import sys
 import traceback
+import weakref
 
+from PyQt6 import sip
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import (
     QAction, QColor, QFont, QFontDatabase, QIcon, QPainter, QPen, QPixmap,
@@ -96,6 +99,13 @@ class _ShellScrollArea(QScrollArea):
                            + self.horizontalScrollBar().sizeHint().height()
                            + 2*self.frameWidth())
         return hint
+
+
+@dataclass
+class _ActivityTarget:
+    component_id: str
+    instance: weakref.ReferenceType
+    path: Path | None = None
 
 
 class MainWindow(QMainWindow):
@@ -286,6 +296,7 @@ class MainWindow(QMainWindow):
         ))
         self.activity = QListWidget(objectName="activityLog")
         self.activity.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.activity.itemDoubleClicked.connect(self._open_activity)
         layout.addWidget(self.activity, 1)
         return panel
 
@@ -368,6 +379,7 @@ class MainWindow(QMainWindow):
         serial = self._instance_serial[component_id]
         label = spec.title if serial == 1 else f"{spec.title} #{serial}"
         if hasattr(widget, "document"):
+            widget.document.activity_label = label
             widget.document.refresh_identity()
         else:
             widget.setWindowTitle(f"{APPLICATION_NAME} — {label}")
@@ -383,7 +395,9 @@ class MainWindow(QMainWindow):
         style_titlebar(widget, get_settings()["theme"])
         widget.raise_()
         widget.activateWindow()
-        self.record("Window", f"Opened {label}")
+        target = _ActivityTarget(component_id, weakref.ref(widget), getattr(getattr(widget, "document", None), "path", None))
+        widget._activity_target = target
+        self.record("Window", f"Opened {label}", target=target)
         return widget
 
     def place_component(self, widget, serial):
@@ -393,6 +407,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: self.cascade_component(widget, serial))
 
     def cascade_component(self, widget, serial):
+        if sip.isdeleted(self) or sip.isdeleted(widget):
+            return
         screen = widget.screen() or QApplication.primaryScreen()
         if screen is None:
             return
@@ -504,7 +520,10 @@ class MainWindow(QMainWindow):
             instances.remove(widget)
             if not instances:
                 self.loaded_components.pop(component_id, None)
-            self.record("Window", f"Closed a {self.registry.get(component_id).title} window")
+            target = getattr(widget, "_activity_target", None)
+            if target:
+                target.path = getattr(getattr(widget, "document", None), "path", None) or target.path
+            self.record("Window", f"Closed a {self.registry.get(component_id).title} window", target=target)
         self.set_module_state(component_id)
 
     def set_module_state(self, component_id):
@@ -563,7 +582,34 @@ class MainWindow(QMainWindow):
         vertical.setValue(vertical.maximum())
         self.log_output.horizontalScrollBar().setValue(0)
 
-    def record(self, source, message):
+    def _open_activity(self, item):
+        target = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(target, _ActivityTarget):
+            return
+        windows = self.loaded_components.get(target.component_id, ())
+        window = target.instance()
+        if window not in windows:
+            window = next((w for w in windows if target.path and
+                           getattr(getattr(w, "document", None), "path", None) == target.path), None)
+        if window is None:
+            if target.path:
+                window = self.open_recent_workspace(target.path)
+            elif target.component_id == "card_matching":
+                window = self.launch_match_workbook()
+            else:
+                try:
+                    window = self.open_component(target.component_id)
+                except Exception as error:
+                    QMessageBox.warning(self, "Cannot open window", str(error))
+            if window is not None:
+                target.instance = weakref.ref(window)
+            return
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def record(self, source, message, *, target=None):
         normalized = str(source).strip().lower()
         level = "ERROR" if normalized == "error" else (
             "WARNING" if normalized == "warning" else "INFO"
@@ -572,6 +618,10 @@ class MainWindow(QMainWindow):
         self.activity.insertItem(
             0, f"{datetime.now():%H:%M:%S}   {source}\n{summary}"
         )
+        if target is not None:
+            item = self.activity.item(0)
+            item.setData(Qt.ItemDataRole.UserRole, target)
+            item.setToolTip(f"Double-click to open {target.path or self.registry.get(target.component_id).title}")
         while self.activity.count() > 100:
             self.activity.takeItem(self.activity.count() - 1)
         self._append_log(level, source, message)
@@ -601,7 +651,9 @@ class MainWindow(QMainWindow):
         else:
             component = self.open_component("wafer_map")
             component.load_path(path)
-        self.record("Data", f"Opened {Path(path).name}")
+        target = component._activity_target
+        target.path = Path(path).resolve()
+        self.record("Data", f"Opened {Path(path).name}", target=target)
         return component
 
     def closeEvent(self, event):

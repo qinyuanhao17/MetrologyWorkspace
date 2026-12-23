@@ -36,6 +36,9 @@ class BiasDieMapTests(unittest.TestCase):
         owner.run_analysis()
         mapping = owner.show_bias_die_map(0)
         QTest.qWait(30)
+        self.assertTrue(mapping.label_font_spin.isVisible())
+        mapping.label_font_spin.setValue(8)
+        self.assertEqual(next(iter(mapping.wafer_plots.values())).labels[0].textItem.font().pointSize(), 8)
         mapping.point_label_combo.setCurrentText("Absolute XY (mm)")
         self.assertEqual(next(iter(mapping.wafer_plots.values())).labels[1].toPlainText(), "(20.0, 10.0)")
         plot = next(iter(mapping.wafer_plots.values())).plot

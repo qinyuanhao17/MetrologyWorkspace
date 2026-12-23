@@ -91,8 +91,13 @@ class _PlotViewBox(pg.ViewBox):
 
     def __init__(self, auto_x_range=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # A hover can arrive before the next paint updates the secondary axis.
+        self.sigYRangeChanged.connect(self._sync_y_transform)
         self._fixed_auto_x_range = None
         self.set_auto_x_range(auto_x_range)
+
+    def _sync_y_transform(self, *_):
+        self.updateMatrix()
 
     def set_auto_x_range(self, x_range):
         if x_range is None:
@@ -321,7 +326,7 @@ class InteractivePlotWidget(pg.PlotWidget):
         self.secondary_axes.append(axis)
 
         def sync_geometry():
-            bounds = self.view_box.sceneBoundingRect()
+            bounds = self.view_box.mapRectToScene(self.view_box.rect())
             view.setGeometry(plot.mapRectFromScene(bounds) if above_primary else bounds)
             view.linkedViewChanged(self.view_box, view.XAxis)
 

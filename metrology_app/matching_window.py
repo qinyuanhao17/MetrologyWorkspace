@@ -1811,8 +1811,8 @@ class MatchingWindow(QMainWindow):
         from .match_groups import GroupPlan
         try:
             raw = self._active_raw_frame()
-            if raw.empty or len(raw) != len(self.reference_frame):
-                raise ValueError("Enter row-aligned Reference and Raw Data first.")
+            if raw.empty or len(self.reference_frame) > len(raw):
+                raise ValueError("Enter Raw Data with at least as many rows as Reference first.")
             plan = GroupPlan(raw, self.group_controls.flags_frame(), self.group_controls.state, self.reference_frame,
                              wafer_excluded=self._match_wafer_excluded_rows(raw))
             dialog = DataSelectionDialog(plan, self)
@@ -1827,6 +1827,7 @@ class MatchingWindow(QMainWindow):
             self.group_controls.refresh()
             self._stage_sync_inputs = None
             if self._analysis_workspace_workbook() is None:
+                self._refresh_group_projection()
                 self.sync_stage_windows()
                 self.document.refresh_identity()
             else:
@@ -2437,6 +2438,11 @@ class MatchingWindow(QMainWindow):
 
     def paste_reference(self):
         try:
+            view = self.reference_view
+            if getattr(view.model(), "rows", None) is not None:
+                view.setCurrentIndex(view.model().index(0, 0))
+                view.paste()
+                return
             frame = clipboard_frame(QApplication.clipboard().text())
             self.set_reference_frame(self.reference_model.merge_clipboard_frame(frame), "Clipboard")
         except Exception as error:
@@ -2444,6 +2450,11 @@ class MatchingWindow(QMainWindow):
 
     def paste_raw(self):
         try:
+            view = self.raw_view
+            if getattr(view.model(), "rows", None) is not None:
+                view.setCurrentIndex(view.model().index(0, 0))
+                view.paste()
+                return
             frame = clipboard_frame(QApplication.clipboard().text())
             model = self.final_raw_model if self.result_mode.currentText() == "Final" else self.raw_model
             self.set_raw_frame(model.merge_clipboard_frame(frame), "Clipboard", report_paste=True)
@@ -2579,12 +2590,17 @@ class MatchingWindow(QMainWindow):
         data_only = (change_bounds[0] > 0 if change_bounds is not None
                      else changed is not None and all(row > 0 for row, _ in changed))
         if (name != "reference" and frame is self._active_raw_frame()
-                and changed and all(row == 0 for row, _ in changed)
-                and len(previous_raw.columns) == len(frame.columns) == len(document.columns)):
-            # A literal header edit renames the same source column; it must not
-            # strand a valid mapping on a header that no longer exists.
-            renamed = {previous_raw.columns[column]: frame.columns[column] for _, column in changed
-                       if column < len(frame.columns)}
+                and changed and not data_only and not error
+                and len(previous_raw.columns) == len(frame.columns)):
+            # Input frames omit empty spreadsheet columns. Find edited names
+            # first, then use their position in the compact analysis frame.
+            edited = {headers[col] for row, col in changed if row == 0 and col < len(headers)}
+            headers_only = all(row == 0 for row, _ in changed)
+            renamed = {
+                old: new for old, new in zip(previous_raw.columns, frame.columns)
+                if old != new and new in edited and
+                (headers_only or (old not in frame.columns and new not in previous_raw.columns))
+            }
             for mapping in mapping_state:
                 mapping["raw_column"] = renamed.get(mapping["raw_column"], mapping["raw_column"])
         same_mapping_controls = (name != "reference" and changed is not None
@@ -4100,7 +4116,12 @@ class MatchingWindow(QMainWindow):
                 if frame.empty and book.match_type == "TEM":
                     frame = workbook_map_source(book, stage, use_snapshot=False)
                 else:
-                    frame = with_workbook_bias(book, frame, stage=str(stage).lower())
+                    # Like the offered Cards, Bias must follow an edit even
+                    # when the queued analysis has not yet run.
+                    frame = with_workbook_bias(
+                        book, frame, stage=str(stage).lower(),
+                        current_result=self.result if self._analysis_current else None,
+                    )
         else:
             frame = getattr(self, f"{stage}_map_frame")
             if frame is None:
@@ -4986,13 +5007,13 @@ class MatchingWindow(QMainWindow):
             allowed = [row for row in participation_rows(raw, selection) if row not in excluded]
         else:
             allowed = list(range(len(raw)))
-        if len(allowed) != current_rows or len(raw) != len(self.reference_frame):
+        if len(allowed) != current_rows or len(raw) < len(self.reference_frame):
             return []
         frames = []
         plan = getattr(self.result, "group_plan", None)
         if plan is not None and len(plan.order_frame) == len(raw):
             frames.append(("Order", plan.order_frame.iloc[allowed].reset_index(drop=True)))
-        frames.append(("Reference", self.reference_frame.iloc[allowed].reset_index(drop=True)))
+        frames.append(("Reference", self.reference_frame.reindex(allowed).reset_index(drop=True)))
         return frames
 
     def set_child_chart_flags(self, workspace, rows, value):
@@ -6201,6 +6222,7 @@ class MatchingWindow(QMainWindow):
                 bias,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
+                cache_solid=len(row) >= 10000,
                 symbol="o",
                 symbolSize=TREND_MARKER_SIZE,
                 symbolBrush="#4f8bd6",
@@ -6226,6 +6248,7 @@ class MatchingWindow(QMainWindow):
                 bias_percent,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
+                cache_solid=len(row) >= 10000,
                 symbol="o",
                 symbolSize=TREND_MARKER_SIZE,
                 symbolBrush="#4f8bd6",

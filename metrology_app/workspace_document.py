@@ -1,11 +1,13 @@
 """Document choices and close/recovery workflow, shared by real windows."""
 from copy import deepcopy
+from datetime import datetime
 from math import copysign, isfinite
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 import os
 import stat
+import re
 import uuid
 import weakref
 
@@ -504,7 +506,9 @@ class WkbDocument:
         self._recovery_again = False
         self._recovery_target = None
         self._recovery_pause_depth = 0
-        self.recovery_path = recovery_directory() / f"{uuid.uuid4().hex}{EXTENSIONS[window.workspace_type]}"
+        self.activity_label = WORKSPACE_LABELS[window.workspace_type]
+        self._draft_id = f"{datetime.now():%Y%m%d-%H%M%S} - {uuid.uuid4().hex}"
+        self._generated_path = self.recovery_path = self._draft_path(None)
         DOCUMENTS.add(self)
         from .settings import get_settings
         self.timer = QTimer(window, interval=get_settings().get("recovery_interval_seconds", 120) * 1000)
@@ -605,12 +609,23 @@ class WkbDocument:
                 or any(child.document.is_dirty() for child in getattr(self.window, "_stage_windows", ())
                        if hasattr(child, "document")))
 
+    def _draft_path(self, path):
+        name = Path(path).stem if path else "Untitled"
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", f"{self.activity_label} - {name}")
+        filename = f"{label[:70].rstrip('. ')} - {self._draft_id}{EXTENSIONS[self.window.workspace_type]}"
+        return recovery_directory() / filename
+
     def refresh_identity(self):
         owner = getattr(self.window, "_managed_owner", None)
         spectra_owner = getattr(self.window, "_spectra_workbook_owner", None)
         path = owner.document.path if owner is not None else self.path
         if path is None and spectra_owner is not None:
             path = spectra_owner.document.path
+        # Keep existing and explicitly recovered drafts on their original
+        # path. A new draft can use the Activity label and current file name.
+        if (self.recovery_path == self._generated_path and self._last_recovery is None
+                and not self.recovery_pending):
+            self._generated_path = self.recovery_path = self._draft_path(path)
         name = path.name if path else ("Unsaved Match Workbook" if owner is not None or spectra_owner is not None else "Untitled")
         stage = getattr(self.window, "_managed_scope", "").split(".")[-1].title() if owner else ""
         label = WORKSPACE_LABELS[self.window.workspace_type]

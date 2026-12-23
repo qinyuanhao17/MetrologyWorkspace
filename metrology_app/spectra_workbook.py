@@ -128,6 +128,7 @@ def snapshot(viewer):
           "folder_path": viewer._folder_path,
           "import_folders": list(viewer._import_folders),
           "data_selection": deepcopy(viewer._data_selection_view),
+          "selection_xy": deepcopy(viewer._selection_xy),
           "test_flags": dict(viewer.test_flags), "verify_spectra_time": viewer.verify_spectra_time_action.isChecked(),
           "info_deleted_columns": [sorted(columns) for columns in viewer.info_deleted_columns],
           "info_included_columns": sorted(viewer.info_included_columns),
@@ -137,6 +138,7 @@ def snapshot(viewer):
           "views": {name: action.isChecked() for name, action in viewer.view_actions.items()},
           "colors": [[asdict(key), color.rgba()] for key, color in viewer._channel_colors.items()],
           "hidden": [asdict(key) for key in viewer._hidden_channel_keys],
+          "hidden_groups": {section: sorted(names) for section, names in viewer._hidden_groups.items() if names},
           "hidden_wafers": {section: [list(wafer) for wafer in sorted(wafers)]
                             for section, wafers in viewer._hidden_wafers.items() if wafers},
           "expanded": [list(path) for path in viewer._expanded_paths],
@@ -208,6 +210,12 @@ def _validate_ui(viewer, draft):
             raise ValueError("Invalid spectrum selection.")
     if not isinstance(ui.get('highlighted',[]),list) or any(not isinstance(k,str) for k in ui.get('highlighted',[])):
         raise ValueError('Invalid highlighted spectra.')
+    hidden_groups = ui.get("hidden_groups", {})
+    if (not isinstance(hidden_groups, dict)
+            or any(section not in viewer.legends or not isinstance(names, list)
+                   or not all(isinstance(name, str) for name in names)
+                   for section, names in hidden_groups.items())):
+        raise ValueError("Invalid Spectra group visibility.")
     hidden_wafers = ui.get("hidden_wafers", {})
     if (not isinstance(hidden_wafers, dict)
             or any(section not in viewer.legends or not isinstance(wafers, list)
@@ -315,6 +323,7 @@ def restore(viewer, draft):
     keys = {s.key for s in spectra}
     viewer._checked_keys = set(ui["checked"]) & keys
     viewer._data_selection_view = view
+    viewer._selection_xy = deepcopy(ui.get("selection_xy", {}))
     viewer.group_options.restore(ui.get("groups"))
     from .spectra_info import normalize_info_column_choices
     hidden = ui.get("info_deleted_columns", [[], [], []])
@@ -348,6 +357,7 @@ def restore(viewer, draft):
         action.blockSignals(False)
     viewer._channel_colors = {_key(key): QColor.fromRgba(rgba) for key, rgba in ui.get("colors", ())}
     viewer._hidden_channel_keys = {_key(key) for key in ui.get("hidden", ())}
+    viewer._hidden_groups = {section: set(names) for section, names in ui.get("hidden_groups", {}).items()}
     viewer._hidden_wafers = {section: {tuple(wafer) for wafer in wafers}
                             for section, wafers in ui.get("hidden_wafers", {}).items()}
     viewer._expanded_paths = {tuple(path) for path in ui.get("expanded", ())}

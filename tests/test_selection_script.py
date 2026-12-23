@@ -24,6 +24,50 @@ def pool_values(pool):
 
 
 class SelectionScriptTests(unittest.TestCase):
+    def test_selection_csv_includes_filtered_rows_and_matches_reordered_points(self):
+        frame = pd.DataFrame({"Wafer ID": ["001", "001", "002"], "Lot ID": ["009"] * 3,
+                              "Die Seq": ["01", "01", "02"], "FIELD X": ["0", "0", "1"]})
+        dialog = FrameSelectionDialog(frame, prefix_raw=True)
+        self.addCleanup(dialog.deleteLater)
+        first, second, third = dialog.model.ids
+        dialog.model.replace_checks({first, third})
+        dialog.search.setText("002")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "selection.csv"
+            dialog.export_selection_csv(path)
+            data = pd.read_csv(path, dtype=str, keep_default_na=False)
+            self.assertEqual(data["Selection"].tolist(), ["1", "0", "1"])
+            self.assertEqual(data["Wafer ID"].tolist(), ["001", "001", "002"])
+            self.assertEqual(data["FIELD X"].tolist(), ["0", "0", "1"])
+            dialog.model.replace_checks({second})
+            data.iloc[::-1].to_csv(path, index=False)
+            dialog.load_selection_csv(path)
+            self.assertEqual(dialog.model.checked, {first, third})
+            dialog.model.history.undo()
+            self.assertEqual(dialog.model.checked, {second})
+            for column, value in (("Selection", "2"), ("Wafer ID", "wrong")):
+                data.assign(**{column: value}).to_csv(path, index=False)
+                with self.assertRaises(ValueError):
+                    dialog.load_selection_csv(path)
+                self.assertEqual(dialog.model.checked, {second})
+
+    def test_selection_csv_uses_raw_coordinates_and_reads_legacy_files(self):
+        raw = pd.DataFrame({"Wafer ID": ["W"], "Relative Column": ["01"], "Relative Row": ["-2"],
+                            "X(mm)": ["3.100"], "Y(mm)": ["-4.00"], "Time": ["12"], "Type": ["Accuracy"]})
+        dialog = FrameSelectionDialog(raw, extra_frames=[("Reference", raw.assign(**{"X(mm)": ["99"]}))])
+        self.addCleanup(dialog.deleteLater)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "selection.csv"
+            dialog.export_selection_csv(path)
+            data = pd.read_csv(path, dtype=str, keep_default_na=False)
+            self.assertEqual(list(data.columns[-5:]), ["FIELD X", "FIELD Y", "X(mm)", "Y(mm)", "Selection"])
+            self.assertEqual(data.iloc[0, -5:].tolist(), ["01", "-2", "3.100", "-4.00", "1"])
+            legacy = data.rename(columns={"FIELD X": "Relative Column", "FIELD Y": "Relative Row"})
+            legacy.drop(columns=["X(mm)", "Y(mm)"]).assign(Time="12", Type="Accuracy", Selection="0").to_csv(
+                path, index=False)
+            dialog.load_selection_csv(path)
+            self.assertFalse(dialog.model.checked)
+
     def test_selection_script_confirms_short_and_long_imports_without_resetting_unmatched_checks(self):
         from PyQt6.QtWidgets import QMessageBox
         frame = pd.DataFrame({"Wafer ID": ["W1", "W2"]})
@@ -529,6 +573,27 @@ class SelectionScriptTests(unittest.TestCase):
         restored = import_script(target, script)
         self.assertEqual(restored, {"checked": [0, 1], **view})
         self.assertEqual(frame.iloc[0, 2], "1.200")
+
+    def test_selection_csv_buttons_fit_above_script_title(self):
+        from PyQt6.QtWidgets import QLabel, QPushButton
+        dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"]}))
+        self.addCleanup(dialog.close)
+        panel = dialog.script_panel
+        buttons = {button.text(): button for button in panel.findChildren(QPushButton)}
+        load, export = buttons["Load CSV…"], buttons["Export CSV…"]
+        title = panel.findChild(QLabel, "scriptTitle")
+        dialog.show()
+        for width in (1360, 820):
+            dialog.resize(width, 520)
+            APP.processEvents()
+            self.assertEqual(load.y(), export.y())
+            self.assertLess(load.geometry().right(), export.x())
+            self.assertLessEqual(abs(load.width() - export.width()), 1)
+            self.assertEqual(load.x(), panel.editor.x())
+            self.assertEqual(export.geometry().right(), panel.editor.geometry().right())
+            for button in (load, export):
+                self.assertLess(button.geometry().bottom(), title.y())
+                self.assertGreaterEqual(button.width(), button.sizeHint().width())
 
     def test_selection_toolbar_wraps_on_small_screens(self):
         dialog = FrameSelectionDialog(pd.DataFrame({"Wafer ID": ["W1"], "Die Seq": ["1"]}))

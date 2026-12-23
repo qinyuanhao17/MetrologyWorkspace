@@ -9,7 +9,7 @@ from .sheet import prepare_sheet_frame, prepare_sheet_version
 from .table_version import LiteralTableVersion
 
 
-def with_workbook_bias(book, frame, *, stage=None):
+def with_workbook_bias(book, frame, *, stage=None, current_result=None):
     """Attach Match Bias by position only to a proven copy of its paired Raw."""
     if book is None or frame.empty:
         return frame
@@ -24,8 +24,9 @@ def with_workbook_bias(book, frame, *, stage=None):
     if stage != book.result_mode:
         scoped = copy(book)
         scoped.result_mode = stage
+        current_result = None
     try:
-        result = scoped.analyze()
+        result = current_result if current_result is not None else scoped.analyze()
     except ValueError:
         return frame
 

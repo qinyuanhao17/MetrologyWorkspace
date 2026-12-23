@@ -309,6 +309,40 @@ class ShellTests(unittest.TestCase):
             shell.deleteLater()
             APP.processEvents()
 
+    def test_activity_targets_exact_instance_then_reopens_saved_file(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PyQt6.QtCore import QCoreApplication, QEvent
+        from metrology_app.workspace_store import EXTENSIONS
+
+        with TemporaryDirectory() as directory:
+            shell = MainWindow()
+            try:
+                first = shell.open_component("wafer_map")
+                second = shell.open_component("wafer_map")
+                item = shell.activity.item(0)
+                self.assertIn("Wafer Map #2 - Untitled", second.document.recovery_path.name)
+                self.assertNotEqual(first.document.recovery_path, second.document.recovery_path)
+                second.showMinimized()
+                shell.activity.itemDoubleClicked.emit(item)
+                self.assertFalse(second.isMinimized())
+                self.assertEqual(shell.instance_count("wafer_map"), 2)
+                path = Path(directory) / ("sample" + EXTENSIONS["wafer_map"])
+                second.document.save(path)
+                second.document.refresh_identity()
+                self.assertIn("Wafer Map #2 - sample", second.document.recovery_path.name)
+                second.close()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                self.assertEqual(shell.instance_count("wafer_map"), 1)
+                shell.activity.itemDoubleClicked.emit(item)
+                self.assertEqual(shell.wafer_component.document.path, path.resolve())
+                shell.activity.itemDoubleClicked.emit(item)
+                self.assertEqual(shell.instance_count("wafer_map"), 2)
+            finally:
+                shell.close()
+                shell.deleteLater()
+                APP.processEvents()
+
     def test_terminal_log_records_runtime_component_and_error_information(self):
         shell = MainWindow()
         try:

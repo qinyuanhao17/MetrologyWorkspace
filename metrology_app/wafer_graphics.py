@@ -106,9 +106,9 @@ class StaticMapView(pg.GraphicsView):
             self._box_selection.pop(key, None)
         panel.update()
 
-    def _zoom_to_box(self, panel, rect):
+    def _zoom_to_box(self, panel, scene):
         if panel is not None:
-            self.fitInView(self.mapToScene(rect).boundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self.fitInView(scene, Qt.AspectRatioMode.KeepAspectRatio)
 
     def clear_point_edits(self):
         self._box_selection.clear()

@@ -23,6 +23,34 @@ APP = QApplication.instance() or QApplication([])
 
 
 class SpectraMapWindowTests(unittest.TestCase):
+    def test_dense_field_labels_can_all_be_shown_and_resized_across_pages(self):
+        points = []
+        for row, count in enumerate([5, 9, 11, 11, 11, 11, 11, 9, 5], 1):
+            for col in range(7 - count // 2, 8 + count // 2):
+                source = make_spectrum(len(points) + 1)
+                points.append(replace(source, identity=replace(source.identity, field_x=col, field_y=row),
+                                      x_mm=(col - 7) * 25, y_mm=(5 - row) * 34))
+        self.window.page_size_spin.setValue(1)
+        self.window.show()
+        self.window.set_data((*points, make_spectrum(1, wafer="W2")),
+                             checked_keys={p.key for p in points}, selected_keys={points[0].key})
+        self.settle_page(1)
+        tile = next(iter(self.window.wafer_plots.values()))
+        self.window.point_label_combo.setCurrentText("Field XY")
+        self.window.label_font_spin.setValue(8)
+        self.window.plot_size_spin.setValue(650)
+        self.window.show_all_labels.setChecked(True)
+        APP.processEvents()
+        self.assertEqual(sum(label.isVisible() for label in tile.labels), 83)
+        self.assertEqual(self.window._selected_keys, {points[0].key})
+        self.assertEqual(tile.plot.width(), 650)
+        self.window.next.click()
+        self.settle_page(1)
+        other = next(iter(self.window.wafer_plots.values()))
+        self.assertEqual(other.plot.height(), 650)
+        self.assertEqual(other.labels[0].textItem.font().pointSize(), 8)
+        self.assertTrue(other._show_all_labels)
+
     def test_absolute_labels_fit_at_wafer_edges(self):
         self.window.show()
         source = replace(make_spectrum(1), x_mm=-148.123456, y_mm=1.25)

@@ -123,6 +123,8 @@ class AnalysisDieMapWindow(SpectraMapWindow):
         if reference is not None:
             allowed.update(self.owner._table_participating_positions("reference", reference))
         if self._source_stamp != stamp:
+            if hasattr(self.owner, "die_map_frame"):
+                raw = self.owner.die_map_frame(raw)
             self._build_source_points(raw, reference, split)
             self._source_stamp = stamp
         participating = {
@@ -131,6 +133,11 @@ class AnalysisDieMapWindow(SpectraMapWindow):
         }
         options = getattr(self.owner, "display_options", None)
         groups = getattr(self.owner, "_group_plan", None)
+        if getattr(self.owner, "derived_table", False) and groups is not None:
+            flags = {key: int(groups.flags[rows[0] - split]) for key, rows in self._analysis_rows.items()
+                     if 0 <= rows[0] - split < len(groups.flags) and groups.flags[rows[0] - split]}
+            configured = flag_order((*DEFAULT_FLAGS, *self._chart_data.available_flags(), *flags.values()))
+            self.update_test_flags(flags, flag_values=[int(value) for value in configured if value])
         if options is not None:
             if not options.enabled.isChecked():
                 groups = None

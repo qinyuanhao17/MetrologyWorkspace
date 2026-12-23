@@ -47,6 +47,36 @@ def synthetic_cdsem(path):
 
 
 class ReferenceSummaryTests(unittest.TestCase):
+    def test_analysis_die_map_and_chart_flags_share_paired_rows(self):
+        import pandas as pd
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        raw = pd.DataFrame({"Wafer ID": ["W1"] * 3, "Die Seq": [1, 2, 3],
+                            "X(mm)": [5, 1, 2], "Y(mm)": [0, 0, 0], "CD": [25, 26, 27]})
+        ref = raw.assign(CD=[25.1, 26.1, 27.1])
+        window.alignment.ref.set_frame(ref)
+        analysis = window.analysis
+        analysis.set_alignment_inputs((ref, raw, ref[["CD"]], ("X(mm)", "Y(mm)"), {}), set(), False)
+        for page in (analysis.correlation_page, analysis.sequence_page):
+            window.tabs.setCurrentWidget(page)
+            self.assertFalse(window.die_map_button.isHidden())
+        window.die_map_button.click()
+        mapping = analysis._analysis_die_map
+        self.addCleanup(mapping.close)
+        self.assertTrue(mapping.label_font_spin.isVisible())
+        self.assertEqual(len(mapping._analysis_points), 3)
+        analysis._chart_edits.set_flag({0}, "2")
+        self.assertEqual(mapping._test_flags["source-row:3"], 2)
+        mapping._set_source_flags({"source-row:4"}, 1)
+        self.assertEqual(tuple(analysis._group_plan.flags[:2]), ("2", "1"))
+        self.assertNotIn("TestFlag", analysis.raw_model.frame())
+        saved = window.workspace_snapshot().states["ui"]["analysis_options"]
+        from metrology_app.reference_workspace import _validate_analysis_options
+        _validate_analysis_options(saved)
+        self.assertEqual(saved["grouping"]["applied"]["flags"][:2], ["2", "1"])
+
     def test_reference_trend_radius_order_uses_paired_raw_coordinates(self):
         import pandas as pd
 

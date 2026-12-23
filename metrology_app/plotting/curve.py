@@ -473,7 +473,7 @@ class ResponsivePlotDataItem(pg.PlotDataItem):
     """Keep unchanged scatter/curve data when only the viewport changed."""
     rendering_changed = pyqtSignal()
 
-    def __init__(self, *args, broadcast_uniform_symbols=False, **kwargs):
+    def __init__(self, *args, broadcast_uniform_symbols=False, cache_solid=False, **kwargs):
         if broadcast_uniform_symbols:
             # Install the adapter before the first dense scatter is registered.
             super().__init__()
@@ -483,7 +483,7 @@ class ResponsivePlotDataItem(pg.PlotDataItem):
         if broadcast_uniform_symbols:
             self.scatter._style = _broadcast_uniform_styles(self.scatter)
             self.setData(*args, **kwargs)
-        self._rasterizer = _CurveRasterizer(self.curve)
+        self._rasterizer = _CurveRasterizer(self.curve, solid=cache_solid)
         self._rasterizer.rendering_changed.connect(self.rendering_changed)
 
     @property

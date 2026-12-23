@@ -7,8 +7,8 @@ import pandas as pd
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QMenu, QPushButton, QTableView, QToolButton,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTableView, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -18,6 +18,7 @@ from .table_clipboard import attach_copy_feedback
 from .table_selection import RangeSelectionTableView
 from .appearance import fit_window_to_screen
 from .widgets import ScriptPanel, TableToolbar, selection_history_button
+from .spectra_info import INFO_COLUMNS
 from .selection_script import context_frame, export_script, import_script, selection_view
 
 
@@ -32,6 +33,24 @@ _RAW_KEYS = (
     ("fieldx", "colx", "refdiecol", "relativecolumn", "diecol", "chipx"),
     ("fieldy", "rowy", "refdierow", "relativerow", "dierow", "chipy"),
 )
+
+
+def _selection_metadata(frame, *, legacy=False):
+    prefix = "Raw Data / "
+    raw = {normalized(c[len(prefix):]): c for c in frame if str(c).startswith(prefix)}
+    columns = raw or {normalized(c): c for c in frame}
+    fields = INFO_COLUMNS if legacy else (*INFO_COLUMNS[:5], "FIELD X", "FIELD Y", "X(mm)", "Y(mm)")
+    last = (("time", "timestamp"), ("type",)) if legacy else (("xmm",), ("ymm",))
+    aliases = (_RAW_KEYS[0], _RAW_KEYS[1], ("toolsn", "toolserialnumber"), *_RAW_KEYS[2:], *last)
+    result = pd.DataFrame(index=range(len(frame)))
+    for field, names in zip(fields, aliases, strict=True):
+        column = next((columns[name] for name in names if name in columns), None)
+        result[field] = (frame[column].astype("string").fillna("").to_numpy()
+                         if column is not None else "")
+    if result.duplicated().any():
+        # Number indistinguishable points in original source order, before filtering.
+        result["Occurrence"] = (result.groupby(list(fields), sort=False).cumcount() + 1).astype(str)
+    return result
 
 
 def _selection_column_order(column):
@@ -323,6 +342,16 @@ class SelectionDialog(QDialog):
         self.table.setSortingEnabled(True)
         self._size_columns()
         self.script_panel = ScriptPanel("Selection Script", self.selection_script, self.apply_selection_script)
+        csv_actions = QHBoxLayout()
+        csv_actions.setSpacing(6)
+        for action, save in (("Load", False), ("Export", True)):
+            button = QPushButton(f"{action} CSV…")
+            button.setToolTip(f"{action} Selection CSV")
+            button.setAccessibleName(f"{action} Selection CSV")
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _, save=save: self._choose_selection_csv(save))
+            csv_actions.addWidget(button, 1)
+        self.script_panel.layout().insertLayout(0, csv_actions)
         layout.addWidget(self.script_panel.beside(self.table), 1)
         self.selectionChanged.connect(self.script_panel.refresh_script)
         self.status = QLabel(objectName="tableSummary")
@@ -374,6 +403,42 @@ class SelectionDialog(QDialog):
         if self._selection_context:
             view["context"] = deepcopy(self._selection_context)
         return view
+
+    def export_selection_csv(self, path):
+        data = _selection_metadata(self._base_frame)
+        data["Selection"] = [int(key in self.model.checked) for key in self.model.ids]
+        data.to_csv(path, index=False, encoding="utf-8-sig")
+
+    def load_selection_csv(self, path):
+        data = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        expected = _selection_metadata(self._base_frame, legacy="Relative Column" in data)
+        fields = list(expected.columns)
+        if set(data.columns) != {*fields, "Selection"} or not data.index.equals(pd.RangeIndex(len(expected))):
+            raise ValueError("Selection CSV must contain the exported columns and one row per source point.")
+        if not data["Selection"].isin(["0", "1"]).all():
+            raise ValueError("Selection must be 1 (checked) or 0 (unchecked).")
+        flags = data.set_index(fields)["Selection"]
+        keys = pd.MultiIndex.from_frame(expected)
+        if not flags.index.is_unique or not keys.isin(flags.index).all():
+            raise ValueError("Selection CSV contains duplicate or mismatched source points.")
+        self.model.replace_checks({key for key, value in zip(self.model.ids, flags.reindex(keys))
+                                   if value == "1"})
+        self.refresh_rows()
+
+    def _choose_selection_csv(self, save):
+        if save:
+            path, _ = QFileDialog.getSaveFileName(self, "Export Selection CSV", "Selection.csv", "CSV (*.csv)")
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Load Selection CSV", "", "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            if save:
+                self.export_selection_csv(path)
+            else:
+                self.load_selection_csv(path)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Selection CSV", str(error))
 
     def selection_script(self):
         state = {"checked": [i for i, key in enumerate(self.model.ids) if key in self.model.checked], **self.view_state()}

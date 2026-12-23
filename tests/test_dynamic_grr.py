@@ -183,13 +183,17 @@ class DynamicGrrWorkflowTests(unittest.TestCase):
             book = load_workbook(path)
             try:
                 for batch in batches:
-                    sheet = book[batch['name']]
-                    sheet['A1'] = None
+                    self.assertNotIn(batch['name'], book.sheetnames)
+                    index = book.sheetnames.index(batch['before']) if batch['before'] else None
+                    sheet = book.create_sheet(batch['name'], index)
                     sheet['M96'] = template[sheet_name]['M96'].value
                     for block in batch['blocks']:
                         for cells, formulas in zip(sheet[block['address']], block['formulas'], strict=True):
                             for cell, formula in zip(cells, formulas, strict=True):
                                 cell.value = formula
+                book.active = book[batches[0]['opening']]
+                if batches[0]['hide']:
+                    book[batches[0]['hide']].sheet_state = 'hidden'
                 book.save(path)
             finally:
                 template.close()

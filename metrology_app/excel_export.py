@@ -2030,12 +2030,12 @@ def save_atomic(book, path, *, cancelled=lambda: False):
         if cancelled():
             raise InterruptedError("Export cancelled")
         from .xlsx_serialization import save_workbook
+        from .dynamic_grr import take_excel_reports
+        grr_reports = take_excel_reports(book)
         save_workbook(book, temporary, lambda message=None: _checkpoint(book, message))
         _checkpoint(book, 'Finalizing XLSX file…')
         from .native_chart_labels import write_identity_drawings
         write_identity_drawings(book, temporary, lambda: _checkpoint(book))
-        grr_reports = [(sheet.title, *sheet._grr_export) for sheet in book
-                       if sheet.sheet_state == 'visible' and hasattr(sheet, '_grr_export')]
         if grr_reports:
             _checkpoint(book, 'Adding linked GRR worksheets…')
             from .dynamic_grr import append_excel_reports

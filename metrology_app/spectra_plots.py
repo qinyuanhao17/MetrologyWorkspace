@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 from .sme_spectra import M_COLS, ChannelKey, natural_key
 from .plotting.axis_range import ManualRangeAxis, PlotAxisRangeEditor
 from .plotting.curve import cache_curve_image
-from .plotting.selection import BoxDrag, add_selection_actions
+from .plotting.selection import BoxDrag, add_selection_actions, zoom_linked_views
 
 HIGHLIGHT_COLOR = '#FF3D00'
 TEST_FLAG_FALLBACK_COLOR = "#6b7280"
@@ -528,14 +528,8 @@ class SpectrumPlotPanel(QWidget):
             keys |= self._selected_keys
         self.spectraSelected.emit(keys)
 
-    def _zoom_spectra_box(self, _view, rect):
-        from PyQt6.QtCore import QRectF
-
-        scene = self.plot.mapToScene(rect).boundingRect()
-        for view in (self.plot.getViewBox(), self.secondary):
-            if view is not None:
-                a, b = view.mapSceneToView(scene.topLeft()), view.mapSceneToView(scene.bottomRight())
-                view.setRange(rect=QRectF(a, b).normalized(), padding=0)
+    def _zoom_spectra_box(self, view, scene):
+        zoom_linked_views(view, (self.secondary,) if self.secondary is not None else (), scene)
 
     def _remove_spectra(self, keys):
         self._removed_spectra.update(keys)
@@ -672,7 +666,8 @@ class SpectrumPlotPanel(QWidget):
     def _sync_secondary(self):
         if self.secondary is None:
             return
-        self.secondary.setGeometry(self.plot.getPlotItem().vb.sceneBoundingRect())
+        primary = self.plot.getViewBox()
+        self.secondary.setGeometry(primary.mapRectToScene(primary.rect()))
         self.secondary.linkedViewChanged(
             self.plot.getPlotItem().vb,
             self.secondary.XAxis,

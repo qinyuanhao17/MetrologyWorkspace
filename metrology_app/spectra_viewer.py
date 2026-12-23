@@ -263,6 +263,7 @@ class SpectraViewerWindow(QMainWindow):
         self._checked_keys: set[str] = set()
         self._hidden_channel_keys: set[WaferChannelKey] = set()
         self._hidden_wafers = {}
+        self._hidden_groups = {}
         self.test_flags = {}
         self.edit_history = QUndoStack(self)
         self.info_deleted_columns = [set(), set(), set()]
@@ -325,6 +326,7 @@ class SpectraViewerWindow(QMainWindow):
         self._plot_layout_signature = None
         from .selection_script import selection_view
         self._data_selection_view = selection_view(None)
+        self._selection_xy = {}
         self._workbook_selection_source = None
         apply_window_theme(self)
         self._build_view_actions()
@@ -923,6 +925,7 @@ class SpectraViewerWindow(QMainWindow):
         if replace:
             self.edit_history.clear()
             self._imported_info = {}
+            self._selection_xy = {}
             self._import_folders = tuple(dict.fromkeys(imported))
             self._folder_path = None
             self._folder_level = 0
@@ -938,6 +941,7 @@ class SpectraViewerWindow(QMainWindow):
             self._apply_highlights(set())
             self._hidden_channel_keys.clear()
             self._hidden_wafers.clear()
+            self._hidden_groups.clear()
             self.test_flags.clear()
             self._channel_colors.clear()
         else:
@@ -1236,12 +1240,6 @@ class SpectraViewerWindow(QMainWindow):
                 text = (f"Die {value}" if value is not None else "Unknown die") if kind == "die" else (
                     value or {"wafer": "Unknown wafer", "lot": "Unknown lot", "pad": "(No PAD)"}[kind])
                 item = self._new_group_item(text, kind, leaf=leaf)
-                if kind == "folder":
-                    folder = PureWindowsPath(value)
-                    if folder == self._folder_root:
-                        item.setText(0, "(Root files)")
-                    elif folder.parent == self._folder_root:
-                        item.setText(0, folder.name)
                 representative = members
                 while isinstance(representative, dict):
                     representative = next(iter(representative.values()))
@@ -1450,6 +1448,10 @@ class SpectraViewerWindow(QMainWindow):
         dialog = self._data_selection_dialog()
         try:
             copied = dialog.apply_selection_script(self._workbook_selection_source(), allow_partial=True)
+            from .spectra_info import selection_coordinates
+            raw = self._spectra_info_source()[0] if self._spectra_info_source is not None else None
+            self._selection_xy = selection_coordinates(
+                raw, spectra, verify_timestamp=self.verify_spectra_time_action.isChecked())
             self._data_selection_view = dialog.view_state()
             checked = set(copied["checked"])
             self.set_spectrum_checks({spectrum.key: row in checked for row, spectrum in enumerate(spectra)})
@@ -1463,16 +1465,22 @@ class SpectraViewerWindow(QMainWindow):
 
     def _data_selection_dialog(self):
         from .data_selection import FrameSelectionDialog
-        from .sme_spectra import file_metadata_dataframe
-        from .match_groups import participation_source_keys
+        from .spectra_groups import materialized_groups
+        from .match_groups import GroupPlan, participation_source_keys
         spectra = self.catalog.spectra
-        frame = file_metadata_dataframe(spectra)
+        group_flags = self.group_options.group_flags()
+        frame, state, flags = materialized_groups(spectra, self.group_options.saved, group_flags)
+        order = GroupPlan(frame, flags, state).order_frame
+        order["TestFlag"] = [group_flags.get(source.key, 0) for source in spectra]
+        if self._selection_xy:
+            for axis, column in enumerate(("X(mm)", "Y(mm)")):
+                frame[column] = [self._selection_xy[source.key][axis] if source.key in self._selection_xy else value
+                                 for source, value in zip(spectra, frame[column])]
         ids = participation_source_keys(frame)
         excluded = [key for key, source in zip(ids, spectra) if source.key not in self._checked_keys]
         view = self._data_selection_view
-        flags = frame.iloc[:, :0].assign(TestFlag=[self.test_flags.get(source.key, 0) for source in spectra])
         return FrameSelectionDialog(frame, excluded, self, prefix_raw=True,
-                                      extra_frames=[("Order", flags)],
+                                      extra_frames=[("Order", order)],
                                       filters=view.get("filters"), row_bools=view.get("row_bools"),
                                       group_bools=view.get("group_bools"), show=view.get("show", "all"),
                                       search=view.get("search", ""), hide_excluded=view.get("hide_excluded", False),
@@ -1591,15 +1599,24 @@ class SpectraViewerWindow(QMainWindow):
             return
         blocked = self.tree.blockSignals(True)
         for item in self._all_group_items:
-            if item.data(0, ROLE_KIND) == 'wafer':
-                keys = set()
-                self._spectrum_descendants(item,keys)
-                mark = self.group_options.mark_caption(keys)
-                base = item.data(0, ROLE_BASE_TEXT) or item.text(0)
-                item.setText(0, f'{base} | {mark}' if mark else base)
-                item.setToolTip(0,item.text(0))
+            kind = item.data(0, ROLE_KIND)
+            if kind not in ('wafer', 'folder'):
+                continue
+            keys = set()
+            self._spectrum_descendants(item, keys)
+            group = self.group_options.group_caption(keys)
+            base = item.data(0, ROLE_BASE_TEXT) or item.text(0)
+            caption = base
+            if kind == 'folder':
+                folder = PureWindowsPath(base)
+                if folder == self._folder_root:
+                    caption = '(Root files)'
+                elif folder.parent == self._folder_root:
+                    caption = folder.name
+            item.setText(0, f'{caption} | {group}' if group else caption)
+            item.setToolTip(0, f'{base} | {group}' if group else base)
         self.tree.blockSignals(blocked)
-        if self.color_mode in ("testflag", "group"):
+        if self.color_mode in ("testflag", "group") or any(self._hidden_groups.values()):
             self._refresh_plots()
         for legend in self.legends.values():
             self._refresh_legend(legend,[legend.item(i).data(Qt.ItemDataRole.UserRole) for i in range(legend.count())])
@@ -2269,6 +2286,8 @@ class SpectraViewerWindow(QMainWindow):
                 )
                 item.setData(Qt.ItemDataRole.UserRole + 2, info)
             hidden = key in self._hidden_channel_keys
+            if not hidden and item.isHidden():
+                item.setHidden(False)
             foreground = QColor("#77747c") if hidden else self._foreground_color()
             style = f"{hidden}:{foreground.name()}"
             if item.data(Qt.ItemDataRole.UserRole + 1) != style:
@@ -2405,6 +2424,14 @@ class SpectraViewerWindow(QMainWindow):
                      if self._wafer_identity(spectrum) in wafers}
             for family, wafers in self._hidden_wafers.items() if wafers
         }
+        for family, groups in self._hidden_groups.items():
+            if groups:
+                labels = self.group_options.labels()
+                if not any(label["group"] for label in labels.values()):
+                    continue
+                hidden_spectra.setdefault(family, set()).update(
+                    spectrum.key for spectrum in checked
+                    if self._legend_group(labels, spectrum) in groups)
         signatures = {
             key: (self._plot_revision, frozenset(self._checked_keys), self._analysis_mode, self.color_mode, self._color_assignments(),
                   self._baseline_key if self._analysis_mode == "residual" else None,
@@ -2683,9 +2710,11 @@ class SpectraViewerWindow(QMainWindow):
     def show_all_channels(self, section):
         legend = self.legends[section]
         keys = {legend.item(index).data(Qt.ItemDataRole.UserRole) for index in range(legend.count())}
-        if self._hidden_channel_keys & keys or self._hidden_wafers.get(section):
+        if (self._hidden_channel_keys & keys or self._hidden_wafers.get(section)
+                or self._hidden_groups.get(section)):
             self._hidden_channel_keys.difference_update(keys)
             self._hidden_wafers.pop(section, None)
+            self._hidden_groups.pop(section, None)
             self._refresh_plots()
 
     @staticmethod
@@ -2693,27 +2722,42 @@ class SpectraViewerWindow(QMainWindow):
         identity = spectrum.identity
         return identity.wafer, identity.lot, identity.pad
 
-    def _set_legend_wafer_visible(self, section, wafer, visible, wafer_keys):
-        hidden = self._hidden_wafers.setdefault(section, set())
+    @staticmethod
+    def _legend_group(labels, spectrum):
+        return labels.get(spectrum.key, {}).get("group") or "Unassigned"
+
+    def _set_legend_visible(self, section, identity, visible, members, hidden_by_section):
+        hidden = hidden_by_section.setdefault(section, set())
         if visible:
-            hidden.discard(wafer)
-            keys = wafer_keys[wafer]
+            hidden.discard(identity)
+            keys = members[identity]
             if keys <= self._hidden_channel_keys:
-                # Bulk/channel hiding can leave every key for this wafer off.
-                # Keep other hidden wafers off if they share its color group.
-                hidden.update(other for other, groups in wafer_keys.items()
-                              if other != wafer and groups & keys and groups <= self._hidden_channel_keys)
+                # Restore only this choice after Hide All, even with shared colors.
+                hidden.update(other for other, groups in members.items()
+                              if other != identity and groups & keys and groups <= self._hidden_channel_keys)
                 self._hidden_channel_keys.difference_update(keys)
         else:
-            hidden.add(wafer)
+            hidden.add(identity)
         self._refresh_plots()
 
     def build_legend_menu(self, section):
         menu = QMenu(self.legends[section])
         legend = self.legends[section]
         keys = {legend.item(index).data(Qt.ItemDataRole.UserRole) for index in range(legend.count())}
-        menu.addAction("Show All", lambda: self.show_all_channels(section)).setEnabled(bool(keys & self._hidden_channel_keys))
-        menu.addAction("Hide All", lambda: self.hide_all_channels(section)).setEnabled(bool(keys - self._hidden_channel_keys))
+        show_all = menu.addAction("Show All", lambda: self.show_all_channels(section))
+        hide_all = menu.addAction("Hide All", lambda: self.hide_all_channels(section))
+
+        def crossed_out(hidden=False):
+            return [legend.item(i) for i in range(legend.count())
+                    if legend.item(i).isHidden() == hidden and legend.item(i).font().strikeOut()]
+
+        def set_crossed_hidden(hidden):
+            for item in crossed_out(not hidden):
+                item.setHidden(hidden)
+            sync_actions()
+
+        hide_crossed = menu.addAction("Hide Crossed Out", lambda: set_crossed_hidden(True))
+        show_crossed = menu.addAction("Show Crossed Out", lambda: set_crossed_hidden(False))
         select = SpectrumViewMenu("Select Channel", menu)
         menu.addMenu(select).setEnabled(bool(keys))
         channel_actions = {}
@@ -2727,36 +2771,55 @@ class SpectraViewerWindow(QMainWindow):
         wafers = SpectrumViewMenu("Select Wafer", menu)
         metrics = LEGEND_METRICS[section]
         wafer_keys = {}
+        group_keys = {}
+        labels = self.group_options.labels()
         for spectrum in self.checked_spectra():
             for channel in spectrum.channels:
                 key = self._color_key(spectrum, channel)
                 if key in keys and any(channel.series(metric) is not None for metric in metrics):
                     wafer_keys.setdefault(self._wafer_identity(spectrum), set()).add(key)
+                    group_keys.setdefault(self._legend_group(labels, spectrum), set()).add(key)
         menu.addMenu(wafers).setEnabled(bool(wafer_keys))
         wafer_actions = {}
         for wafer in sorted(wafer_keys, key=lambda identity: tuple(map(natural_key, identity))):
             action = wafers.addAction(" · ".join(filter(None, wafer)) or "(Blank Wafer ID)")
             action.setCheckable(True)
             action.triggered.connect(lambda visible, identity=wafer:
-                                     self._set_legend_wafer_visible(section, identity, visible, wafer_keys))
+                                     self._set_legend_visible(section, identity, visible, wafer_keys, self._hidden_wafers))
             wafer_actions[wafer] = action
 
+        groups = SpectrumViewMenu("Select Group", menu)
+        menu.addMenu(groups).setEnabled(bool(group_keys and any(v["group"] for v in labels.values())))
+        group_actions = {}
+        for group in sorted(group_keys, key=natural_key):
+            action = groups.addAction(group.replace("&", "&&"))
+            action.setCheckable(True)
+            action.triggered.connect(lambda visible, name=group:
+                                     self._set_legend_visible(section, name, visible, group_keys, self._hidden_groups))
+            group_actions[group] = action
+
         def sync_actions(_checked=False):
+            hide_crossed.setEnabled(bool(crossed_out()))
+            show_crossed.setEnabled(bool(crossed_out(hidden=True)))
+            hidden_groups = self._hidden_groups.get(section, ())
             hidden_wafers = self._hidden_wafers.get(section, ())
-            menu.actions()[0].setEnabled(bool(keys & self._hidden_channel_keys or hidden_wafers))
+            show_all.setEnabled(bool(keys & self._hidden_channel_keys or hidden_wafers or hidden_groups))
             visible_wafers = {wafer for wafer, groups in wafer_keys.items()
                               if wafer not in hidden_wafers and groups - self._hidden_channel_keys}
-            menu.actions()[1].setEnabled(bool(visible_wafers) if wafer_keys else bool(keys - self._hidden_channel_keys))
+            hide_all.setEnabled(bool(visible_wafers) if wafer_keys else bool(keys - self._hidden_channel_keys))
             for channel, action in channel_actions.items():
                 action.setChecked(any(key.channel == channel and key not in self._hidden_channel_keys for key in keys))
             for wafer, action in wafer_actions.items():
                 action.setChecked(wafer in visible_wafers)
+            for group, action in group_actions.items():
+                action.setChecked(group not in hidden_groups and bool(group_keys[group] - self._hidden_channel_keys))
 
-        for action in (*menu.actions()[:2], *channel_actions.values(), *wafer_actions.values()):
+        for action in (show_all, hide_all, *channel_actions.values(), *wafer_actions.values(), *group_actions.values()):
             action.triggered.connect(sync_actions)
         menu.aboutToShow.connect(sync_actions)
         select.aboutToShow.connect(sync_actions)
         wafers.aboutToShow.connect(sync_actions)
+        groups.aboutToShow.connect(sync_actions)
         sync_actions()
         return menu
 

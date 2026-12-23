@@ -366,6 +366,39 @@ class SpectraViewerTreeTests(unittest.TestCase):
             self.assertEqual({s.key for s in self.window.checked_spectra()}, checked)
             self.assertEqual(panel.plot.getViewBox().viewRange()[0], [250, 350])
 
+    def test_hide_crossed_out_only_hides_existing_struck_legend_items(self):
+        self.window.set_color_mode("sme")
+        self.window.check_all_spectra()
+        legend = self.window.legends["Mueller"]
+        first, second = legend.item(0), legend.item(1)
+
+        def actions():
+            return {a.text(): a for a in self.window.build_legend_menu("Mueller").actions()}
+
+        self.assertFalse(actions()["Hide Crossed Out"].isEnabled())
+        self.window._legend_double_clicked(first)
+        actions()["Hide Crossed Out"].trigger()
+        self.assertTrue(first.isHidden())
+        self.assertFalse(self.window.legends["NCS"].item(0).isHidden())
+        self.window._legend_double_clicked(second)
+        self.assertTrue(first.isHidden())
+        self.assertTrue(second.font().strikeOut())
+        self.assertFalse(second.isHidden())
+        actions()["Hide Crossed Out"].trigger()
+        self.assertTrue(second.isHidden())
+        actions()["Show Crossed Out"].trigger()
+        self.assertFalse(actions()["Show Crossed Out"].isEnabled())
+        for item in (first, second):
+            self.assertFalse(item.isHidden())
+            self.assertTrue(item.font().strikeOut())
+        actions()["Hide Crossed Out"].trigger()
+        actions()["Show All"].trigger()
+        for item in (first, second):
+            self.assertFalse(item.isHidden())
+            self.assertFalse(item.font().strikeOut())
+        self.window._legend_double_clicked(first)
+        self.assertFalse(first.isHidden())
+
     def test_select_wafer_filters_legend_family_and_keeps_spectra_checked(self):
         other = make_spectrum(2, wafer="W2")
         self.window.apply_load_result(LoadResult((other,), ()), replace=False)
@@ -1370,7 +1403,7 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 menu.close()
         QTimer.singleShot(0, choose_show_all)
         self.window.legends["NCS"].customContextMenuRequested.emit(QPoint(15, 15))
-        self.assertEqual(popup_actions, ["Show All", "Hide All", "Select Channel", "Select Wafer"])
+        self.assertEqual(popup_actions, ["Show All", "Hide All", "Hide Crossed Out", "Show Crossed Out", "Select Channel", "Select Wafer", "Select Group"])
         self.assertFalse(any(b.text() == "Show All" for b in self.window.findChildren(QPushButton)))
         self.assertFalse(self.window.channel_hidden(ncs))
         self.assertTrue(self.window.channel_hidden(reflectance))

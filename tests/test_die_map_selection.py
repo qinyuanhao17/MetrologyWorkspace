@@ -112,6 +112,9 @@ class DieMapSelectionTests(unittest.TestCase):
             mapping.point_label_combo.setCurrentText("Field XY")
             QTest.qWait(30)
             tile = next(iter(mapping.wafer_plots.values()))
+            self.assertTrue(mapping.label_font_spin.isVisible())
+            mapping.label_font_spin.setValue(8)
+            self.assertEqual(next(iter(mapping.wafer_plots.values())).labels[0].textItem.font().pointSize(), 8)
             self.assertEqual(tile.labels[0].toPlainText(), "(-1, -2)")
 
         trend = correlation.sequence_page

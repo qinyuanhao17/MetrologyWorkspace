@@ -44,6 +44,24 @@ class PlotPointSelectionTests(unittest.TestCase):
         menu.aboutToShow.emit()
         return {action.text(): action for action in menu.actions()}
 
+    def test_ctrl_box_uses_original_ranges_once_for_all_linked_axes(self):
+        primary = self.plot.view_box
+        right = self.plot.add_secondary_axis("right", "#ff0000", above_primary=True)
+        extra = self.plot.add_secondary_axis("extra", "#006600")
+        right.setYRange(-100, 100, padding=0)
+        extra.setYRange(1, 2, padding=0)
+        QTest.qWait(50)
+        for a, b in [((1, 8), (4, 2)), ((3, 3), (2, 7))]:
+            points = [self.plot.mapFromScene(primary.mapViewToScene(QPointF(*p))) for p in (a, b)]
+            expected = []
+            for view in (primary, right, extra):
+                corners = [view.mapSceneToView(self.plot.mapToScene(pos)) for pos in points]
+                expected.append(np.sort([[p.x(), p.y()] for p in corners], axis=0).T)
+            self.drag(a, b, Qt.KeyboardModifier.ControlModifier)
+            for view, bounds in zip((primary, right, extra), expected):
+                np.testing.assert_allclose(view.viewRange()[0], expected[0][0], atol=1e-8)
+                np.testing.assert_allclose(view.viewRange()[1], bounds[1], atol=1e-8)
+
     def test_ctrl_click_adds_and_removes_curve_points(self):
         edits = DataPointEdits(lambda *_: set(), records=lambda: tuple(range(4)))
         self.plot.point_selection.set_data(edits)

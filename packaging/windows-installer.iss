@@ -8,10 +8,10 @@
   #error ReleaseOutputDir is required
 #endif
 #ifndef ReleaseVersion
-  #define ReleaseVersion "5.7.4"
+  #define ReleaseVersion "5.7.5"
 #endif
 #ifndef ReleaseFileVersion
-  #define ReleaseFileVersion "5.7.4.0"
+  #define ReleaseFileVersion "5.7.5.0"
 #endif
 
 [Setup]
@@ -41,7 +41,6 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

@@ -3,7 +3,7 @@
 from numbers import Integral
 from weakref import WeakSet
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt
 from PyQt6.QtWidgets import QApplication, QRubberBand
 
 from ..appearance import SELECTION_HIGHLIGHT_COLOR, SELECTION_LINKED_COLOR
@@ -55,7 +55,9 @@ class BoxDrag(QObject):
                         shift = modifiers & Qt.KeyboardModifier.ShiftModifier
                         if ctrl and not shift:
                             if rect.width() > 3 and rect.height() > 3:
-                                self.zoom(target, rect)
+                                # Mapping a QRect as a polygon adds one pixel on two edges.
+                                scene = QRectF(self.view.mapToScene(start), self.view.mapToScene(point))
+                                self.zoom(target, scene.normalized())
                         else:
                             self.select(target, rect, modifiers)
                     return True
@@ -67,6 +69,20 @@ class BoxDrag(QObject):
             self.start = None
             self.band.hide()
         return False
+
+
+def zoom_linked_views(primary, secondary, scene):
+    """Read the original transforms before the shared X range changes."""
+    def bounds(view):
+        return QRectF(view.mapSceneToView(scene.topLeft()),
+                      view.mapSceneToView(scene.bottomRight())).normalized()
+
+    target = bounds(primary)
+    others = [(view, bounds(view)) for view in secondary if view.isVisible()]
+    primary.setRange(rect=target, padding=0)
+    for view, rect in others:
+        # X follows the primary. Writing it again feeds a second zoom back.
+        view.setYRange(rect.top(), rect.bottom(), padding=0)
 
 
 class DataPointEdits:
@@ -625,13 +641,8 @@ class CurveSelection:
             return self.values(item)
         return x, y
 
-    def zoom_rect(self, _view, rect):
-        from PyQt6.QtCore import QRectF
-
-        scene = self.plot.mapToScene(rect).boundingRect()
-        for view in (self.primary, *getattr(self.plot, "secondary_views", ())):
-            a, b = view.mapSceneToView(scene.topLeft()), view.mapSceneToView(scene.bottomRight())
-            view.setRange(rect=QRectF(a, b).normalized(), padding=0)
+    def zoom_rect(self, view, scene):
+        zoom_linked_views(view, getattr(self.plot, "secondary_views", ()), scene)
 
     def data_keys(self, points):
         keys = set()

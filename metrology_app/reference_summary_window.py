@@ -281,6 +281,16 @@ class ReferenceSummaryWindow(QMainWindow):
                 self.tabs.insertTab(index, page, title)
                 placeholder.deleteLater()
             self.tabs.setCurrentIndex(current)
+        self.die_map_button = QPushButton("Die Map")
+        self.die_map_button.clicked.connect(analysis.open_analysis_die_map)
+        self.tabs.setCornerWidget(self.die_map_button, Qt.Corner.TopRightCorner)
+
+        def update_die_map_button():
+            self.die_map_button.setVisible(
+                self.tabs.currentWidget() in (analysis.correlation_page, analysis.sequence_page))
+
+        self.tabs.currentChanged.connect(update_die_map_button)
+        update_die_map_button()
         for picker in (analysis.reference_die_picker, analysis.die_picker):
             picker.currentIndexChanged.connect(lambda _: self.document.identity_timer.start())
         for action in analysis.display_options.menu.actions():

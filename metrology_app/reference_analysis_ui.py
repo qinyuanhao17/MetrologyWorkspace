@@ -53,6 +53,29 @@ class ReferenceAnalysisPages(CorrelationWindow):
             frame = self._measurement_frame(self.raw_model._analysis_view())
         return super().participating_positions(frame)
 
+    def _write_flag_values(self, rows, value):
+        # The aligned worksheets are generated. Keep edits in the saved Group
+        # settings shared by the two representations of each measurement.
+        from .match_groups import flag_value
+
+        raw, _ = self._chart_source_rows(rows)
+        if raw:
+            # Die Map keyboard shortcuts pass integers. Ref files store strings.
+            self.display_options.set_source_test_flags(raw, flag_value(value))
+            self.owner.document.identity_timer.start()
+
+    def die_map_frame(self, raw):
+        from .reference_alignment import MM_PER_COORDINATE_UNIT
+
+        frame = self._measurement_frame(raw)
+        for unit, scale in MM_PER_COORDINATE_UNIT.items():
+            if scale != 1 and all(f"{axis}({unit})" in self._raw_metadata for axis in "XY"):
+                frame = frame.copy()
+                for axis in "XY":
+                    frame[f"{axis}(mm)"] = pd.to_numeric(frame.pop(f"{axis}({unit})"), errors="coerce") * scale
+                break
+        return frame
+
     def _change_chart_checks(self, rows, checked):
         from .match_groups import participation_source_keys
 

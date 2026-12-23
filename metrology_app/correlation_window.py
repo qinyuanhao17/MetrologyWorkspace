@@ -630,6 +630,53 @@ class CorrelationWindow(DataWorkspaceWindow):
                           if (row - split if row >= split else row) in changed_raw and row not in independent}
 
     def _write_chart_flags(self, rows, value):
+        # TestFlag can split or merge groups, but never changes source row
+        # positions. Carry both the drawn boxes and the point selection by row.
+        edits = self._chart_edits
+        preview = (set(edits.preview_keys), edits.preview_context, set(edits.preview_rows),
+                   edits.die_map_selection)
+        drawn = {}
+        for page in (self.correlation_page, self.sequence_page, self.wafer_statistics_page):
+            if not page.has_drawn_once or page.selector.pending_draw:
+                continue
+            selected = {}
+            for index, plot in enumerate(page.plot_widgets):
+                points = getattr(plot, "point_selection", None)
+                if points is not None and points.selected:
+                    selected[index] = points.data_keys(points.selected)
+            drawn[page] = (page.draw_state(), page.selection.get("groups", {}), selected)
+
+        with self.input_update():
+            self._write_flag_values(rows, value)
+            if self.refresh_timer.isActive():
+                self.recognize()
+
+        for page in drawn:
+            page.input_refresh_timer.stop()
+        for page, (state, groups, selected) in drawn.items():
+            current = page.selection.get("groups", {})
+            if current is not groups and current:
+                by_metric = {}
+                for key, metric in state["cells"]:
+                    by_metric.setdefault(metric, set()).update(groups.get(key, ()))
+                cells = {(key, metric) for key, positions in current.items()
+                         for metric, previous in by_metric.items() if not previous.isdisjoint(positions)}
+                if cells:
+                    state["cells"] = cells
+            page.restore_draw_state(state)
+
+        keys, context, positions, from_map = preview
+        if keys or positions:
+            edits.highlight(keys, context, rows=positions, from_die_map=from_map)
+        for page, (_, _, selected) in drawn.items():
+            for index, plot in enumerate(page.plot_widgets):
+                if index in selected and hasattr(plot, "point_selection"):
+                    points = plot.point_selection
+                    points.selected = points.tokens_for_rows(selected[index])
+                    points.update_highlight()
+                    points.update_preview()
+
+    def _write_flag_values(self, rows, value):
         raw, reference = self._chart_source_rows(rows)
         if raw:
             handled = super()._write_chart_flags(raw, value)

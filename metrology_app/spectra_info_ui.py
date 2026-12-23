@@ -1,5 +1,6 @@
 """Spectra Info tables and local Test Flag assignment."""
 import csv
+from pathlib import Path
 import re
 
 import pandas as pd
@@ -113,6 +114,10 @@ class SpectraInfoWindow(QMainWindow):
         self.copy_button.clicked.connect(self.copy_table)
         self.export_button.clicked.connect(self.choose_export)
         tools.addWidget(self.copy_button)
+        self.export_lot_button = QPushButton("Export CSV by Lot…")
+        self.export_lot_button.setToolTip("Save the current tab as one CSV per visible Lot ID.")
+        self.export_lot_button.clicked.connect(self.choose_export_by_lot)
+        tools.addWidget(self.export_lot_button)
         tools.addWidget(self.export_button)
         layout.addLayout(tools)
         sync = QHBoxLayout()
@@ -271,6 +276,7 @@ class SpectraInfoWindow(QMainWindow):
         self.issues.setVisible(bool(problems))
         self.copy_button.setEnabled(not problems)
         self.export_button.setEnabled(not problems)
+        self.export_lot_button.setEnabled(not problems and not frames[0].empty)
         order = ("original Raw Data order" if self.result is not None and self.result.raw_order
                  else "natural Wafer / Lot / PAD / Die / Time order")
         self.row_summary.setText(f"{len(self.viewer.catalog.spectra):,} total rows · {len(frames[0]):,} visible")
@@ -402,6 +408,39 @@ class SpectraInfoWindow(QMainWindow):
     def export_csv(self, path):
         frame = _excel_frame(self.table_frame())
         frame.to_csv(path, index=False, encoding="utf-8-sig", lineterminator="\n")
+
+    def export_csv_by_lot(self, directory, base_name="Spectra_Info"):
+        frame = _excel_frame(self.table_frame())
+        if frame.empty:
+            raise ValueError("No visible rows to export.")
+        paths = []
+        for lot, rows in frame.groupby("Lot ID", sort=False, dropna=False):
+            name = "" if pd.isna(lot) else str(lot)
+            name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:96] or "No_Lot"
+            stem = f"{base_name}_{name}"
+            path = Path(directory) / f"{stem}.csv"
+            number = 1
+            while path.exists():
+                number += 1
+                path = Path(directory) / f"{stem}_{number}.csv"
+            rows.to_csv(path, mode="x", index=False, encoding="utf-8-sig", lineterminator="\n")
+            paths.append(path)
+        return paths
+
+    def choose_export_by_lot(self):
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export CSV by Lot — Lot ID will be appended", "Spectra_Info.csv", "CSV (*.csv)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if filename:
+            target = Path(filename)
+            directory = target.parent
+            base_name = target.stem if target.suffix.lower() == ".csv" else target.name
+            try:
+                paths = self.export_csv_by_lot(directory, base_name)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Spectra Info export failed", str(error))
+            else:
+                self.statusBar().showMessage(f"Exported {len(paths)} lot files to {directory}", 10000)
 
     def load_csv(self, path):
         result = self.viewer.load_spectra_info(path, parent=self)

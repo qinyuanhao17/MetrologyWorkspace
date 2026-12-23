@@ -1723,6 +1723,41 @@ class MatchingWindowTests(unittest.TestCase):
             legacy_mode.deleteLater()
             APP.processEvents()
 
+    def test_hidden_rows_match_visible_paste(self):
+        from metrology_app.data_selection import DataSelectionDialog
+        window = self.window
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W1"] * 100, "Die Seq": range(1, 101),
+                                           "CD": range(1, 101)}))
+        for hidden in (range(80, 100), range(20), range(40, 60), range(0, 100, 5)):
+            visible = tuple(i for i in range(100) if i not in hidden)
+
+            def choose(dialog):
+                dialog.model.replace_checks({dialog.model.ids[i] for i in visible})
+                dialog.hide_excluded.setChecked(True)
+                dialog.accept()
+                return dialog.DialogCode.Accepted
+
+            with patch.object(DataSelectionDialog, "exec", choose):
+                window.select_analysis_data()
+            view = window.reference_view
+            self.assertEqual(view.model().rowCount(), 81)
+            before = dict(window.reference_model.cells)
+            values = [str(2 * (i + 1) + 1) for i in visible]
+            if not before:
+                APP.clipboard().setText("\n".join(["CD Reference", *values]))
+                window.paste_reference()
+            else:
+                view.setCurrentIndex(view.model().index(1, 0))
+                APP.clipboard().setText("\n".join(values))
+                view.paste()
+            for i in hidden:
+                self.assertEqual(window.reference_model.cells.get((i + 1, 0)), before.get((i + 1, 0)))
+            configure_match_fixture(window)
+            window.run_analysis()
+            self.assertEqual(window.result.source_rows, visible)
+            self.assertEqual(window.result.summary["Valid pairs"].tolist(), [80])
+            self.assertAlmostEqual(window.result.card("CD").slope, 2.)
+
     def test_data_selection_excludes_visible_rows_without_removing_source_tables(self):
         from PyQt6.QtWidgets import QLineEdit, QPushButton
         window = self.window
@@ -2868,6 +2903,22 @@ class MatchingWindowTests(unittest.TestCase):
 
         self.window.raw_model.undo.undo()
         self.assertEqual(self.window.raw_frame.iloc[0, 1], "1.0")
+
+    def test_mapping_follows_header_and_values_pasted_together(self):
+        window = self.window
+        window.set_reference_frame(pd.DataFrame({"CD Reference": [3, 5, 7]}))
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W"] * 3, "CD": [1, 2, 3]}))
+        configure_match_fixture(window)
+        window.run_analysis()
+        model = window.raw_view.model()
+        model.paste_cells({(0, 1): "Depth", (1, 1): "1.00"}, bounds=(0, 1, 1, 1))
+        self.assertEqual(window._mapping_state()[0]["raw_column"], "Depth")
+        window.raw_model.undo.undo()
+        self.assertEqual(window._mapping_state()[0]["raw_column"], "CD")
+        window.raw_model.undo.redo()
+        self.assertEqual(window._mapping_state()[0]["raw_column"], "Depth")
+        window.run_analysis()
+        self.assertIsNotNone(window.result)
 
     def test_editable_match_tables_offer_auto_rename_for_duplicate_headers(self):
         duplicate = pd.DataFrame(

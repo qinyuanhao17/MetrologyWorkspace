@@ -1506,7 +1506,7 @@ def draw_group_trend(plot, result, parameter, key="all", card_mode="raw", *, gro
     x = np.arange(1, len(data) + 1, dtype=float)
     reference = plot.plot(x, data["Reference"].to_numpy(float), pen=pg.mkPen("#ed7d31", width=TREND_LINE_WIDTH),
               symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush="#ed7d31", symbolPen=None,
-              name=escape(reference_label), connect="finite")
+              name=escape(reference_label), connect="finite", cache_solid=len(x) >= 10000)
     reference.setZValue(5)  # Reference stays visible above overlapping Raw/Card curves.
     # Boundaries annotate the ordinal sequence; only missing observations break it.
     groups = data["Group"].tolist()
@@ -1514,7 +1514,7 @@ def draw_group_trend(plot, result, parameter, key="all", card_mode="raw", *, gro
     trend = plot.plot(x, data["Trend value"].to_numpy(float),
               pen=pg.mkPen("#5b9bd5", width=TREND_LINE_WIDTH),
               symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush="#5b9bd5", symbolPen=None,
-              name=escape(raw_label), connect="finite")
+              name=escape(raw_label), connect="finite", cache_solid=len(x) >= 10000)
     trend.opts["name"] = raw_label
     reference.opts["name"] = reference_label
     plot._match_trend_curves = (trend, reference)

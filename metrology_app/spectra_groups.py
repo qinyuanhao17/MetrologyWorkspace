@@ -202,13 +202,13 @@ class SpectraGroupOptions:
             title = 'Set Test Flag' if from_chart else 'Apply TestFlag to Group'
             self.owner.record_edit(title, lambda: apply(before, previous), lambda: apply(after, updates))
 
-    def _group_flags(self):
+    def group_flags(self):
         return {**self.owner.test_flags, **self.applied_test_flags()}
 
     def flags_changed(self, *, chart_keys=()):
         self._cache = None
         if self.dialog is not None:
-            flags = self._group_flags()
+            flags = self.group_flags()
             if chart_keys and self.dialog.isVisible() and self.controls.pending:
                 self.controls.set_test_flag_assignments({
                     i: flags.get(s.key, 0) for i, s in enumerate(self._detail_spectra) if s.key in chart_keys
@@ -250,7 +250,7 @@ class SpectraGroupOptions:
     def labels(self):
         sources = self.owner.catalog.spectra
         if self._cache is None or self._cache[0] is not sources:
-            labels = display_groups(sources,self.saved,self._group_flags())
+            labels = display_groups(sources,self.saved,self.group_flags())
             members = defaultdict(set)
             for source in sources:
                 i = source.identity
@@ -258,12 +258,14 @@ class SpectraGroupOptions:
             self._cache = sources, labels, members
         return self._cache[1]
 
-    def mark_caption(self, keys):
+    def group_caption(self, keys):
         labels = self.labels()
-        values = {labels[key]['mark'] for key in keys if key in labels and labels[key]['mark']}
-        if not values:
+        groups = {labels[key]['group']: labels[key]['mark'] for key in keys
+                  if key in labels and labels[key]['group']}
+        if not groups:
             return ''
-        names = [spec['name'] for spec in self.saved['definition']['mark_values'] if spec['name'] in values]
+        order = {spec['name']: i for i, spec in enumerate(self.saved['definition']['mark_values'])}
+        names = sorted(groups, key=lambda group: (order.get(groups[group], -1), group))
         if any(key not in labels for key in keys):
             names.append('Unassigned')
         return ', '.join(names)
@@ -275,7 +277,7 @@ class SpectraGroupOptions:
         keys = {key.spectrum_key} if key.spectrum_key else self._cache[2].get((key.wafer,key.lot,key.pad),())
         if key.category:
             keys = self.owner._color_members.get(key,())
-        prefix = self.mark_caption(keys)
+        prefix = self.group_caption(keys)
         return f'{prefix} | {key.legend_label}' if prefix else key.legend_label
 
     def assign_mark(self, keys, mark):
@@ -370,7 +372,7 @@ class SpectraGroupOptions:
         self.controls.configured_flags = None
         self._detail_spectra = self.owner.catalog.spectra
         self.controls.table_rows = self.owner.spectra_group_rows()
-        frame,state,flags = materialized_groups(self._detail_spectra,self.saved,self._group_flags())
+        frame,state,flags = materialized_groups(self._detail_spectra,self.saved,self.group_flags())
         state.pop('flags',None)
         self.controls.restore(state,flags)
         self.controls.set_sources(pd.DataFrame(),frame)

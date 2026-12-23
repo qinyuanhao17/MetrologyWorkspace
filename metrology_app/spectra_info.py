@@ -57,7 +57,7 @@ def _time_text(value):
 
 
 def _filename_time(value):
-    name = re.split(r"[/\\]", str(value))[-1]
+    name = re.split(r"[/\\]", _text(value))[-1]
     match = re.search(r"(\d{17})(?:\(\d+\))?\.sme$", name, re.I)
     return match[1] if match else ""
 
@@ -66,11 +66,43 @@ def _text(value):
     return "" if pd.isna(value) else str(value).strip()
 
 
+def _ocd_csv_lines(stream):
+    """Allow padding outside CSV quotes without touching quoted content."""
+    quoted = False
+    for line in stream:
+        if not quoted and not line.strip(" \t\r\n"):
+            yield "\n"
+            continue
+        if '"' not in line:
+            yield line
+            continue
+        output = []
+        at_start = not quoted
+        after_quote = False
+        for index, char in enumerate(line):
+            if quoted:
+                if char == '"':
+                    quoted = False
+                    after_quote = True
+            elif char in " \t" and (at_start or after_quote):
+                continue
+            elif char == ",":
+                at_start, after_quote = True, False
+            else:
+                # A second quote immediately after a closing quote is escaped.
+                if char == '"' and after_quote and line[index - 1] != '"':
+                    raise csv.Error("Missing comma between quoted fields.")
+                quoted = char == '"' and (at_start or after_quote)
+                at_start, after_quote = False, False
+            output.append(char)
+        yield "".join(output)
+
+
 def _read_spectra_info_csv(path):
     with open(path, encoding="utf-8-sig", newline="") as stream:
-        reader = csv.reader(stream, strict=True)
+        reader = csv.reader(_ocd_csv_lines(stream), strict=True)
         headers = ["Test Flag" if normalized(c) == "testflag" else c.strip()
-                   for c in next(reader, [])]
+                   for c in next((row for row in reader if row), [])]
         missing = [name for name in INFO_COLUMNS if name not in headers]
         if missing:
             raise ValueError("Missing Spectra Info columns: " + ", ".join(missing))
@@ -82,7 +114,7 @@ def _read_spectra_info_csv(path):
                 continue
             if len(row) != len(headers):
                 raise ValueError(f"CSV row {reader.line_num} has the wrong number of fields.")
-            rows.append(row)
+            rows.append([value.strip(" \t") for value in row])
     if not rows:
         raise ValueError("Spectra Info CSV contains no measurements.")
     return pd.DataFrame(rows, columns=headers)
@@ -216,6 +248,23 @@ def _raw_pairs(raw, spectra, required, verify_timestamp, *, coordinates=True):
             continue
         pairs[candidates[0]].append(source)
     return sorted(pairs.items()), issues
+
+
+def selection_coordinates(raw, spectra, *, verify_timestamp):
+    """Snapshot unambiguous Raw Data coordinates for Copy WKB Selection."""
+    if raw is None or raw.empty or not raw.columns.is_unique:
+        return {}
+    columns = {normalized(c): c for c in raw}
+    if not {"xmm", "ymm"} <= columns.keys():
+        return {}
+    try:
+        pairs, _ = _raw_pairs(raw, spectra, {s.key for s in spectra},
+                              verify_timestamp and "cursmefilepath" in columns,
+                              coordinates={"fieldx", "fieldy"} <= columns.keys())
+    except ValueError:
+        return {}
+    xy = raw[[columns["xmm"], columns["ymm"]]].astype("string").fillna("")
+    return {source.key: xy.iloc[row].tolist() for row, sources in pairs for source in sources}
 
 
 def group_rows_in_raw_order(raw, spectra, *, verify_timestamp=True):

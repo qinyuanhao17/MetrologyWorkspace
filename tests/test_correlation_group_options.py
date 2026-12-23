@@ -31,6 +31,49 @@ class CorrelationGroupOptionsTests(unittest.TestCase):
         self.assertTrue(page.ready,page.status.text())
         return page
 
+    def test_chart_flag_preserves_correlation_fit_selection(self):
+        window = self.window
+        page = window.correlation_page
+        window.tabs.setCurrentWidget(page)
+        page.min_rsq.setValue(0)
+        page.selector.selectAll()
+        page.draw_plot()
+        self.assertTrue(page.ready, page.status.text())
+        points = page.plot_widgets[0].point_selection
+        points.selected = points.tokens_for_rows({0, 4})
+        points._sync_shared_highlight()
+        rows = points.data_keys(points.selected)
+        self.assertTrue(rows)
+        window._chart_edits.set_flag(rows, "2")
+        QTest.qWait(350)
+        self.assertTrue(page.ready, page.status.text())
+        self.assertFalse(page.selector.pending_draw)
+        points = page.plot_widgets[0].point_selection
+        self.assertEqual(points.data_keys(points.selected), rows)
+        self.assertEqual(window._chart_edits.preview_rows, rows)
+        self.assertEqual(window.raw_model.frame()["TestFlag"].iloc[0], "2")
+
+    def test_chart_flag_keeps_drawn_groups_and_selected_point(self):
+        window = self.window
+        window.group_controls.restore(
+            {"enabled": True, "head_names": {"1": "Head A", "2": "Head B"}, "trend_order": "groups"},
+            pd.DataFrame({"TestFlag": [1, 2, 1, 2]}))
+        window.display_options.apply_groups()
+        page = self.draw()
+        points = page.plot_widgets[0].point_selection
+        points.selected = points.tokens_for_rows({0, 4})
+        points.update_highlight()
+        points._sync_shared_highlight()
+        rows = points.data_keys(points.selected)
+        self.assertTrue(rows)
+        window._chart_edits.set_flag(rows, "2")
+        QTest.qWait(350)
+        self.assertFalse(page.selector.pending_draw)
+        self.assertTrue(page.ready, page.status.text())
+        self.assertTrue(window._chart_edits.preview_rows)
+        points = page.plot_widgets[0].point_selection
+        self.assertEqual(points.data_keys(points.selected), rows)
+
     def test_local_heads_apply_and_master_switch_restores_normal_order_without_changing_sources(self):
         self.window.group_settings_action.trigger()
         controls = self.window.group_controls

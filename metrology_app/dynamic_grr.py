@@ -273,10 +273,38 @@ def prepare_excel_reports(book):
         sheet._grr_export = job, formulas
 
 
+def take_excel_reports(book):
+    """Remove planning placeholders before Excel opens the temporary file."""
+    reports = []
+    active = book.active
+    before = None
+    for sheet in reversed(list(book)):
+        if not hasattr(sheet, "_grr_export"):
+            before = sheet.title
+            continue
+        if sheet.sheet_state == "visible":
+            reports.append((sheet.title, *sheet._grr_export, before))
+        book.remove(sheet)
+    if not reports:
+        return []
+    # GRR-only exports depend on a hidden Dynamic sheet. Excel and openpyxl
+    # require one visible sheet until the first template copy is in place.
+    visible = next((sheet for sheet in book if sheet.sheet_state == "visible"), None)
+    hide = None
+    if visible is None:
+        visible = book.worksheets[0]
+        hide = visible.title
+        visible.sheet_state = "visible"
+    book.active = active if active in book.worksheets else visible
+    return [(title, job, formulas, {"before": anchor, "opening": active.title if active else reports[-1][0],
+                                   "hide": hide})
+            for title, job, formulas, anchor in reversed(reports)]
+
+
 def append_excel_reports(path, reports):
     """Add native template copies with formulas linked to the exported Dynamic tables."""
-    _, job, _formulas = reports[0]
-    if any((other.template, other.stamp) != (job.template, job.stamp) for _, other, _ in reports):
+    _, job, _formulas, _placement = reports[0]
+    if any((other.template, other.stamp) != (job.template, job.stamp) for _, other, _, _ in reports):
         raise ValueError("The GRR template changed during export. Export the workbook again.")
     with TemporaryDirectory(prefix="metrology-grr-export-") as directory:
         master = Path(directory) / "master.xlsx"
@@ -285,11 +313,11 @@ def append_excel_reports(path, reports):
             raise ValueError("The GRR template changed during export. Export the workbook again.")
         sheet_name, _template_names = _grr_sheet(master)
         batches = [
-            {"name": label, "blocks": [
+            {"name": label, **placement, "blocks": [
                 {"address": f"D{INPUT_ROWS[index]}:P{INPUT_ROWS[index + 2]}",
                  "formulas": formulas[index:index + 3]}
                 for index in range(0, CYCLE_COUNT, 3)]}
-            for label, _, formulas in reports
+            for label, _, formulas, placement in reports
         ]
         with _EXCEL_LOCK:
             _excel_recalculate(path, master, sheet_name, batches, merge=True)
@@ -320,7 +348,7 @@ function Invoke-GrrCalculation($excel, $books, $request) {
             $masterSheets = $source.Sheets
         }
         if ($request.merge) {
-            $openingSheetName = [string]$book.ActiveSheet.Name
+            $openingSheetName = [string]$request.batches[0].opening
             $sheet = $masterSheets.Item([string]$request.sheet)
         } else {
             $sheet = $sheets.Item([string]$request.sheet)
@@ -334,13 +362,19 @@ function Invoke-GrrCalculation($excel, $books, $request) {
                 $sheet = $sheets.Item([string]$request.sheet)
             } else {
                 # Copy the whole group so cross-sheet formulas follow their own measurements.
-                if ($request.merge) {
-                    $after = $sheets.Item([string]$batch.name)
+                if ($request.merge -and $batch.before) {
+                    $after = $sheets.Item([string]$batch.before)
+                    $insertAt = [int]$after.Index - 1
+                    [void]$masterSheets.Copy($after)
                 } else {
-                    $after = $sheets.Item($parameterNames[-1])
+                    if ($request.merge) {
+                        $after = $sheets.Item($sheets.Count)
+                    } else {
+                        $after = $sheets.Item($parameterNames[-1])
+                    }
+                    $insertAt = [int]$after.Index
+                    [void]$masterSheets.Copy([System.Type]::Missing, $after)
                 }
-                $insertAt = [int]$after.Index
-                [void]$masterSheets.Copy([System.Type]::Missing, $after)
                 $sheet = $sheets.Item($insertAt + $sheetIndex)
                 $sheet.Visible = -1
                 for ($offset = 1; $offset -le $masterSheets.Count; $offset++) {
@@ -350,7 +384,6 @@ function Invoke-GrrCalculation($excel, $books, $request) {
                         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($helper)
                     }
                 }
-                if ($request.merge) { [void]$after.Delete() }
                 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($after)
                 $after = $null
             }
@@ -398,6 +431,9 @@ function Invoke-GrrCalculation($excel, $books, $request) {
             $sheet = $null
         }
         if ($openingSheetName) { [void]$sheets.Item($openingSheetName).Activate() }
+        if ($request.merge -and $request.batches[0].hide) {
+            $sheets.Item([string]$request.batches[0].hide).Visible = 0
+        }
         [void]$book.Save()
         return @{ratings = $ratings}
     } finally {

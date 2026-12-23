@@ -48,6 +48,7 @@ class SpectraGroupTests(unittest.TestCase):
         controls = viewer.group_options.controls
         controls.enabled.setChecked(True)
         controls.mark_enabled.setChecked(True)
+        controls.change("head_names", {"0": "Default", "1": "Head A", "-1": "Head B"})
         controls.order_model.load(pd.DataFrame({'TestFlag':['1','-1']}))
         controls.apply_button.click()
         labels = viewer.group_options.labels()
@@ -55,13 +56,57 @@ class SpectraGroupTests(unittest.TestCase):
         self.assertNotEqual(labels[sources[0].key]['group'],labels[sources[1].key]['group'])
         self.assertEqual(viewer.checked_spectra(),(sources[0],))
         self.assertEqual(viewer.test_flags,{sources[0].key:1,sources[1].key:-1})
-        self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1 | POR')
+        self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1 | POR Head A, POR Head B')
         viewer.group_options.enabled_action.setChecked(False)
         self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1')
         self.assertEqual(viewer.group_options.labels(),{})
         viewer.group_options.enabled_action.setChecked(True)
-        self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1 | POR')
+        self.assertEqual(viewer.tree.topLevelItem(0).text(0),'W1 | POR Head A, POR Head B')
         dialog.close()
+
+    def test_head_only_captions_and_select_group_split_one_wafer(self):
+        from metrology_app.spectra_viewer import SpectraViewerWindow
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.deleteLater)
+        self.addCleanup(viewer.close)
+        sources = (make_spectrum(1), make_spectrum(2))
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.group_options.open_settings()
+        controls = viewer.group_options.controls
+        controls.enabled.setChecked(True)
+        controls.mark_enabled.setChecked(False)
+        controls.change("head_names", {"0": "Default", "1": "Head A", "-1": "Head B"})
+        controls.order_model.load(pd.DataFrame({"TestFlag": ["1", "-1"]}))
+        controls.apply_button.click()
+        self.assertEqual(viewer.tree.topLevelItem(0).text(0), "W1 | Head A, Head B")
+        self.assertTrue(viewer.legends["Mueller"].item(0).text().startswith("Head A, Head B | W1"))
+
+        def plotted(panel):
+            return {segment.spectrum_key for group in panel.groups for segment in group.segments}
+
+        viewer.group_by_combo.setCurrentIndex(viewer.group_by_combo.findData("folder"))
+        self.assertTrue(viewer.tree.topLevelItem(0).text(0).endswith(" | Head A, Head B"))
+        matrix = viewer.mueller_panel.mij_plots["M00"]
+        floating = viewer.open_plot_window(matrix)
+        menu = viewer.build_legend_menu("Mueller")
+        actions = {a.text(): a for a in menu.actions()}
+        choices = actions["Select Group"].menu().actions()
+        self.assertEqual([a.text() for a in choices], ["Head A", "Head B"])
+        choices[0].trigger()
+        self.assertEqual(plotted(matrix), {sources[1].key})
+        self.assertEqual(plotted(floating.panel), {sources[1].key})
+        self.assertEqual(plotted(viewer.plot_panels["S"]), {s.key for s in sources})
+        self.assertEqual(viewer.checked_spectra(), sources)
+        draft = viewer.workspace_snapshot()
+        actions["Show All"].trigger()
+        self.assertEqual(plotted(matrix), {s.key for s in sources})
+        actions["Hide All"].trigger()
+        choices[0].trigger()
+        self.assertEqual(plotted(matrix), {sources[0].key})
+        viewer.restore_workspace(draft)
+        self.assertEqual(plotted(matrix), {sources[1].key})
 
     def test_wkb_group_copy_is_one_time_local_and_persists_with_draggable_legend(self):
         from metrology_app.matching_window import MatchingWindow
@@ -104,7 +149,7 @@ class SpectraGroupTests(unittest.TestCase):
             self.addCleanup(restored.deleteLater)
             restored.load_workspace(saved)
             self.assertEqual(restored.group_options.snapshot(),viewer.group_options.snapshot())
-            self.assertIn('Old, New',restored.tree.topLevelItem(0).text(0))
+            self.assertIn('Old GRR, New Accuracy', restored.tree.topLevelItem(0).text(0))
 
     def test_tree_mark_legend_prefix_map_group_and_undo_do_not_rebuild_curves(self):
         from metrology_app.spectra_viewer import SpectraViewerWindow

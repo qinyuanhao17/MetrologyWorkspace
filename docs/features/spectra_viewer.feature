@@ -317,6 +317,21 @@ Feature: Review spectral measurements by wafer
       Then spectrum commands are available alongside plot navigation commands
       And Fold Tree, Unfold Tree and Delete Tree appear only on the tree menu
 
+    # Automation: SpectraGroupTests.test_head_only_captions_and_select_group_split_one_wafer
+    Scenario: Select applied Groups from a legend
+      Given two spectra on one wafer have different Heads
+      Then the wafer and legend captions include both Group names
+      When I turn off one Group under Select Group
+      Then only that Group is hidden in the selected plot family and its enlarged plots
+      And the spectrum checks stay unchanged
+
+    # Automation: SpectraViewerTreeTests.test_hide_crossed_out_only_hides_existing_struck_legend_items
+    Scenario: Hide crossed-out legend entries once
+      When I choose Hide Crossed Out in a legend
+      Then only entries already crossed out in that legend disappear
+      And newly crossed-out entries remain visible until I repeat the command
+      And Show All restores the entries and curves
+
     Scenario: Select wafers from a legend
       Given spectra from different wafers are drawn
       When the engineer turns a wafer off with Select Wafer in a legend

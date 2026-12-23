@@ -86,6 +86,28 @@ class WorkbookCopyDataTests(unittest.TestCase):
             self.assertEqual(child.participating_positions(child.model.frame()), {1, 2, 3})
         self.assertEqual(parent.result.source_rows, (1, 2, 3))
 
+    def test_map_bias_uses_current_stage_and_tracks_edits_before_queued_analysis(self):
+        parent = MatchingWindow()
+        self.addCleanup(self.close_window, parent)
+        reference, raw, _ = self.sources()
+        parent.set_reference_frame(reference)
+        parent.set_raw_frame(raw)
+        parent.result_mode.setCurrentText("Final")
+        parent.set_raw_frame(raw.assign(CD=["2.000", "6.000", "9.000", "12.000"]))
+        configure_match_fixture(parent, ParameterMapping("CD", "CD Reference", "CD"))
+        parent.run_analysis()
+        with patch.object(type(parent.workbook), "analyze", side_effect=AssertionError("duplicate fit")):
+            child = parent.open_stage_workspace("final")
+        self.addCleanup(self.close_window, child)
+        self.assertEqual(child.model.document_frame()["CD Bias"].tolist(), ["0.0", "2.0", "3.0", "4.0"])
+        preview = parent.open_stage_workspace("preview")
+        self.addCleanup(self.close_window, preview)
+        self.assertTrue(all(abs(float(v)) < 1e-10 for v in preview.model.document_frame()["CD Bias"]))
+        parent.final_raw_model.edit({(3, raw.columns.get_loc("CD")): "10.000"})
+        updated = parent.open_stage_workspace("final", scope="map." + "a" * 32 + ".final")
+        self.addCleanup(self.close_window, updated)
+        self.assertEqual(updated.model.document_frame()["CD Bias"].tolist(), ["0.0", "2.0", "4.0", "4.0"])
+
     def test_workbook_copy_offers_bias_in_correlation_trend_and_map(self):
         parent = MatchingWindow()
         self.addCleanup(self.close_window, parent)

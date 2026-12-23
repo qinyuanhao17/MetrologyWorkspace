@@ -28,6 +28,103 @@ class SpectraInfoTests(unittest.TestCase):
                             "Cur SME File Path": ["C:/old/b_20260408113211126.sme", "C:/old/a_20260408113209026.sme"]})
         return raw, (a, b)
 
+    def test_ocd_padding_in_spectra_info_and_group_test_flags(self):
+        from metrology_app.spectra_info import group_test_flags_from_csv, load_spectra_info_csv
+
+        raw, spectra = self.sources()
+        report = build_spectra_info(raw, pd.DataFrame(), spectra, checked_keys={s.key for s in spectra})
+        data = report.with_flags.iloc[::-1].rename(columns={"Test Flag": "TestFlag"}).copy()
+        data["TestFlag"] = ["-1", "+7"]
+        data["Depth"] = ["003.100", "004.200"]
+        data["Note"] = ['A,  "B"\tC', "D\nE"]
+        raw["Cur SME File Path"] = raw["Cur SME File Path"].map(lambda path: f" \t{path}\t  ")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "padded.csv"
+            for quoted in (True, False):
+                def padded(value):
+                    text = f" \t {value}\t  "
+                    if quoted or any(c in text for c in ',"\n'):
+                        return ' \t "' + text.replace('"', '""') + '"\t  '
+                    return text
+
+                records = [data.columns, *data.itertuples(index=False, name=None)]
+                path.write_text(" \t\n" + "\n \t\n".join(",".join(map(padded, row)) for row in records),
+                                encoding="utf-8-sig")
+                flags, ignored = group_test_flags_from_csv(path, raw)
+                loaded, skipped = load_spectra_info_csv(path, report)
+                self.assertEqual((ignored, skipped), (0, 0))
+                self.assertEqual(flags, {0: 7, 1: -1})
+                self.assertEqual(loaded["Test Flag"].tolist(), [7, -1])
+                self.assertEqual(loaded["Depth"].tolist(), ["004.200", "003.100"])
+                self.assertEqual(loaded["Note"].str.replace("\r\n", "\n").tolist(), ["D\nE", 'A,  "B"\tC'])
+
+    def test_selection_csv_uses_sme_until_copy_wkb_selection(self):
+        from metrology_app.selection_script import export_script
+        raw, sources = self.sources()
+        raw["X(mm)"] = ["20.00", "10.00"]
+        raw["Y(mm)"] = ["-2.00", "-1.00"]
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.set_spectra_info_source(lambda: (raw, pd.DataFrame()))
+        viewer.set_workbook_selection_source(lambda: export_script(raw, {"checked": [0, 1]}))
+
+        def coordinates():
+            dialog = viewer._data_selection_dialog()
+            self.addCleanup(dialog.deleteLater)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "selection.csv"
+                dialog.export_selection_csv(path)
+                dialog.load_selection_csv(path)
+                return pd.read_csv(path, dtype=str)[["X(mm)", "Y(mm)"]].values.tolist()
+
+        self.assertEqual(coordinates(), [["1.0", "0.0"], ["2.0", "0.0"]])
+        self.assertTrue(viewer.copy_wkb_selection())
+        raw["X(mm)"] = "changed"
+        expected = [["10.00", "-1.00"], ["20.00", "-2.00"]]
+        self.assertEqual(coordinates(), expected)
+        viewer.restore_workspace(viewer.workspace_snapshot())
+        self.assertEqual(coordinates(), expected)
+
+    def test_export_csv_by_lot_preserves_active_tab_order_and_existing_files(self):
+        raw, (a, b) = self.sources()
+        raw.loc[1, "Lot ID"] = "L/2"
+        a = replace(a, identity=replace(a.identity, lot="L/2"))
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        viewer.set_spectra_info_source(lambda: (raw, pd.DataFrame({"Depth": ["8.100", "9.200"]})))
+        viewer.apply_load_result(LoadResult((a, b), ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.info_columns_configured = True
+        info = viewer.open_spectra_info()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            existing = folder / "Spectra_Info_L1.csv"
+            existing.write_text("keep")
+            for tab in range(3):
+                info.tabs.setCurrentIndex(tab)
+                paths = info.export_csv_by_lot(folder)
+                self.assertEqual(len(paths), 2)
+                self.assertTrue(paths[1].name.startswith("Spectra_Info_L_2"))
+                single = folder / "single.csv"
+                info.export_csv(single)
+                expected = pd.read_csv(single, dtype=str, keep_default_na=False)
+                for lot, path in zip(("L1", "L/2"), paths):
+                    actual = pd.read_csv(path, dtype=str, keep_default_na=False)
+                    pd.testing.assert_frame_equal(actual, expected[expected["Lot ID"] == lot].reset_index(drop=True))
+            self.assertEqual(existing.read_text(), "keep")
+            with patch("metrology_app.spectra_info_ui.QFileDialog.getSaveFileName",
+                       return_value=(str(folder / "Report.v2.csv"), "CSV (*.csv)")):
+                info.choose_export_by_lot()
+                info.choose_export_by_lot()
+            self.assertEqual(sorted(p.name for p in folder.glob("Report*")),
+                             ["Report.v2_L1.csv", "Report.v2_L1_2.csv",
+                              "Report.v2_L_2.csv", "Report.v2_L_2_2.csv"])
+            viewer.set_spectrum_checks({a.key: False})
+            self.assertEqual(len(info.export_csv_by_lot(folder)), 1)
+
     def test_original_row_order_sme_metadata_reference_columns_and_flag_position(self):
         raw, spectra = self.sources()
         reference = pd.DataFrame({"Wafer ID": ["Other", "Other"], "Ref WaferID": ["Ref1", "Ref1"],

@@ -16,11 +16,11 @@ datas += collect_data_files("rapidocr", includes=["*.yaml", "models/PP-OCRv6_rec
 datas += copy_metadata("rapidocr", recursive=True)
 datas += copy_metadata("onnxruntime", recursive=True)
 datas += collect_data_files("onnxruntime", includes=["LICENSE", "ThirdPartyNotices.txt", "Privacy.md"])
-ffi = Path(sys.base_prefix) / "Library" / "bin" / "ffi.dll"
-binaries = [(str(ffi), ".")] if ffi.exists() else []
-sqlite_dll = Path(sys.base_prefix) / "Library" / "bin" / "sqlite3.dll"
-if sqlite_dll.exists():
-    binaries.append((str(sqlite_dll), "."))
+# Conda keeps these dependencies outside the standard Python DLL directory.
+runtime = Path(sys.base_prefix) / "Library" / "bin"
+binaries = [(str(runtime / name), ".") for name in
+            ("ffi.dll", "sqlite3.dll", "libexpat.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll")
+            if (runtime / name).is_file()]
 
 analysis = Analysis(
     [str(root / "main.py")],

@@ -174,6 +174,28 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(groups.applied_test_flags(), {key: 0})
         self.assertEqual(viewer.test_flags, {})
 
+    def test_data_selection_order_uses_applied_group_flags_before_report_flags(self):
+        viewer, sources = self.viewer()
+        first, second = (source.key for source in sources)
+
+        def order_flags():
+            selection = viewer._data_selection_dialog()
+            self.addCleanup(selection.deleteLater)
+            return selection.model.frame["Order / TestFlag"].tolist()
+
+        viewer.set_test_flags({first: 7, second: -1})
+        self.assertEqual(order_flags(), [7, -1])
+        viewer.group_options.apply_test_flags({first: 0})
+        self.assertEqual(order_flags(), [0, -1])
+        viewer.group_options.apply_test_flags({first: 1, second: 2})
+        self.assertEqual(order_flags(), [1, 2])
+        self.assertEqual(viewer.test_flags, {first: 7, second: -1})
+        viewer.edit_history.undo()
+        self.assertEqual(order_flags(), [0, -1])
+        viewer.edit_history.redo()
+        viewer.restore_workspace(viewer.workspace_snapshot())
+        self.assertEqual(order_flags(), [1, 2])
+
     def test_group_settings_follow_data_selection_without_overwriting_hidden_flags(self):
         from unittest.mock import patch
         from metrology_app.spectra_info_ui import TestFlagDialog
@@ -502,6 +524,12 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         groups = {"POR Head A": {sources[0].key}, "POR+ Head B": {sources[1].key}}
         self.assertEqual(assignments(panel), marks)
         controls.apply_button.click()
+        selection = viewer._data_selection_dialog()
+        self.addCleanup(selection.deleteLater)
+        order = selection.model.frame
+        self.assertEqual(order["Order / Head"].tolist(), ["Head A", "Head B"])
+        self.assertEqual(order["Order / Mark"].tolist(), ["POR", "POR+"])
+        self.assertEqual(order["Order / Group"].tolist(), ["POR Head A", "POR+ Head B"])
         self.assertEqual(assignments(panel), groups)
         self.assertEqual(assignments(floating.panel), groups)
         self.assertEqual(len({group.color.name() for group in panel.groups}), 2)

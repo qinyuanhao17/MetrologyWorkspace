@@ -9,10 +9,11 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QTimer, Qt, pyqtSignal
 from PyQt6.QtCore import QRectF
-from PyQt6.QtGui import QAction, QColor, QKeySequence, QPalette, QPainter, QPainterPath, QTransform, QUndoCommand, QUndoStack
+from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette, QPainter, QPainterPath, QTransform, QUndoCommand, QUndoStack
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -35,7 +36,8 @@ from .appearance import SELECTION_HIGHLIGHT_COLOR
 from .spectra_plots import HIGHLIGHT_COLOR, SpectrumViewMenu, test_flag_color
 from .widgets import ScrollSafeComboBox, selection_history_button
 
-TILE_WIDTH, TILE_HEIGHT = 420, 496
+DEFAULT_PLOT_SIZE = 400
+TILE_WIDTH, TILE_HEIGHT = DEFAULT_PLOT_SIZE + 20, DEFAULT_PLOT_SIZE + 96
 GRID_MARGIN, GRID_SPACING = 12, 12
 POINT_LABELS = ("Die", "Field XY", "Absolute XY (mm)")
 
@@ -80,15 +82,16 @@ class _PointSelectionViewBox(pg.ViewBox):
 class _DieLabel(pg.TextItem):
     """Keep point labels at a fixed screen-space distance from the marker."""
 
-    def set_choices(self, choices, mode):
+    def set_choices(self, choices, mode, font_size):
         self.choices = choices
         self.die_font = self.textItem.font()
-        self.set_mode(mode)
+        self.set_mode(mode, font_size)
 
-    def set_mode(self, mode):
-        font = self.die_font
-        if mode:
-            font = self.textItem.font()
+    def set_mode(self, mode, font_size):
+        font = QFont(self.die_font)
+        if font_size:
+            font.setPointSize(font_size)
+        elif mode:
             if self.die_font.pointSizeF() > 0:
                 font.setPointSizeF(self.die_font.pointSizeF() * .8)
             else:
@@ -142,7 +145,7 @@ class WaferPointPlot(QWidget):
         view.rectangleSelected.connect(self._rectangle_selected)
         self.plot = pg.PlotWidget(viewBox=view)
         self.plot.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self.plot.setFixedSize(400, 400)
+        self.plot.setFixedSize(DEFAULT_PLOT_SIZE, DEFAULT_PLOT_SIZE)
         self.plot.setToolTip("Left-drag to select points. Shift-drag or Ctrl-drag adds points. "
                             "Click blank space to clear selection.")
         self.plot.scene().sigMouseClicked.connect(self._scene_clicked)
@@ -228,6 +231,8 @@ class WaferPointPlot(QWidget):
         self._test_flags = {}
         self.labels: list[pg.TextItem] = []
         self._label_mode = 0
+        self._label_font_size = None
+        self._show_all_labels = False
         self._label_records = []
         self.wafer_diameter = 300
         self._selected_keys: set[str] = set()
@@ -252,10 +257,18 @@ class WaferPointPlot(QWidget):
         self.plot.setTitle(None)
         self.outline.setPen(pg.mkPen(self._foreground, width=1.5))
 
+    def set_display_sizes(self, size, font_size, show_all):
+        extra = size - DEFAULT_PLOT_SIZE
+        self.setFixedSize(TILE_WIDTH + extra, TILE_HEIGHT + extra)
+        self.plot.setFixedSize(size, size)
+        self._label_font_size = font_size
+        self._show_all_labels = show_all
+        self.set_label_mode(self._label_mode)
+
     def set_label_mode(self, mode):
         self._label_mode = mode
         for label in self.labels:
-            label.set_mode(mode)
+            label.set_mode(mode, self._label_font_size)
         self._avoid_label_collisions(self._selected_keys)
 
     def set_data(self, spectra, selected_keys, *, scale_spectra=None, checked_keys=None):
@@ -301,7 +314,7 @@ class WaferPointPlot(QWidget):
             absolute = f"({x:.1f}, {y:.1f})".replace("-0.0", "0.0")
             choices = (", ".join(dict.fromkeys(dies)) or "?", "\n".join(fields), absolute)
             text = _DieLabel(color=self._foreground, anchor=(0.5, 0.0))
-            text.set_choices(choices, self._label_mode)
+            text.set_choices(choices, self._label_mode, self._label_font_size)
             text.textItem.document().setDocumentMargin(0)
             text.updateTextPos()
             text.setPos(x, y)
@@ -507,6 +520,9 @@ class WaferPointPlot(QWidget):
                 anchor_x = max(0, min(1, (point.x() - left) / size.width()))
                 label.setAnchor((anchor_x,
                                  1 + 11 / size.height() if above else -7 / size.height()))
+            if self._show_all_labels:
+                label.setVisible(True)
+                continue
             rect = label.sceneBoundingRect().adjusted(-2, -2, 2, 2)
             overlap = any(rect.intersects(other) for other in placed)
             label.setVisible(selected or not overlap)
@@ -597,13 +613,13 @@ class SpectraMapWindow(QMainWindow):
         self.point_label_combo.currentIndexChanged.connect(self._set_point_labels)
         controls.addWidget(QLabel("Labels"))
         controls.addWidget(self.point_label_combo)
+        label_controls = controls
         self.wafers_button = QPushButton("Wafers")
         self.wafers_button.setEnabled(False)
         self.wafers_button.setVisible(not self._read_only)
         menu = QMenu(self.wafers_button)
         menu.aboutToShow.connect(self._populate_wafer_menu)
         self.wafers_button.setMenu(menu)
-        controls.addWidget(self.wafers_button)
         layout.addLayout(controls)
         controls = QHBoxLayout()
         for name, shortcut, create in (
@@ -639,6 +655,28 @@ class SpectraMapWindow(QMainWindow):
         controls.addStretch(1)
         layout.addLayout(controls)
         controls = QHBoxLayout()
+        self.label_font_spin = QSpinBox()
+        self.label_font_spin.setRange(4, 24)
+        self.label_font_spin.setSpecialValueText("Auto")
+        self.label_font_spin.setSuffix(" pt")
+        self.plot_size_spin = QSpinBox()
+        self.plot_size_spin.setRange(300, 1600)
+        self.plot_size_spin.setSingleStep(50)
+        self.plot_size_spin.setValue(DEFAULT_PLOT_SIZE)
+        self.plot_size_spin.setSuffix(" px")
+        for caption, spin, bar in (("Label font", self.label_font_spin, label_controls),
+                                   ("Plot size", self.plot_size_spin, controls)):
+            spin.setAccessibleName(caption)
+            spin.setFixedSize(102, 32)
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self._update_display_sizes)
+            bar.addWidget(QLabel(caption))
+            bar.addWidget(spin)
+        label_controls.addWidget(self.wafers_button)
+        self.show_all_labels = QCheckBox("Show all labels")
+        self.show_all_labels.setToolTip("Show overlapping labels. Increase plot size or reduce label font to separate them.")
+        self.show_all_labels.toggled.connect(self._update_display_sizes)
+        controls.addWidget(self.show_all_labels)
         controls.addStretch(1)
         controls.addWidget(QLabel("Wafers / page", objectName="muted"))
         self.page_size_spin = QSpinBox()
@@ -703,20 +741,33 @@ class SpectraMapWindow(QMainWindow):
         super().showEvent(event)
         style_titlebar(self, get_settings()["theme"])
 
+    def _apply_display_sizes(self, plot):
+        font = self.label_font_spin.value()
+        plot.set_display_sizes(self.plot_size_spin.value(),
+                               None if font == self.label_font_spin.minimum() else font,
+                               self.show_all_labels.isChecked())
+
+    def _update_display_sizes(self):
+        for plot in self.wafer_plots.values():
+            self._apply_display_sizes(plot)
+        self._reflow_grid()
+
     def _reflow_grid(self):
+        extra = self.plot_size_spin.value() - DEFAULT_PLOT_SIZE
+        width, height = TILE_WIDTH + extra, TILE_HEIGHT + extra
         count = min(self.page_size, max(0, self.wafer_count - self.page_index * self.page_size))
         columns = min(3, max(1, count))
         rows = max(1, math.ceil(count / columns))
         # QGridLayout retains old row/column indices after a page is cleared.
         for column in range(max(self.grid.columnCount(), columns)):
             self.grid.setColumnStretch(column, 0)
-            self.grid.setColumnMinimumWidth(column, TILE_WIDTH if column < columns else 0)
+            self.grid.setColumnMinimumWidth(column, width if column < columns else 0)
         for row in range(max(self.grid.rowCount(), rows)):
             self.grid.setRowStretch(row, 0)
-            self.grid.setRowMinimumHeight(row, TILE_HEIGHT if row < rows else 0)
+            self.grid.setRowMinimumHeight(row, height if row < rows else 0)
         self.grid.parentWidget().setFixedSize(
-            2 * GRID_MARGIN + columns * TILE_WIDTH + (columns - 1) * GRID_SPACING,
-            2 * GRID_MARGIN + rows * TILE_HEIGHT + (rows - 1) * GRID_SPACING,
+            2 * GRID_MARGIN + columns * width + (columns - 1) * GRID_SPACING,
+            2 * GRID_MARGIN + rows * height + (rows - 1) * GRID_SPACING,
         )
         if columns != self._columns:
             self._columns = columns
@@ -1276,6 +1327,7 @@ class SpectraMapWindow(QMainWindow):
             wafer = self._pending_page_wafers.pop(0)
             title = " · ".join(part for part in wafer if part)
             plot = self._create_wafer_plot(title, wafer)
+            self._apply_display_sizes(plot)
             plot.set_label_mode(self.point_label_combo.currentIndex())
             plot.apply_theme(self.palette())
             plot.plot.installEventFilter(self)

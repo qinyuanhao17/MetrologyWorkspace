@@ -8,6 +8,28 @@ APP = QApplication.instance() or QApplication([])
 
 
 class SheetBulkLoadTests(unittest.TestCase):
+    def test_linked_bias_blanks_keep_sparse_coordinates_and_survive_undo(self):
+        frame = pd.DataFrame({"ID": ["001", "002", "003"], "CD Bias": ["0", "", "1.2300"]})
+        frame.attrs["workbook_bias_columns"] = ("CD Bias",)
+        model = SheetModel()
+        self.addCleanup(model.deleteLater)
+        model.load(frame)
+        expected, _, _ = SheetModel.state_from_matrix([list(frame.columns), *frame.values.tolist()])
+        self.assertIsNotNone(model.literal_version)
+        self.assertEqual(len(model.cells), len(expected))
+        self.assertEqual(dict(model.cells), expected)
+        self.assertNotIn((2, 1), model.cells)
+        self.assertEqual(model.snapshot()[0], expected)
+        model.edit({(2, 1): "0.000"})
+        self.assertEqual(model.cells[2, 1], "0.000")
+        model.undo.undo()
+        self.assertNotIn((2, 1), model.cells)
+        pd.testing.assert_frame_equal(model.document_frame(), frame)
+        frame.iloc[-1] = ["", ""]
+        model.load(frame)
+        self.assertEqual(model.cells[3, 0], "")
+        pd.testing.assert_frame_equal(model.document_frame(), frame)
+
     def test_dense_load_retains_general_metadata_fallback_and_owned_values(self):
         frame = pd.DataFrame({'ID':['001','002'],'Value':['1.23000000000000001','-0']})
         metadata = {}

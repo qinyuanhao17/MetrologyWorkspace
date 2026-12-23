@@ -1,7 +1,7 @@
-"""Cell-coordinate compatibility for immutable dense source versions.
+"""Cell-coordinate compatibility for immutable rectangular source versions.
 
 Unknown mutations materialize ordinary owned cells and invalidate cached reads.
-Sparse tables and general structural edits keep the original dictionary path.
+Tables without a proven extent retain the original dictionary path.
 """
 from collections.abc import MutableMapping
 
@@ -54,29 +54,34 @@ class TrackedCells(dict):
 
 
 class VersionCells(MutableMapping):
-    """Dense immutable reads; the first direct write drops version ownership."""
+    """Immutable reads; the first direct write drops version ownership."""
 
     def __init__(self, version, *, changed):
+        self._size = (version.row_count + 1) * len(version.headers)
         if not version.dense:
-            raise ValueError('Only populated rectangular versions use this cell view')
+            if not version.headers or not all(version.headers) or not all(version.columns[0]):
+                raise ValueError('A complete header and first column must establish the extent')
+            self._size -= sum(column.count('') for column in version.columns)
         self.version = version
         self._changed = changed
         self._cells = None
 
     def __len__(self):
-        return (len(self._cells) if self._cells is not None else
-                (self.version.row_count + 1) * len(self.version.headers))
+        return len(self._cells) if self._cells is not None else self._size
 
     def __iter__(self):
         return (iter(self._cells) if self._cells is not None else
-                (key for key, _ in self.version.cell_items()))
+                (key for key, value in self.version.cell_items() if value))
 
     def __getitem__(self, key):
         if self._cells is not None:
             return self._cells[key]
         try:
             row, column = key
-            return self.version.cell(row, column)
+            value = self.version.cell(row, column)
+            if not value:
+                raise KeyError(key)
+            return value
         except (TypeError, ValueError):
             raise KeyError(key) from None
 
