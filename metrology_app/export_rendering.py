@@ -158,5 +158,7 @@ def embed_parameter(sheet, anchor, title, images, parameter, data, card, stage, 
         _embed_figure(sheet, parameter_figure(parameter, data, card, stage, scope, **kwargs), anchor, title, images)
     else:
         pictures.add(sheet, anchor, title, images, 'parameter',
-                     (parameter, data[[name for name in ('Raw', 'Reference', 'Die Seq') if name in data]], card, stage, scope),
+                     (parameter, data[[name for name in (
+                         'Raw', 'Reference', 'Die Seq', 'TEM Mean', 'Excluded',
+                         'PosError', 'NegError', 'Show errors', 'Mark2 Offset') if name in data]], card, stage, scope),
                      kwargs, len(data), position_cm)

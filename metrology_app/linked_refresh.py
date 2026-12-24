@@ -85,7 +85,7 @@ def prepare_linked_sources(request, cancelled):
         if kind == "correlation":
             frame = request["raw"]
         elif kind == "map" and book is not None:
-            if book.match_type == "TEM":
+            if book.match_type == "TEM" and book.workbook_type == "type1":
                 source = book.final_match_raw if stage == "final" and book.final_match_raw is not None else book.raw
                 frame = book.participating_frame(source, paired_source=True, apply_selection=False)
             else:

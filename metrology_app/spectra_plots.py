@@ -74,7 +74,7 @@ class WaferChannelKey:
     def legend_label(self):
         identity = self.sme_name or " · ".join(part for part in (self.wafer, self.lot, self.pad) if part)
         if self.category:
-            category = {"folder": "Folder", "testflag": "TestFlag", "group": "Group"}.get(self.category, self.category)
+            category = {"mark2": "Mark2", "folder": "Folder", "testflag": "TestFlag", "group": "Group"}.get(self.category, self.category)
             identity = f"{category}: {self.category_value}"
         return f"{identity} · {self.channel.legend_label}"
 
@@ -335,6 +335,16 @@ class ResizablePlotSplitter(QSplitter):
 
 class SpectrumViewMenu(QMenu):
     """Keep checkable view choices open for successive changes."""
+
+    def mousePressEvent(self, event):
+        action = self.actionAt(event.pos())
+        if (event.button() == Qt.MouseButton.LeftButton and action is not None
+                and action.isEnabled() and action.isCheckable()):
+            # Qt 6.8 may dismiss the popup on press, before our release handler.
+            self.setActiveAction(action)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         action = self.actionAt(event.pos())
@@ -650,7 +660,7 @@ class SpectrumPlotPanel(QWidget):
     @property
     def display_title(self):
         suffix = {"original": "", "residual": " · Residual",
-                  "average": " · Wafer Average", "3sigma": " · 3σ"}[self._analysis_mode]
+                  "mark2_average": " · Mark2 Average", "average": " · Wafer Average", "3sigma": " · 3σ"}[self._analysis_mode]
         return self.title + suffix
 
     def set_analysis_mode(self, mode):

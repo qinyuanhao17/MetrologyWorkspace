@@ -250,7 +250,7 @@ class SheetPreview(QGraphicsView):
 class ExportSheetDialog(QDialog):
     def __init__(self, names, parent=None, *, charts=None, bias_percent=None,
                  pending_sheets=(), load_sheet=None, may_have_pictures=False,
-                 title=None, prompt=None, show_excel_axis_option=False):
+                 title=None, prompt=None, show_excel_axis_option=False, tem_excel=False, fullmap_sheets=()):
         super().__init__(parent)
         has_preview = bool(charts or pending_sheets)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint)
@@ -273,15 +273,27 @@ class ExportSheetDialog(QDialog):
                 'Let Excel set value-axis bounds and tick intervals, and use Text for tick labels. '
                 'The preview uses the original axes.')
             layout.addWidget(self.excel_axis_option, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.tem_options = {}
+        self.fullmap_sheets = set(fullmap_sheets)
+        if getattr(getattr(parent, "tem", None), "active", False) and self.fullmap_sheets:
+            for k, label in (("fullmap_radius", "FullMap · Radius"), ("fullmap_trend", "FullMap · Trend")):
+                self.tem_options[k] = QCheckBox(label)
+                layout.addWidget(self.tem_options[k])
+                self.tem_options[k].toggled.connect(self._refresh_fullmap)
         body = QHBoxLayout()
         layout.addLayout(body, 1)
         sheet_panel = QVBoxLayout()
         body.addLayout(sheet_panel, 1)
         self.sheets = QListWidget()
+        if tem_excel:
+            checked = self.fullmap_sheets | {"TEM Measurement", "TEM Summary",
+                                            "Match Original (W Card)", "TEM Radius (W Card)"}
+        else:
+            checked = set(names) - {"TEM Measurement", "TEM Summary", "TEM Plot"}
         for name in names:
             item = QListWidgetItem(name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked)
+            item.setCheckState(Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked)
             self.sheets.addItem(item)
         sheet_panel.addWidget(self.sheets)
         tools = QHBoxLayout()
@@ -351,6 +363,12 @@ class ExportSheetDialog(QDialog):
     def queue_preview(self):
         self.preview_timer.start()
 
+    def _refresh_fullmap(self):
+        self.parent().tem_export_options = {k: v.isChecked() for k, v in self.tem_options.items()}
+        if self.load_sheet is not None and hasattr(self, "preview_timer"):
+            self.pending_sheets.update(self.fullmap_sheets)
+            self.queue_preview()
+
     def _refresh_match_preview(self):
         item = self.sheets.currentItem()
         if item is not None and any(chart.bias_percent for chart in self.charts_by_sheet.get(item.text(), ())):
@@ -399,6 +417,8 @@ def choose_export_sheets(parent, names, **preview):
     dialog = ExportSheetDialog(names, parent, **preview)
     try:
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            if dialog.tem_options:
+                parent.tem_export_options = {k: v.isChecked() for k, v in dialog.tem_options.items()}
             dpi = dialog.image_dpi.currentData() if hasattr(dialog, 'image_dpi') else None
             return (dialog.selected_sheets(), dialog.trend_width(), dialog.include_bias_percent(), dpi,
                     dialog.use_excel_auto_axes())

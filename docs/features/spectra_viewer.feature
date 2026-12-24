@@ -20,6 +20,13 @@ Feature: Review spectral measurements by wafer
       When the engineer closes and reopens the PAD
       Then the same spectrum rows appear without duplicates
 
+    # Automated by SMECompatibilityTests.test_se34_accepts_one_zero_word_before_each_wavelength_array
+    Scenario: Load SE3.4 spectra with an extra zero word before wavelength data
+      Given an SE3.4 file contains one extra zero word before each wavelength array
+      When the engineer loads the file in Spectra Viewer
+      Then the channel samples follow their recorded wavelengths
+      And malformed channels still fail validation
+
   Rule: Internal SME names preserve business metadata
 
     Scenario: Reclassify spectra without changing their participation

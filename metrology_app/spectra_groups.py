@@ -8,6 +8,7 @@ import pandas as pd
 from .match_groups import GroupPlan, applied_state, group_state, normalized, row_ids
 from .selection_script import canonical_die
 from .sme_spectra import file_metadata_dataframe
+from . import spectra_mark2
 
 
 def _identity(source):
@@ -136,7 +137,48 @@ class SpectraGroupOptions:
         self.settings_action = menu.addAction('Group settings…')
         self.settings_action.triggered.connect(self.open_settings)
 
+        menu.addSeparator()
+        self.import_mark2 = menu.addAction("Import Mark2…", lambda: spectra_mark2.import_labels(self))
+        self.export_mark2 = menu.addAction("Export Mark2 Excel…", lambda: spectra_mark2.export_labels(self))
+        self.export_mark2.setToolTip("Export all loaded spectra and label columns, or a blank Mark2 template.")
+        self.fields_action = menu.addAction("Mark2 settings…", lambda: spectra_mark2.configure(self))
+        self.filter_action = menu.addAction("Filter by Mark2…", self.filter_mark2)
+        self.set_mark2(None)
+        self.refresh_enabled()
+
+    def mark2_caption(self, source):
+        return spectra_mark2.caption(self.mark2, source.key)
+
+    def filter_mark2(self):
+        from PyQt6.QtWidgets import QInputDialog
+        labels = {s.key: self.mark2_caption(s) for s in self.owner.catalog.spectra}
+        choice, ok = QInputDialog.getItem(self.owner, "Filter by Mark2",
+            "Check only this label (replaces current checks)", sorted(set(labels.values())), 0, False)
+        if ok:
+            before = {key: key in self.owner._checked_keys for key in labels}
+            after = {key: value == choice for key, value in labels.items()}
+            self.owner.record_edit("Filter by Mark2", lambda: self.owner.set_spectrum_checks(before),
+                                   lambda: self.owner.set_spectrum_checks(after))
+
+    def set_mark2(self, labels):
+        self.mark2 = spectra_mark2.validate(labels)
+        enabled = bool(self.mark2["columns"])
+        self.fields_action.setEnabled(enabled)
+        self.filter_action.setEnabled(enabled)
+        for combo in (self.owner.group_by_combo, self.owner.color_by_combo):
+            index = combo.findData("mark2")
+            if enabled and index < 0:
+                combo.addItem("Mark2", "mark2")
+            elif not enabled and index >= 0:
+                if combo.currentData() == "mark2":
+                    combo.setCurrentIndex(0)
+                combo.removeItem(index)
+        self.owner.analysis_actions["mark2_average"].setEnabled(enabled)
+        if not enabled and self.owner.analysis_mode == "mark2_average":
+            self.owner.set_analysis_mode("original")
+
     def reset(self):
+        self.set_mark2(None)
         self.saved, self._cache = empty_groups(), None
         from PyQt6.QtCore import QSignalBlocker
         with QSignalBlocker(self.enabled_action):
@@ -156,17 +198,26 @@ class SpectraGroupOptions:
             self._load_details()
         self.owner.refresh_group_labels()
 
-    def commit(self, saved, title, flags=None):
+    def commit(self, saved, title, flags=None, *, mark2=None):
         saved = validate_groups(saved)
         before = self.snapshot()
         previous_flags = dict(self.owner.test_flags)
         next_flags = previous_flags if flags is None else {k:int(v) for k,v in flags.items() if int(v)}
-        def apply(settings, values):
+        previous = self.mark2
+        updated = previous if mark2 is None else spectra_mark2.validate(mark2)
+        def apply(settings, values, labels):
+            changed = self.mark2 != labels
+            if changed:
+                self.set_mark2(labels)
             self.owner.test_flags = dict(values)
             self.owner.test_flag_values = list(dict.fromkeys((*self.owner.test_flag_values,*values.values())))
             self.restore(settings)
-        if before != saved or previous_flags != next_flags:
-            self.owner.record_edit(title, lambda:apply(before,previous_flags), lambda:apply(saved,next_flags))
+            if changed:
+                self.owner._grouping_changed()
+                self.owner._refresh_plots()
+        if before != saved or previous_flags != next_flags or previous != updated:
+            self.owner.record_edit(title, lambda: apply(before, previous_flags, previous),
+                                   lambda: apply(saved, next_flags, updated))
 
     def flags_changed(self):
         self._cache = None
@@ -188,20 +239,37 @@ class SpectraGroupOptions:
         loaded = bool(self.owner.catalog.spectra)
         self.copy_action.setEnabled(self.source is not None and loaded)
         self.settings_action.setEnabled(loaded)
+        self.import_mark2.setEnabled(loaded)
+        self.export_mark2.setEnabled(loaded)
+        self.filter_action.setEnabled(loaded and bool(self.mark2["columns"]))
 
     def copy_from_workbook(self):
         from PyQt6.QtWidgets import QMessageBox
         if self.source is None:
             return False
         try:
-            saved, report = copied_groups(*self.source(), self.owner.catalog.spectra)
+            raw, flags_frame, state = self.source()
+            spectra = self.owner.workbook_spectra()
+            labels = None
+            if state.get("mark2_enabled"):
+                labels = spectra_mark2.project(state["mark2"], spectra)
+            saved, report = copied_groups(raw, flags_frame, state, spectra)
+            for source in self.owner.catalog.spectra:
+                if source.key in saved["records"]:
+                    saved["records"][source.key]["identity"] = _identity(source)
+            saved["definition"].pop("mark2", None)
+            saved["definition"]["mark2_enabled"] = False
             flags = dict(self.owner.test_flags)
             flags.update({key:int(record['flag'] or 0) for key,record in saved['records'].items()})
-            self.commit(saved,'Copy WKB Groups',flags)
+            self.commit(saved,'Copy WKB Groups',flags, mark2=labels)
         except ValueError as error:
             QMessageBox.warning(self.owner,'Cannot copy WKB Groups',str(error))
             return False
-        self.owner.status.setText(f"Copied WKB Groups to {report['matched']} spectra; {report['unmatched']} unmatched spectra remain unassigned.")
+        message = (f"Copied WKB Groups to {report['matched']} spectra; "
+                   f"{report['unmatched']} unmatched spectra remain unassigned.")
+        if labels:
+            message += f" Mark2: {len(labels['records'])} matched."
+        self.owner.status.setText(message)
         return True
 
     def labels(self):

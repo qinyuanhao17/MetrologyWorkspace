@@ -1,11 +1,12 @@
 # Metrology Workspace
 
-文档更新于 **2026-12-08**。当前本地使用版为 **`v5.7.0.zx.1208`**。
+文档更新于 **2026-12-24**。当前本地使用版为 **`v5.7.0.zx.1224`**。Windows x64 安装包为 [MetrologyWorkspace v5.7.0.zx.1224.exe](../release/MetrologyWorkspace%20v5.7.0.zx.1224.exe)。
 
 Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Reference Summarizer**。分析工作区可单独打开，也可随 Match 工作簿保存。Reference Summarizer 支持独立的 `.ref` 工作区。当前源码的版本标记见 [VERSION](VERSION)，已有 Windows 安装包和便携 ZIP 的功能范围见对应的[发布说明](docs/releases/v5.1.0.md)。
 
 ## 当前源码更新概览
 
+- **Type2 TEM Match**。在工作簿内整理 TEM 量测、按参数设置误差条和排除拟合点，用 TEM Radius 对照全片 OCD 与 TEM 点位。Excel 默认选择量测明细、统计、补偿后的 Match 和 TEM Radius，以及已有的 Wafer Map。详见 [Type2 操作说明](help/pages/match_type2.md)。
 - **Excel 自动坐标轴**。在 **Export Excel** 的预览中勾选 **Use Excel automatic axis scaling**，Excel 会自动计算可见数值轴的最小值、最大值、主单位和次单位，并将刻度标签的数字格式设为 **Text**（`@`）。该选项默认关闭，工作表数据仍保留原有数据类型。启用后，Bias 的正负范围可能不再对称。Wafer／Die 标签使用的隐藏定位轴保留固定范围。**Export Matplotlib** 生成的图片沿用程序绘制时的坐标轴。
 - **Type2 统计页**。原 **Single wafer matrix** 在 Type2 中显示为 **Statistical Chart**。Type2 界面隐藏 **Wafer Mean / Sigma**，原生 Excel 和 Matplotlib 报表也省略 **Wafer Mean Sigma** 工作表。原生 Excel 仍可导出 **Mean&STD**，Type1 保留 **Wafer Mean / Sigma**。
 - **旧工作簿与 Windows 导出**。修复旧工作簿在导出时因独立保存的 FullMap 或 Dynamic 表缺少 Raw Data 映射字段而失败的问题。大型 `.xlsx` 由程序在目标目录完成最终写入并继承该目录的权限。用下文的 Windows 启动器，在普通权限下验证了桌面 Excel 导出和文档根目录的 Matplotlib 导出。
@@ -160,6 +161,8 @@ Wafer Alignment 支持载入汇总结果、配对晶圆与坐标，并把链接�
 
 ## Spectra Viewer
 
+**Mark2 与统计光谱**。通过 **Groups → Copy WKB Groups** 同步已启用的 Mark2，或通过 **Groups → Import Mark2…** 导入 Excel 标签。按标签浏览、筛选、着色或绘制平均谱。**File → Export Statistical Spectra…** 按原始 Wafer、Lot、PAD 和 Tool SN 导出 Mean 及 3Sigma 文件，支持 SE3.5 和 SE3.3。详见[光谱操作说明](help/pages/spectra_viewer.md)。
+
 **新命名与 Poi 光谱：** 支持已验证的新版本光谱身份命名，提取 Wafer、Lot、Tool、PAD 及量测位点。Die 光谱表示图形片上的 Die，Poi 光谱表示位置测量；Poi 的编号以 **Poi1、Poi2…** 显示在 Die 列，不虚构 FIELD X/Y。只要载入的光谱中存在 Poi，树表就显示 **X (mm)／Y (mm)** 两列；坐标取自可用的源信息，缺失时留空。
 
 **统一坐标范围：** 顶部提供 **X (nm)** 和 **Y** 的 Min／Max 输入框，共用一个 **Apply**。可以只填完整的一组范围，另一组留空时保持原范围；输入需为有限数值且 Min 小于 Max。点击 Apply 后作用于全部光谱面板及已打开的放大窗口，包含 Psi／Delta 的相应纵轴。窗口较宽时控件与顶部按钮同行，空间不足时收纳到 **Axes…** 弹出区，避免额外占用绘图区高度。
@@ -176,7 +179,7 @@ Match Workbook 顶部提供 **Open Spectra Viewer** 子窗口入口，可在菜�
 
 Spectra Viewer 也支持独立的 **`.spec`** 文件：File → **Save Spectra / Save Spectra As…** 按当前 Spec Save Type 保存光谱或路径及设置，**Open Spectra File…** 重新打开；主界面的 Open Workspace 和拖入文件也能识别 `.spec`。Match WKB 子窗口中，**Ctrl+S / Ctrl+Shift+S 始终保存或另存所属 Match WKB**，`.spec` 通过菜单单独保存；独立 Spectra Viewer 中，这两个快捷键保存或另存 `.spec`。保存 `.spec` 不会同时保存父 WKB。
 
-WKB 子窗口的 **Spectra Info** 按 Raw Data 的 Original row order 输出当前勾选光谱，有带/不带 Test Flag 两个 tab。按 Wafer ID、Lot、PAD、Die 和 FIELD X/Y 匹配，Time 来自 SME，Type 为 Accuracy，Reference 列沿用原列名和顺序；隐藏记录不参与复制或 CSV 导出。编辑工作簿的 Raw 或 Ref，或切换 Preview/Final 时，已打开的表会自动刷新。**Options** 中的文件名时间戳校验默认开启，与 SME 内时间不符或来源不匹配会提示并阻止导出。**Data → Set Test Flag** 支持按身份字段分组、搜索、添加整数旗标和批量分配，0 为 Fallback。Die Map 也可给选中点设置旗标：1 绿色、−1 红色，0 不显示；点的蓝/灰色仍只表示勾选状态。Test Flag 与 Marks 下拉框都避免滚轮误改。
+WKB 子窗口的 **Spectra Info** 按 Raw Data 的 Original row order 输出当前勾选光谱，提供 Spectra Info、With Test Flag 和 XY 三个页签。按 Wafer ID、Lot、PAD、Die 和 FIELD X/Y 匹配，Time 来自 SME，Type 为 Accuracy，Reference 列沿用原列名和顺序；隐藏记录不参与复制或 CSV 导出。编辑工作簿的 Raw 或 Ref，或切换 Preview/Final 时，已打开的表会自动刷新。**Options** 中的文件名时间戳校验默认开启，与 SME 内时间不符或来源不匹配会提示并阻止导出。**Data → Set Test Flag** 支持按身份字段分组、搜索、添加整数旗标和批量分配，0 为 Fallback。Die Map 也可给选中点设置旗标：1 绿色、−1 红色，0 不显示；点的蓝/灰色仍只表示勾选状态。Test Flag 与 Marks 下拉框都避免滚轮误改。
 
 顶部 **Color By** 可选 **Wafer** 或 **SME Name**。Wafer 按 Wafer ID、Lot、PAD 的完整组合区分颜色；SME Name 按具体光谱文件区分颜色，重复文件名仍按源路径区分。两种方式都为不同 Channel 分配不同颜色，各图、图例与悬浮图保持一致。勾选、分类、缩放及切回已有模式时保留已分配颜色；双击图例只切换对应着色组的显示。优先使用 Tableau Category10，较多组合扩展色相、饱和度和亮度，避免循环复用相同 RGB。3σ 每条曲线汇总多个文件，因此仍按 Wafer/通道着色；此时 Color By 显示 Wafer 并禁用，离开 3σ 后恢复原选择。物理 Channel 数量统计不受着色分组影响。
 
@@ -210,7 +213,15 @@ Mueller 横轴只显示自动生成的等间隔主刻度文字，保留次网格
 
 ## Match Workbook
 
-新建 Workbook 的设置页提供 **Workbook Type：Type1 / Type2**，默认 Type1。Type1 保留原有 KLA / NOVA / TEM 设置和按行位置配对；Type2 使用下面的组合 ID 匹配，不再选择仪器 Match Type，图表统一标为 Reference。类型在创建后固定，显示在 Workbook 窗口标题中，并随正式保存、另存为及恢复草稿保留；Preview/Final 共用该类型。缺少 `workbook_type` 字段的旧 `.wkb` / `.mwkb` 默认按 Type1 读取，打开时不改写原文件，下次保存时补入字段。
+新建 Workbook 默认选择 **Type1**，保留 KLA / NOVA / TEM 设置和按行位置配对。选择 **Type2** 后，Match Type 提供 **Baseline**（默认）和 **TEM**。旧 Type2 工作簿按 Baseline 打开。类型在创建后固定，Preview 和 Final 共用，随工作簿和恢复草稿保存。缺少 `workbook_type` 字段的旧 `.wkb` / `.mwkb` 默认按 Type1 读取，打开时不改写原文件。
+
+### Type2 TEM Match
+
+1. 在 **Organize TEM** 新建量测或打开 `.tem.json`，检查统计结果后点击 **Copy to WKB**。也可直接粘贴 TEM Data。工作簿分别保存原始读数和 TEM Data，保存不会自动覆盖统计表。重新复制时可确认覆盖，复制后可在表内撤销。
+2. 在 Preview 和 Final 中分别录入 Raw Data。TEM 点少于 OCD 点时，按 Wafer ID 和点位组合匹配。只有有效配对参与拟合，完整 Raw Data 保留给全片分析。
+3. 在 **Parameter mapping** 的 Raw Data column 右侧，从 TEM Data 中选择 **PosError** 和 **NegError**。任一侧都可选 None。表格下方的 **Show TEM Error Bars** 控制 Trend 误差条。右键选择 **Exclude from Fitting** 仅排除所选参数，使用 **Include in Fitting** 恢复。
+4. 在 **TEM Radius → Coordinate Settings** 选择毫米坐标列或按 Raw Data 顺序粘贴坐标。手动坐标行数不一致时暂停绘图和该页导出，保留已输入的坐标。可在 Plot Settings 独立配置误差条和 Wafer 配色。
+5. **Export Excel** 仅默认勾选可用的 TEM Measurement、TEM Summary、Match Original (W Card)、TEM Radius (W Card) 和各阶段已有的 FullMap。其他工作表可手动勾选。没有 Final 数据时，如需导出 Preview，请手动选择对应的 WO Card 工作表。
 
 ### Type2：组合 ID 与按行匹配
 
@@ -234,7 +245,7 @@ ID 内部按字段元组比较，避免字符串拼接冲突。身份文本保�
 
 仅 Type2 的菜单栏提供 **Wafer ID mapping → Import wafer ID mapping… / Reset wafer ID mapping**。先粘贴 Raw Data，再导入 Excel：第 1 行为表头，前八列复制原始 Raw Data 的身份列（包括原 Wafer ID、Lot ID），第九列留空，第十列表头为 **Wafer ID**，填写新的 Wafer ID。后面的空白格式列可保留。按完整八列身份关联，映射表顺序可不同；不修改 Lot ID 或其他元数据。
 
-导入后自动重新匹配并刷新统计和绘图。Reference 的匹配条件读取新 Wafer ID；Single-Wafer metrics、关联 Correlation / Wafer Map、Spectra Info、Selection Script 与 Excel 的分析内容也使用新 ID。原始 Raw Data 网格及 Excel 中附带的原始 Raw 数据保留旧 ID，Reference 原表不变；Mark2 标签及原有数据参与选择仍按原始记录关联。
+导入后自动重新匹配并刷新统计和绘图。Reference 的匹配条件读取新 Wafer ID；Single-Wafer metrics、关联 Correlation / Wafer Map、工作簿 Selection Script 与 Excel 的分析内容也使用新 ID。Spectra Info 使用原始 Raw ID 关联光谱并导出，Reference 通过映射后的 ID 对齐，可额外显示 New Wafer ID。光谱窗口的 Copy WKB Selection 和 Copy WKB Groups 按源记录关联。原始 Raw Data 网格及 Excel 中附带的原始 Raw 数据保留旧 ID，Reference 原表不变；Mark2 标签及原有数据参与选择仍按原始记录关联。
 
 上述八列身份格式的 Excel 映射必须覆盖当前已粘贴的 Preview/Final Raw 记录；找不到记录时会提示检查包括 Lot ID 在内的八列，不混用未映射的旧 ID。重复原始身份、空新 ID、冲突映射会报错，失败的导入保留已有映射。映射随 wkb/mwkb 和恢复草稿保存；旧文件默认没有映射。**Reset wafer ID mapping** 清除映射并重新按原始 Wafer ID 计算，无须重新粘贴 Raw Data。
 

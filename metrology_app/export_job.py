@@ -167,6 +167,25 @@ class ExportJob(QThread):
             sender.close()
 
 
+def scatter_sizes(snapshot):
+    groups = snapshot.get("scatter_groups", {})
+    return [(stage.result_mode, len(raw), len(groups[stage.result_mode]))
+            for stage, _, raw, _ in snapshot.get("stages", ()) if groups.get(stage.result_mode)]
+
+
+def confirm_multi_scatter(window, sizes):
+    large = [f"{mode.title()} · {rows:,} Raw Data rows · {count} series"
+             for mode, rows, count in sizes if rows > 3000 or count > 5]
+    if not large:
+        return True
+    message = ("Multi-series scatter plots are not recommended above 3,000 Raw Data rows "
+               "or 5 series. Excel may respond slowly and trendline equations may overlap.\n\n"
+               + "\n".join(large) + "\n\nContinue exporting with multi-series scatter plots?")
+    return QMessageBox.question(window, "Export Excel", message,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+
 def start_export(window, path, snapshot, *, matching=False, native=True, sheet_plan=None):
     """Paint progress before preparing a detached snapshot on the GUI thread."""
     if getattr(window, "_excel_export_job", None) is not None:
@@ -228,11 +247,14 @@ def start_export(window, path, snapshot, *, matching=False, native=True, sheet_p
                 charts = preview_charts(contents, plot_labels=job.snapshot.get('plot_labels'), native=native)
                 stages = job.snapshot.get('stages', ()) if matching else ()
                 bias = any('percent' in stage.bias_views for stage, *_ in stages) if stages else None
-                preview = dict(charts=charts, bias_percent=bias)
+                preview = dict(charts=charts, bias_percent=bias,
+                               fullmap_sheets={n for n, (kind, _) in contents.items() if kind == 'fullmap'})
             else:
-                names, capture, charts, pending, load, bias, pictures = sheet_plan(native=native, preview=True)
+                names, capture, charts, pending, load, bias, fullmaps = sheet_plan(native=native, preview=True)
                 preview = dict(charts=charts, bias_percent=bias, pending_sheets=pending,
-                               load_sheet=lambda name: load(name, job.cancelled.is_set), may_have_pictures=pictures)
+                               load_sheet=lambda name: load(name, job.cancelled.is_set),
+                               may_have_pictures=bool(fullmaps), fullmap_sheets=fullmaps)
+            preview['tem_excel'] = matching and native and getattr(getattr(window, "tem", None), "active", False)
             if job.cancelled.is_set() or progress.wasCanceled():
                 raise InterruptedError("Export cancelled")
             progress.hide()
@@ -252,6 +274,11 @@ def start_export(window, path, snapshot, *, matching=False, native=True, sheet_p
                 raise InterruptedError("Export cancelled")
             job.snapshot = dict(job.snapshot, selected_sheets=selected, trend_width_cm=width_cm,
                                 excel_auto_axes=excel_auto_axes)
+            if matching and native and job.snapshot.get("scatter_groups"):
+                progress.hide()
+                if not confirm_multi_scatter(window, scatter_sizes(job.snapshot)):
+                    raise InterruptedError("Export cancelled")
+                progress.show()
             if matching:
                 job.snapshot['bias_percent'] = bias_percent
             update("Exporting Excel charts…" if native else "Exporting Matplotlib…")

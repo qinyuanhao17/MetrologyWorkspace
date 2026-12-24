@@ -135,7 +135,7 @@ def snapshot(viewer):
           "info_deleted_columns": [sorted(columns) for columns in viewer.info_deleted_columns],
           "info_included_columns": sorted(viewer.info_included_columns),
           "info_columns_configured": viewer.info_columns_configured,
-          "groups": viewer.group_options.snapshot(),
+          "groups": viewer.group_options.snapshot(), "mark2": viewer.group_options.mark2,
           "test_flag_values": list(viewer.test_flag_values), "test_flag_grouping": list(viewer.test_flag_grouping),
           "views": {name: action.isChecked() for name, action in viewer.view_actions.items()},
           "colors": [[asdict(key), color.rgba()] for key, color in viewer._channel_colors.items()],
@@ -171,9 +171,13 @@ def _restore_range(view, saved):
 
 def _validate_ui(viewer, draft):
     from .spectra_groups import validate_groups
-    validate_groups(draft.states.get("ui", {}).get("groups"))
-    """Reject unsupported controls before replacing any live source data."""
+    from .spectra_mark2 import validate
     ui = draft.states.get("ui", {})
+    labels = validate(ui.get("mark2"))
+    if not labels["columns"] and (ui.get("analysis") == "mark2_average"
+                                  or "mark2" in (ui.get("color_by"), ui.get("group_by"))):
+        raise ValueError("Spectra Mark2 display requires label definitions.")
+    validate_groups(draft.states.get("ui", {}).get("groups"))
     if ui.get("save_type", "embedded") not in ("embedded", "paths"):
         raise ValueError("Invalid Spectra save type.")
     flags = ui.get("test_flags", {})
@@ -198,10 +202,10 @@ def _validate_ui(viewer, draft):
             or not isinstance(grouping, list) or any(field not in ("wafer", "lot", "tool_sn", "pad") for field in grouping)
             or len(set(grouping)) != len(grouping)):
         raise ValueError("Invalid Spectra Info or Test Flag settings.")
-    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "average", "3sigma"}
-            or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group"}
+    if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "average", "3sigma", "mark2_average"}
+            or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group", "mark2"}
             or type(ui.get("group_color_level", 0)) is not int or ui.get("group_color_level", 0) < 0
-            or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder"}
+            or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder", "mark2"}
             or type(ui.get("folder_level", 0)) is not int or ui.get("folder_level", 0) < 0
             or (ui.get("folder_path") is not None and not isinstance(ui["folder_path"], str))
             or list(draft.frames["spectra"].columns) != ["source", "metadata", "samples"]):
@@ -337,6 +341,7 @@ def restore(viewer, draft):
     keys = {s.key for s in spectra}
     viewer._checked_keys = set(ui["checked"]) & keys
     viewer._data_selection_view = view
+    viewer.group_options.set_mark2(ui.get("mark2"))
     viewer.group_options.restore(ui.get("groups"))
     from .spectra_info import normalize_info_column_choices
     hidden = ui.get("info_deleted_columns", [[], [], []])
@@ -424,16 +429,18 @@ def open_child(owner, scope):
     child._managed_scope = scope
     child._workbook_child = True
     child._spectra_workbook_owner = owner
-    child.set_workbook_selection_source(owner.selection_script)
-    child.group_options.set_source(lambda: (owner._effective_raw_frame(), owner.group_controls.flags_frame(), owner.group_controls.state))
+    child.set_workbook_selection_source(lambda: owner.selection_script(spectra=True))
+    child.group_options.set_source(lambda: (owner._active_raw_frame(), owner.group_controls.flags_frame(), owner.group_controls.state))
 
     def default_reference_columns():
         return {mapping["reference_column"] for mapping in owner._mapping_state() if mapping["checked"]} or None
 
     child.set_spectra_info_source(lambda: (
-        owner._effective_raw_frame(),
+        owner._active_raw_frame(),
         owner._matching_reference(strict=True) if owner.workbook_type == "type2" else owner.reference_frame,
     ), reference_columns=default_reference_columns if owner.workbook_type == "type1" else None)
+    if owner.workbook_type == "type2":
+        child._mapped_wafer_source = owner._effective_raw_frame
     for model in (owner.reference_model, owner.raw_model, owner.final_raw_model):
         model.changed.connect(child.schedule_spectra_info_refresh)
     mappings = owner.mapping_table.model()

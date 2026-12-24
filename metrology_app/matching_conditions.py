@@ -23,7 +23,10 @@ class MatchingConditions(QWidget):
         for side, title in (("reference", "Reference matching fields"), ("raw", "Raw Data matching fields")):
             card = QFrame(objectName="card")
             column = QVBoxLayout(card)
-            column.addWidget(QLabel(title))
+            label = QLabel(title)
+            if side == "reference":
+                self.reference_label = label
+            column.addWidget(label)
             fields = QListWidget()
             fields.setAccessibleName(title)
             fields.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)

@@ -47,6 +47,13 @@ class CardSourceControls(QWidget):
         self.status = QLabel(objectName="hint")
         for widget in (self.mode, self.scope, self.value, self.edit, self.status):
             row.addWidget(widget)
+        self.multi_scatter = QCheckBox("Multi-series scatter plot")
+        self.multi_scatter.setToolTip(
+            "Compare independent Raw vs Reference fits for each basic Group or Mark2 label. "
+            "The selected Card stays unchanged.")
+        self.multi_scatter.hide()
+        row.addWidget(self.multi_scatter)
+        self.multi_scatter.toggled.connect(owner._toggle_multi_scatter)
         row.addStretch()
         self.mode.currentIndexChanged.connect(lambda _: self._change(mode=self.mode.currentData()))
         self.scope.currentIndexChanged.connect(self._scope_changed)
@@ -99,6 +106,10 @@ class CardSourceControls(QWidget):
         mode = source["mode"]
         with QSignalBlocker(self.mode):
             self.mode.setCurrentIndex(self.mode.findData(mode))
+        self.multi_scatter.setVisible(self.owner.workbook_type == "type2" and mode == "group")
+        with QSignalBlocker(self.multi_scatter):
+            stage = self.owner.result_mode.currentText().lower()
+            self.multi_scatter.setChecked(stage in self.owner._multi_scatter_stages)
         self.scope.setVisible(mode == "group")
         self.value.hide()
         self.edit.setVisible(mode == "manual")

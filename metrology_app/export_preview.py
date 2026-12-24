@@ -14,6 +14,7 @@ from .excel_export import (DYNAMIC_WIDTH_CM, MARKER_HEADROOM, MATCH_WIDTH_CM, PA
                            parameter_plot_bottom_cm, plot_scale, rsq_plot)
 from .native_chart_labels import NATIVE_PLOT_TOP, footer_geometry
 from .matching import bias_unit
+from .matching.scatter import scatter_series, scatter_color
 
 
 class PreviewChart(NamedTuple):
@@ -28,7 +29,7 @@ class PreviewChart(NamedTuple):
     width_hint_cm: float = 25.
 
 
-def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, panel, native, width_cm):
+def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, panel, native, width_cm, *, multi=False):
     data = _parameter_data(result, parameter, key, labels, order=order)
     if data.empty:
         return None
@@ -62,6 +63,21 @@ def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, 
             notes = f'y = {card.slope:.6g}x {card.intercept:+.6g}   R² = {card.r_squared:.6g}'
         plot = dict(title=parameter, x='PMISH', y=workbook.match_type, notes=notes,
                     series=series, width_cm=MATCH_WIDTH_CM, legend=False)
+        if multi and key == "all":
+            scope = workbook.card_sources[result.result_mode]["scope"]
+            parts = scatter_series(result.group_plan, scope, data["Source row"], raw, reference, len(data))
+            curves, equations = [], []
+            for index, part in enumerate(parts):
+                color = scatter_color(index)[1:]
+                ix = part.indices
+                curves.append(dict(_series(part.label, raw[ix], reference[ix], line=False), color=color))
+                if part.card:
+                    fit = part.card
+                    ends = np.asarray(part.bounds)
+                    curves.append(dict(_series("", ends, fit.slope * ends + fit.intercept, markers=False),
+                                       color=color))
+                equations.append("   ".join((part.label, *part.fit_labels())))
+            plot.update(series=curves, notes="\n".join(equations), legend=True)
         if native and valid.any():
             plot.update(x_limits=plot_scale(raw[valid], tight=True)[:2],
                         y_limits=plot_scale(reference[valid], headroom=MARKER_HEADROOM)[:2],
@@ -89,9 +105,24 @@ def _matching_plot(result, workbook, parameter, labels, order, show_wafer, key, 
     else:
         plot['frame_height'] = PARAMETER_PLOT_TOP - parameter_plot_bottom_cm(layout) / PANEL_HEIGHT_CM
     if panel == 'Trend':
-        pmish_label = 'PMISH+Card' if native and result.result_mode.lower() != 'final' else 'PMISH'
+        fallback = "TEM Mean" in data and not np.isfinite(evaluated).any()
+        if fallback:
+            evaluated = raw
+        pmish_label = 'PMISH+Card' if native and not fallback and result.result_mode.lower() != 'final' else 'PMISH' 
         plot['series'] = [dict(_series(pmish_label, rows, evaluated), color='5B9BD5'),
                           dict(_series(workbook.match_type, rows, reference), color='ED7D31', reference=True)]
+        if 'TEM Mean' in data:
+            plot['series'].pop()
+            excluded = data['Excluded'].to_numpy(bool)
+            for flag in (False, True):
+                mask = excluded == flag
+                if not mask.any():
+                    continue
+                points = _series('TEM (Excluded)' if flag else 'TEM', rows[mask],
+                                 data['TEM Mean'].to_numpy(float)[mask], line=not flag)
+                if data['Show errors'].any():
+                    points['errors'] = data.loc[mask, ['NegError', 'PosError']].fillna(0).to_numpy().T
+                plot['series'].append(dict(points, color='ED7D31', reference=True, excluded=flag))
     else:
         values = evaluated - reference
         if panel == 'Bias %':
@@ -215,18 +246,24 @@ def _report_charts(plots, *, native):
     return charts
 
 
-def preview_charts(sheets, *, plot_labels=None, native=True):
+def preview_charts(sheets, *, plot_labels=None, native=True, scatter_groups=None):
     previews = {}
     for name, (kind, source) in sheets.items():
         charts = []
-        if kind == 'match':
+        if kind == 'tem_radius':
+            from .tem_match_export import preview
+            charts = [PreviewChart(p, False, partial(preview, source, p), row=i//2, column=i%2,
+                                   height_cm=11, width_hint_cm=17.5, is_picture=not native)
+                      for i, p in enumerate(source.parameters)]
+        elif kind == 'match':
             workbook, result, order, show_wafer, key = source
             for row, parameter in enumerate(result.parameter_names):
                 for panel in ('Trend', 'Bias', 'Bias %', 'Match'):
                     charts.append(PreviewChart(
                         f'{parameter} · {panel}', panel != 'Match',
                         partial(_matching_plot, result, workbook, parameter, plot_labels,
-                                order, show_wafer, key, panel, native), bias_percent=panel == 'Bias %',
+                                order, show_wafer, key, panel, native,
+                                multi=bool((scatter_groups or {}).get(result.result_mode))), bias_percent=panel == 'Bias %',
                         row=3 * row + {'Trend': 0, 'Bias': 1, 'Bias %': 2, 'Match': 0}[panel],
                         column=int(panel != 'Match'), width_hint_cm=MATCH_WIDTH_CM if panel == 'Match' else 25.))
         elif kind == 'rsq':

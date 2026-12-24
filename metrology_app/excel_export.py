@@ -36,6 +36,8 @@ from openpyxl.drawing.text import CharacterProperties, Font as DrawingFont, Para
 
 from .appearance import TREND_LINE_WIDTH, TREND_MARKER_SIZE
 from .matching import bias_unit
+from .matching.scatter import fit_scatter_groups, scatter_color
+from .excel_scatter import ScatterTable
 from .wafer_metrics import MEAN_BIAS_AUTO_RANGE, METRIC_PLOTS, METRICS_SHEET_TITLE
 
 MAX_TITLE = 31
@@ -938,7 +940,7 @@ def matching_trend_layout(data, mode, *, captions=(), panel_widths=None, width_c
 def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                            card_source, scope, stage, *, workbook_type, native=True, images=None, show_percent=False, reference_label="REF", original=None, wafer_only=False, axis_mode=None, panel_widths=None,
                            start_column=1, chart_row=None, chart_column=None,
-                           chart_index=0, chart_top_cm=None, trend_width_cm=None):
+                           chart_index=0, chart_top_cm=None, trend_width_cm=None, scatter=None, picture_groups=None):
     """Compact visible measurements; chart labels/fit provenance stay internal."""
     _checkpoint(worksheet.parent, f'{stage}: {scope} — {parameter}')
     reference = data["Reference"].to_numpy(float)
@@ -1085,12 +1087,19 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
             if source is not None:
                 source = f'{quote_sheetname(original.title)}!{source}'
                 reference_value = f'=IF(ISNUMBER({source}),{source},NA())'
+        if "TEM Mean" in data and not np.isfinite(reference[index]):
+            reference_value = None
         worksheet.cell(row=target, column=columns[reference_label], value=reference_value)
         worksheet.cell(row=target, column=columns["Bias"],
                        value=f'=IF(AND(ISNUMBER({evaluated_cell}),ISNUMBER({ref_cell})),{evaluated_cell}-{ref_cell},NA())')
         worksheet.cell(row=target, column=columns["Bias %"],
                        value=(f'=IF(AND(ISNUMBER({evaluated_cell}),ISNUMBER({ref_cell})),'
                               f'IF({ref_cell}=0,NA(),({evaluated_cell}-{ref_cell})/{ref_cell}*100),NA())'))
+        if "TEM Mean" in data:
+            if not np.isfinite(data["Bias"].iat[index]):
+                worksheet.cell(target, columns["Bias"]).value = None
+            if not np.isfinite(data["Bias %"].iat[index]):
+                worksheet.cell(target, columns["Bias %"]).value = None
         for column in range(start_column + len(identities), start_column + len(headers)):
             worksheet.cell(row=target, column=column)._style = copy(value_style)
         if keep_legacy_helpers:
@@ -1209,18 +1218,28 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
             + chart_index * panel_rows * (
                 PANEL_HEIGHT_CM + CHART_VERTICAL_GAP_CM)
             if chart_top_cm is None else chart_top_cm)
+        if scatter is not None and worksheet is original:
+            scatter.add_parameter(original, parameter, source_rows, raw, reference)
         _add_charts(worksheet, row if chart_row is None else chart_row, first_row, last_row, parameter, fit, show_percent=show_percent,
                     raw=raw, reference=reference, evaluated=evaluated_values, equation=equation,
                     reference_label=reference_label, unit=unit,
                     columns=columns, helper=helper, helper_row=helper_row, final=final,
                     layouts=layouts, anchor_column=chart_column,
                     chart_left_cm=chart_left, chart_top_cm=chart_top,
-                    page_label="",
+                    page_label="", scatter=scatter, tem=data if "TEM Mean" in data else None,
                     bias_limit=None if mapping is None or mapping.bias_limit is None
                     else float(mapping.bias_limit),
                     show_bias_limit=bool(mapping is not None and mapping.show_bias_limit))
     elif count:
         from .export_rendering import embed_parameter
+        parts = None
+        if picture_groups:
+            # A Wafer or Group view can reorder observations. Resolve source IDs
+            # before the renderer receives its compact copy of the numeric columns.
+            positions = pd.Series(np.arange(count), index=source_rows)
+            groups = ((label, active, positions.loc[rows].to_numpy(dtype=int))
+                      for label, active, rows in picture_groups)
+            parts = fit_scatter_groups(groups, raw, reference)
         anchor = chart_column if chart_column is not None else len(headers) + 2
         chart_left = _column_left_cm(worksheet, anchor)
         chart_top = (
@@ -1245,7 +1264,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
                 f"{parameter} {panel} {layout['name'] if layout else ''} {scope} {stage}{stage_suffix(stage)}",
                 images, parameter, data, card, stage, scope, panel=panel, reference_label=reference_label,
                 unit=unit, sequence=layout,
-                page_label="",
+                scatter_parts=parts if panel == "Match" else None, page_label="",
                 bias_limit=None if mapping is None or mapping.bias_limit is None
                 else float(mapping.bias_limit),
                 show_bias_limit=bool(mapping is not None and mapping.show_bias_limit),
@@ -1256,7 +1275,7 @@ def _write_parameter_block(worksheet, row, parameter, mapping, data, card,
 def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_percent=False,
                 raw, reference, evaluated, equation, reference_label, unit, columns, helper, helper_row,
                 final, layouts, anchor_column=None, chart_left_cm=None, chart_top_cm=None,
-                bias_limit=None, show_bias_limit=False, page_label=""):
+                bias_limit=None, show_bias_limit=False, page_label="", scatter=None, tem=None):
     anchor = len(columns) + 2 if anchor_column is None else anchor_column
     left_cm = (_column_left_cm(worksheet, anchor)
                if chart_left_cm is None else chart_left_cm)
@@ -1267,7 +1286,7 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
     right_row = 0
 
     def add(chart, left, top):
-        chart.visible_cells_only = True
+        chart.visible_cells_only = not (chart is match and scatter is not None)
         worksheet.add_chart(chart, f"{get_column_letter(anchor)}{row}")
         worksheet._charts[-1]._export_position_cm = (left, top)
     match = ScatterChart()
@@ -1276,26 +1295,29 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
     match.x_axis.title = "PMISH"
     match.y_axis.title = reference_label
     match.height, match.width = PANEL_HEIGHT_CM, MATCH_WIDTH_CM
-    match.legend = None
     match.x_axis.delete = False
     match.y_axis.delete = False
-    points = Series(Reference(worksheet, min_col=columns[reference_label], min_row=first_row, max_row=last_row),
-                    Reference(worksheet, min_col=columns["PMISH"], min_row=first_row, max_row=last_row),
-                    title=reference_label)
-    points.marker = Marker(symbol="circle", size=5)
-    points.tx = SeriesLabel(strRef=StrRef(f=f"{quote_sheetname(worksheet.title)}!{get_column_letter(columns[reference_label])}{first_row - 1}"))
-    points.graphicalProperties.line.noFill = True
-    style_native_series(points, 0, color="4F8BD6", marker_size=5)
-    match.series.append(points)
-    if fit and np.count_nonzero(np.isfinite(raw) & np.isfinite(reference)) >= 2:
-        from openpyxl.chart.layout import Layout, ManualLayout
-        label_width = _equation_width(equation, match.width)
-        points.trendline = Trendline(trendlineType='linear', dispEq=True, dispRSqr=True,
-            spPr=GraphicalProperties(ln=LineProperties(solidFill='E09F3E', w=22860, prstDash='solid')),
-            trendlineLbl=TrendlineLabel(layout=Layout(manualLayout=ManualLayout(
-                xMode='edge', yMode='edge', x=.5 - label_width / 2, y=.08, w=label_width, h=.12))))
-        match.layout = Layout(manualLayout=ManualLayout(
-            layoutTarget='inner', xMode='edge', yMode='edge', x=.13, y=.24, w=.81, h=.60))
+    if scatter is not None:
+        scatter.add_series(match, parameter, style_native_series)
+    else:
+        match.legend = None
+        points = Series(Reference(worksheet, min_col=columns[reference_label], min_row=first_row, max_row=last_row),
+                        Reference(worksheet, min_col=columns["PMISH"], min_row=first_row, max_row=last_row),
+                        title=reference_label)
+        points.marker = Marker(symbol="circle", size=5)
+        points.tx = SeriesLabel(strRef=StrRef(f=f"{quote_sheetname(worksheet.title)}!{get_column_letter(columns[reference_label])}{first_row - 1}"))
+        points.graphicalProperties.line.noFill = True
+        style_native_series(points, 0, color="4F8BD6", marker_size=5)
+        match.series.append(points)
+        if fit and np.count_nonzero(np.isfinite(raw) & np.isfinite(reference)) >= 2:
+            from openpyxl.chart.layout import Layout, ManualLayout
+            label_width = _equation_width(equation, match.width)
+            points.trendline = Trendline(trendlineType='linear', dispEq=True, dispRSqr=True,
+                spPr=GraphicalProperties(ln=LineProperties(solidFill='E09F3E', w=22860, prstDash='solid')),
+                trendlineLbl=TrendlineLabel(layout=Layout(manualLayout=ManualLayout(
+                    xMode='edge', yMode='edge', x=.5 - label_width / 2, y=.08, w=label_width, h=.12))))
+            match.layout = Layout(manualLayout=ManualLayout(
+                layoutTarget='inner', xMode='edge', yMode='edge', x=.13, y=.24, w=.81, h=.60))
     add(match, left_cm, top_cm)
     valid = np.isfinite(raw) & np.isfinite(reference)
     chart_limits(match, reference[valid], raw[valid])
@@ -1304,7 +1326,9 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
     np.divide((evaluated - reference) * 100, reference, out=percentages,
               where=np.isfinite(reference) & (reference != 0))
     for layout in layouts:
-        panels = [("Trend", ("PMISH" if final else "PMISH+Card", reference_label), np.concatenate((evaluated, reference)), 3),
+        raw_trend = final or (tem is not None and not fit)
+        panels = [("Trend", ("PMISH" if raw_trend else "PMISH+Card", reference_label),
+                   np.concatenate((raw if raw_trend else evaluated, reference)), 3),
                   ("Bias", ("Bias",), evaluated - reference, 4)]
         if show_percent:
             panels.append(("Bias %", ("Bias %",), percentages, 5))
@@ -1416,6 +1440,10 @@ def _add_charts(worksheet, row, first_row, last_row, parameter, fit, *, show_per
                     limit_series.graphicalProperties.line = LineProperties(
                         solidFill="DC2626", w=19050, prstDash="dash")
                     chart.series.append(limit_series)
+            if panel == "Trend" and tem is not None:
+                from .tem_match_export import trend, trend_bounds
+                trend(chart, tem, helper)
+                values = np.concatenate([values, trend_bounds(tem)])
             chart_limits(chart, values, symmetric=panel != "Trend")
             add(chart, right_left_cm, panel_top)
             right_row += 1
@@ -1483,7 +1511,7 @@ def _parameter_data(result, parameter, key="all", labels=None, *, order="group")
 
 
 def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, images=None, plot_labels=None, raw=None,
-                           trend_width_cm=None, bias_percent=None):
+                           trend_width_cm=None, bias_percent=None, scatter_groups=None):
     """Original measurements and plots together, plus Wafer and Group views."""
     show_percent = 'percent' in workbook.bias_views if bias_percent is None else bias_percent
     stage = result.result_mode.title()
@@ -1523,6 +1551,12 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
     # Charts intentionally overlay the editable tables, opening at row five.
     chart_start = 5
     original.freeze_panes = 'A3'
+    scatter_options = {}
+    if scatter_groups:
+        if native:
+            scatter_options["scatter"] = ScatterTable(book["_Plot data"], stage, scatter_groups)
+        else:
+            scatter_options["picture_groups"] = scatter_groups
     for index, parameter in enumerate(result.parameter_names):
         mapping = next((item for item in workbook.mappings if item.name == parameter), None)
         _write_parameter_block(
@@ -1530,7 +1564,7 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
             result.card(parameter), "Overall", "All", stage, workbook_type=workbook.workbook_type, trend_width_cm=trend_width_cm,
             native=native, images=images,
             show_percent=show_percent, reference_label=workbook.match_type, original=original,
-            axis_mode='die', panel_widths=shared_widths.get(parameter),
+            axis_mode='die', panel_widths=shared_widths.get(parameter), **scatter_options,
             start_column=table_start + index * (block_width + 1),
             chart_row=chart_start, chart_index=index,
             chart_column=table_start)
@@ -1565,7 +1599,7 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
                     'Overall', view_scope, stage, workbook_type=workbook.workbook_type, trend_width_cm=trend_width_cm, native=native, images=images,
                     show_percent=show_percent,
                     reference_label=workbook.match_type,
-                    original=original, axis_mode='group',
+                    original=original, axis_mode='group', **scatter_options,
                     start_column=1 + index * (block_width + 1),
                     chart_row=chart_start, chart_index=index,
                     chart_column=1)
@@ -1584,7 +1618,7 @@ def write_parameter_sheets(book, used_titles, result, workbook, *, native=True, 
             result.card(parameter), "Overall", "Wafer", stage, workbook_type=workbook.workbook_type, trend_width_cm=trend_width_cm,
             native=native, images=images,
             show_percent=show_percent, reference_label=workbook.match_type,
-            original=original, wafer_only=True, axis_mode='wafer',
+            original=original, wafer_only=True, axis_mode='wafer', **scatter_options,
             start_column=table_start + index * (block_width + 1),
             chart_row=chart_start, chart_index=index,
             chart_top_cm=chart_top_cm,
@@ -1894,7 +1928,8 @@ def write_all_trend_sheet(book, used_titles, result, workbook, *, native=True, i
 
 def write_workbook(path, *, reference, stages, native=True, images=None, reports=(), extra_frames=(), plot_labels=None,
                    fullmap_parameters=(), metrics=None, cancelled=lambda: False, progress=None, selected_sheets=None,
-                   trend_width_cm=None, bias_percent=None, wafer_statistics_options=None, excel_auto_axes=False):
+                   trend_width_cm=None, bias_percent=None, wafer_statistics_options=None, excel_auto_axes=False,
+                   scatter_groups=None):
     """Write the workbook export: data sheets plus native-chart Match sheets."""
     book = Workbook()
     from .export_rendering import rendering_session
@@ -1904,12 +1939,12 @@ def write_workbook(path, *, reference, stages, native=True, images=None, reports
             fullmap_parameters=fullmap_parameters, metrics=metrics, cancelled=cancelled, progress=progress,
             selected_sheets=selected_sheets, trend_width_cm=trend_width_cm,
             bias_percent=bias_percent, wafer_statistics_options=wafer_statistics_options,
-            excel_auto_axes=native and excel_auto_axes)
+            excel_auto_axes=native and excel_auto_axes, scatter_groups=scatter_groups or {})
 
 
 def _write_workbook(book, path, *, reference, stages, native, images, reports, extra_frames, plot_labels,
                     fullmap_parameters, metrics, cancelled, progress, selected_sheets,
-                    trend_width_cm, bias_percent, wafer_statistics_options, excel_auto_axes):
+                    trend_width_cm, bias_percent, wafer_statistics_options, excel_auto_axes, scatter_groups):
     book._export_cancelled = cancelled
     book._export_progress = progress
     book.remove(book.active)
@@ -1931,9 +1966,27 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
         if cancelled():
             raise InterruptedError("Export cancelled")
         suffix = stage_suffix(workbook.result_mode)
+        if workbook.type2_tem:
+            from .tem_radius import project
+            from .tem_match_export import write_radius
+            from .tem_export import export_layer
+            from .tem_data import Layer
+            names = {"TEM Measurement", "TEM Summary", "TEM Plot"}
+            layer = workbook.tem.get("layer", {})
+            if (selected_sheets and names.intersection(selected_sheets) and "TEM Measurement" not in used
+                    and layer.get("wafers") and layer.get("parameters")):
+                export_layer(Layer(**layer), None, separate=True, target_book=book,
+                             **workbook.tem.get("layer_plot", {}))
+                used.update(names)
+            title = "TEM Radius" + suffix
+            if selected_sheets is None or title in selected_sheets:
+                radius = project(workbook, result)
+                if not radius.message and radius.points:
+                    write_radius(book.create_sheet(sheet_title("TEM Radius", used, suffix)), radius, native, images)
         original = write_parameter_sheets(book, used, result, workbook, native=native, images=images,
                                           plot_labels=plot_labels, raw=raw,
-                                          trend_width_cm=trend_width_cm, bias_percent=bias_percent)
+                                          trend_width_cm=trend_width_cm, bias_percent=bias_percent,
+                                          scatter_groups=scatter_groups.get(result.result_mode))
         if workbook.workbook_type == "type2" or str(workbook.match_type).upper() in {"NOVA", "KLA"}:
             write_rsq_sheet(book, used, result, native=native, images=images)
         index = statistics_index(result, trend_order=True) if workbook.workbook_type != 'type2' else ()
@@ -1957,8 +2010,10 @@ def _write_workbook(book, path, *, reference, stages, native, images, reports, e
                 _fill_title(sheet)
                 write_fullmap(sheet, fullmap_report["frames"]["Data"] if fullmap_report else frame,
                               [mapping.name for mapping in workbook.mappings], native=native, images=images,
-                              plot_labels=plot_labels, pictures=fullmap_report["pictures"] if fullmap_report else (),
-                              include_trends=str(workbook.match_type).upper() == 'TEM',
+                              plot_labels=plot_labels, pictures=[pic for pic in fullmap_report["pictures"]
+                                  if not workbook.type2_tem or workbook.tem.get("fullmap_radius") or pic[0] != "Radius"]
+                                  if fullmap_report else (),
+                              include_trends=workbook.tem.get('fullmap_trend', False) if workbook.type2_tem else str(workbook.match_type).upper() == 'TEM',
                               picture_shapes=fullmap_report.get('picture_shapes', {}) if fullmap_report else {},
                               trend_width_cm=trend_width_cm)
             else:
@@ -2086,18 +2141,25 @@ def style_workbook(book, *, excel_auto_axes=False):
             chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(
                 ln=LineProperties(solidFill="D9D9D9", w=9525)))
             chart.x_axis.majorGridlines = None
-            chart.display_blanks = "gap"
+            if hasattr(chart, "_tem_grid"):
+                chart.x_axis.majorGridlines = ChartLines() if chart._tem_grid else None
+                if not chart._tem_grid:
+                    chart.y_axis.majorGridlines = None
+            chart.display_blanks = "span" if getattr(chart, "_tem_connect", False) else "gap"
             chart.txPr = chart_text()
+            multi = isinstance(chart, ScatterChart) and not chart.visible_cells_only
             if chart.legend is not None:
-                chart.legend.position = "t"
+                chart.legend.position = "b" if multi else "t"
                 chart.legend.overlay = False
-                chart.legend.txPr = chart_text()
+                chart.legend.txPr = chart_text(900 if multi and len(chart.series) > 2 else 1100)
             if chart.title is not None:
                 chart.title.overlay = False
             for series in chart.series:
                 if series.trendline is not None and series.trendline.trendlineLbl is not None:
                     label = series.trendline.trendlineLbl
                     label.txPr = chart_text()
+                    if multi:
+                        label.txPr.p[0].pPr.defRPr.solidFill = series.trendline.spPr.ln.solidFill
                     label.txPr.p[0].pPr.algn = 'ctr'
                     label.numFmt = NumFmt(formatCode='General', sourceLinked=False)
             for axis in (chart.x_axis, chart.y_axis):
@@ -2338,9 +2400,36 @@ def set_export_font(figure):
         text.set_fontfamily(EXPORT_FONT)
 
 
+def _draw_scatter_parts(axis, title, parts, raw, reference):
+    """A colour-keyed fit table sits above the common Raw vs Reference axes."""
+    figure = axis.figure
+    axis.set_title("")
+    figure.text(.5, .975, title, ha="center", va="top", fontsize=15, fontweight="bold",
+                color="#1E293B", parse_math=False)
+    step = min(.052, .43 / len(parts))
+    size = min(10, step * figure.get_figheight() * 72 * .72)
+    for i, part in enumerate(parts):
+        color = scatter_color(i)
+        ix = part.indices
+        if len(ix):
+            axis.scatter(raw[ix], reference[ix], label=part.label, s=20, color=color,
+                         edgecolors="none", alpha=.72)
+        if part.card:
+            x = np.asarray(part.bounds)
+            axis.plot(x, part.card.slope * x + part.card.intercept, color=color,
+                      linewidth=2.2 if part.active else 1.4, zorder=3)
+        equation, score = part.fit_labels()
+        y = .89 - i * step
+        style = dict(va="center", fontsize=size, color=color, parse_math=False)
+        figure.text(.065, y, part.label, fontweight="bold" if part.active else "normal", **style)
+        figure.text(.34, y, equation, **style)
+        figure.text(.93, y, score, ha="right", **style)
+    return .88 - len(parts) * step
+
+
 def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", reference_label="REF", unit="",
                      sequence=None, bias_limit=None, show_bias_limit=False,
-                     page_label=""):
+                     page_label="", scatter_parts=None):
     """Matplotlib report from the same software values used in the Excel areas."""
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -2355,17 +2444,21 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
     if stage.lower() == "preview" and "Mark2 Offset" in data:
         values += data["Mark2 Offset"].to_numpy(float)
     valid = np.isfinite(raw) & np.isfinite(reference)
+    top = .81
     if panel == "Match":
         title = f"{parameter} ({page_label})" if page_label else parameter
         style_plot_axis(axis, title=title, xlabel="PMISH", ylabel=reference_label)
-        axis.scatter(raw[valid], reference[valid], s=25, color="#4F8BD6", edgecolors="none")
-        if valid.any() and card is not None and np.isfinite(card.slope) and np.isfinite(card.intercept):
-            ends = np.array([raw[valid].min(), raw[valid].max()])
-            axis.plot(ends, card.slope * ends + card.intercept, color="#E09F3E", linewidth=1.8)
-            axis.set_title(title, fontsize=16, fontweight='bold', pad=44)
-            sign = '+' if card.intercept >= 0 else '-'
-            axis.text(.5, 1.02, f"y = {card.slope:.6g}x {sign} {abs(card.intercept):.6g}\nR² = {card.r_squared:.6g}",
-                transform=axis.transAxes, va="bottom", ha="center", fontsize=10, color="#334155")
+        if scatter_parts:
+            top = _draw_scatter_parts(axis, title, scatter_parts, raw, reference)
+        else:
+            axis.scatter(raw[valid], reference[valid], s=25, color="#4F8BD6", edgecolors="none")
+            if valid.any() and card is not None and np.isfinite(card.slope) and np.isfinite(card.intercept):
+                ends = np.array([raw[valid].min(), raw[valid].max()])
+                axis.plot(ends, card.slope * ends + card.intercept, color="#E09F3E", linewidth=1.8)
+                axis.set_title(title, fontsize=16, fontweight='bold', pad=44)
+                sign = '+' if card.intercept >= 0 else '-'
+                axis.text(.5, 1.02, f"y = {card.slope:.6g}x {sign} {abs(card.intercept):.6g}\nR² = {card.r_squared:.6g}",
+                    transform=axis.transAxes, va="bottom", ha="center", fontsize=10, color="#334155")
         if valid.any():
             plot_axis_limits(axis, reference[valid], raw[valid])
         bottom = 1.5
@@ -2378,10 +2471,17 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
             parameter if panel == "Trend" else panel)
         style_plot_axis(axis, title=title, xlabel="", ylabel=ylabel)
         if panel == "Trend":
+            if "TEM Mean" in data and not np.isfinite(values).any():
+                values = raw
             axis.plot(rows, values, marker="o", markersize=marker_size, color="#5B9BD5", linewidth=line_width, zorder=2,
                       label="PMISH")
-            axis.plot(rows, reference, marker="o", markersize=marker_size, color="#ED7D31", linewidth=line_width,
-                      linestyle="-", zorder=3, label=reference_label)
+            if "TEM Mean" in data:
+                from .tem_match_export import plot_trend, trend_bounds
+                plot_trend(axis, rows, data, marker_size, line_width, reference_label)
+                reference = trend_bounds(data)
+            else:
+                axis.plot(rows, reference, marker="o", markersize=marker_size, color="#ED7D31", linewidth=line_width,
+                          linestyle="-", zorder=3, label=reference_label)
             plot_legend(axis)
             plot_axis_limits(axis, np.concatenate((values, reference)))
         else:
@@ -2415,7 +2515,7 @@ def parameter_figure(parameter, data, card, stage, scope, *, panel="Match", refe
     figure.subplots_adjust(
         left=left_cm / width,
         right=1 - right_cm / width,
-        bottom=bottom / PANEL_HEIGHT_CM, top=.81)
+        bottom=bottom / PANEL_HEIGHT_CM, top=top)
     if panel != 'Match' and sequence is not None and 'Die Seq' in data:
         draw_sequence_axis(axis, sequence, data['Die Seq'].tolist(), boundary_gap=0.035)
     if axis.get_xlabel() == "Wafer":

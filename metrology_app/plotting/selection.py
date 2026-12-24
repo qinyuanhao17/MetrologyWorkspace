@@ -315,6 +315,10 @@ class CurveSelection:
                                   self.data_keys, self.data,
                                   can_restore=lambda: bool(self.removed() or self.saved_removed()),
                                   data_selection=lambda: self.selected | self._preview_tokens)
+            if getattr(self, "tem_menu", None):
+                menu.addSeparator()
+                points = [(item, i) for item, i in self.selected if getattr(item, "_tem_reading", False)]
+                self.tem_menu(menu, self.data_keys(points))
             actions[:] = [action for action in menu.actions() if action not in previous]
 
         menu.aboutToShow.connect(populate)

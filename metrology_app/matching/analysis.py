@@ -430,6 +430,7 @@ class MatchAnalysisResult:
             "Bias %": bias_percent,
             "Selected Bias": selected,
         }
+        values.update(getattr(self, "tem_values", {}).get(parameter, {}))
         if offset is not None:
             values["Mark2 Offset"] = offset
         return pd.DataFrame(values, index=self._reference.index.copy())
@@ -642,7 +643,10 @@ class MatchAnalysisResult:
             if self._offset_labels:
                 result._offset_labels = tuple(self._offset_labels[i] for i in positions)
                 result._mark2_offsets = self._mark2_offsets.copy()
+        result.tem_values = {p: {k: v[positions] for k, v in fields.items()}
+                             for p, fields in getattr(self, "tem_values", {}).items()}
         result.source_rows = tuple(self.source_rows[i] for i in positions)
+        result.id_alignment = getattr(self, "id_alignment", None)
         result.group_plan = copy(self.group_plan)
         result.group_plan.included_rows = result.source_rows
         result.group_plan.display_rows = tuple(row for row in self.group_plan.display_rows if row in allowed)
@@ -653,6 +657,10 @@ class MatchAnalysisResult:
             result.set_bias_limit(limit, name)
         return result
 
+    def wafer_source_rows(self, row, **options):
+        _, groups = self._metrics_groups(**options)
+        return tuple(self.source_rows[i] for i in groups[row].rows)
+
     def wafer_frames(self, row, *, mark2_column=None, wafer_only=False, custom_fields=()):
         """Paired sources for exactly one group in wafer_summary."""
         _, measurements = self._metrics_groups(mark2_column=mark2_column, wafer_only=wafer_only,
@@ -660,7 +668,10 @@ class MatchAnalysisResult:
         if not 0 <= row < len(measurements):
             raise ValueError("Unknown single-wafer row.")
         indices = list(measurements[row].rows)
-        return (self._reference.iloc[indices].reset_index(drop=True).copy(),
+        reference = self._reference.iloc[indices].reset_index(drop=True).copy()
+        for p, fields in getattr(self, "tem_values", {}).items():
+            reference[self._mapping_by_name[p].reference_column] = fields["TEM Mean"][indices]
+        return (reference,
                 self._raw.iloc[indices].reset_index(drop=True).copy())
 
     def group_series(self, parameter, key="all", *, trend=False, card_mode="raw",
@@ -670,6 +681,8 @@ class MatchAnalysisResult:
         rows = ([row for span in self.group_plan.trend_spans(key, collect_wafers=collect_wafers)
                  for row in span["rows"]]
                 if trend else self.group_plan.rows(key))
+        if not rows and getattr(self, "tem_values", None) and not self.group_plan.enabled:
+            rows = self.group_plan.rows(key)
         output = data.iloc[[lookup[row] for row in rows]].copy()
         output["Source row"] = rows
         output["Group"] = [self.group_plan.row_groups[row] for row in rows]
@@ -775,7 +788,7 @@ class MatchWorkbook:
                  workspace_selections=None, correlation_selections=None,
                  trend_axis_settings=None, workspace_states=None,
                  workspace_frames=None, test_flags=None, grouping_state=None, bias_limit=.5,
-                 workbook_type="type1", matching_keys=None, wafer_id_mapping=None, card_sources=None):
+                 workbook_type="type1", matching_keys=None, wafer_id_mapping=None, card_sources=None, tem=None):
         self.reference = reference
         self.raw = raw
         self.workbook_type = normalize_workbook_type(workbook_type)
@@ -804,7 +817,9 @@ class MatchWorkbook:
             correlation_selections
         )
         self.mappings = tuple(mappings)
-        self.match_type = "Reference" if self.workbook_type == "type2" else str(match_type).upper()
+        self.type2_tem = self.workbook_type == "type2" and match_type == "TEM"
+        self.tem = deepcopy(tem or {})
+        self.match_type = "Reference" if self.workbook_type == "type2" and not self.type2_tem else str(match_type).upper()
         self.result_mode = str(result_mode).lower()
         self.trend_axis_settings = _normalized_trend_axis_settings(
             trend_axis_settings, self.correlation_selections, self.result_mode
@@ -1041,7 +1056,13 @@ class MatchWorkbook:
             labels = mark2_field_labels(plan, offset["field"])
             if labels is not None:
                 offset_labels = tuple(labels[row] for row in plan.included_rows)
-        if self.reuses(reuse, plan, source, source_rows):
+        if self.type2_tem:
+            plan = copy(plan)
+            paired = {i for i, pos in enumerate(plan.id_alignment.reference_rows) if pos is not None}
+            plan.included_rows = tuple(i for i in plan.included_rows if i in paired)
+            plan.display_rows = tuple(i for i in plan.display_rows if i in paired)
+            source_rows = tuple(i for i in source_rows if i in paired)
+        if not self.type2_tem and self.reuses(reuse, plan, source, source_rows):
             reuse._measurement_spans.clear()
             reuse.group_plan = plan
             reuse.source_rows = plan.included_rows
@@ -1062,6 +1083,10 @@ class MatchWorkbook:
             reference_frame = reference_frame.reset_index(drop=True).reindex(range(len(analysis_raw)))
         reference_frame = reference_frame.iloc[list(plan.included_rows)]
         analysis_raw = analysis_raw.iloc[list(plan.included_rows)]
+        tem_values = {}
+        if self.type2_tem:
+            from ..tem_match import split_values
+            reference_frame, tem_values = split_values(reference_frame, self.mappings, self.tem)
         fit_reference, fit_raw = reference_frame, analysis_raw
         if source["mode"] == "group" and source_rows != plan.included_rows:
             included = set(source_rows)
@@ -1093,6 +1118,7 @@ class MatchWorkbook:
             self.result_mode, self.bias_mode, self.match_type, self.bias_limit,
             workbook_type=self.workbook_type, offset_labels=offset_labels,
         )
+        result.tem_values = tem_values
         result.card_issues = issues
         result._card_source = deepcopy(source)
         result._card_fit_rows = source_rows
@@ -1151,7 +1177,7 @@ class MatchWorkbook:
         excluded = {key for i, key in enumerate(keys) if i not in allowed}
         # Identity columns, including duplicate occurrences, are preserved by
         # the derived KLA/NOVA data. Independent TEM tables are not this source.
-        if self.match_type == "TEM":
+        if self.match_type == "TEM" and not self.type2_tem:
             return frame.reset_index(drop=True).copy()
         if not any("".join(c.lower() for c in str(column) if c.isalnum()) in ("waferid", "cursmefilepath") for column in source) and not frame.equals(source):
             return frame.reset_index(drop=True).copy()
@@ -1178,7 +1204,7 @@ class MatchWorkbook:
             return self._saved_analysis_frame(snapshot, apply_selection=apply_selection)
         source = self.preview_raw if stage == "preview" else self.final_raw
         if source is None:
-            if self.match_type == "TEM":
+            if self.match_type == "TEM" and not self.type2_tem:
                 return pd.DataFrame()
             source = (
                 self.final_match_raw
@@ -1287,6 +1313,8 @@ class MatchWorkbook:
             "workbook_type", "matching_keys", "wafer_id_mapping", "match_type", "result_mode", "bias_mode", "bias_views",
             "setup_splitter_sizes", "parameter_order", "workspace_selections",
             "correlation_selections", "trend_axis_settings", "grouping_state", "bias_limit", "card_sources")}
+        if self.type2_tem:
+            state["tem"] = deepcopy(self.tem)
         state["mappings"] = []
         for mapping in self.mappings:
             record = asdict(mapping)

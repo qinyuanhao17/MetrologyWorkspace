@@ -277,6 +277,28 @@ class ExportLayoutChoiceTests(unittest.TestCase):
         lines = [i for i, anchor in enumerate(root) if anchor.find('d:sp/d:txBody', ns) is None]
         self.assertGreater(min(text), max(lines))
 
+    def test_tem_excel_defaults_only_final_original_radius_measurements_and_maps(self):
+        maps = {"FullMap (WO Card)", "W02 FullMap (W Card)"}
+        names = ["TEM Measurement", "TEM Summary", "TEM Plot", "Mean&STD", *sorted(maps)]
+        for suffix in (" (WO Card)", " (W Card)"):
+            names.extend(base + suffix for base in ("Match Original", "Match Wafer", "Match Group", "RSQ", "TEM Radius"))
+        dialog = ExportSheetDialog(names, tem_excel=True, fullmap_sheets=maps)
+        try:
+            self.assertEqual(set(dialog.selected_sheets()), maps | {
+                "TEM Measurement", "TEM Summary", "Match Original (W Card)", "TEM Radius (W Card)"})
+            dialog.set_all(Qt.CheckState.Checked)
+            self.assertEqual(dialog.selected_sheets(), names)
+        finally:
+            dialog.deleteLater()
+        preview = ExportSheetDialog(["Match Original (WO Card)", "TEM Radius (WO Card)"], tem_excel=True)
+        try:
+            self.assertEqual(preview.selected_sheets(), [])
+            self.assertFalse(preview.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+            preview.sheets.item(0).setCheckState(Qt.CheckState.Checked)
+            self.assertTrue(preview.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+        finally:
+            preview.deleteLater()
+
     def test_sheet_checkboxes_default_all_and_prevent_empty_acceptance(self):
         dialog = ExportSheetDialog(['Original', 'Wafer', 'FM'])
         try:

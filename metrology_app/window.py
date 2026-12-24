@@ -1137,7 +1137,7 @@ class MainWindow(QMainWindow):
         if self.workspace_type != "correlation_trend" and not any(
                 "".join(c.lower() for c in str(column) if c.isalnum()) in ("waferid", "cursmefilepath") for column in source):
             self._participation_excluded = set()
-        if (prepared["book"] is not None and prepared["book"].match_type == "TEM" and self.workspace_type != "correlation_trend"
+        if (prepared["book"] is not None and prepared["book"].match_type == "TEM" and prepared["book"].workbook_type == "type1" and self.workspace_type != "correlation_trend"
                 and not (self.workspace_type == "wafer_map" and self._workbook_selection_applies)):
             self._participation_excluded = set()  # TEM Map/Dynamic inputs have no paired-source provenance.
         self._refresh_selection_badge()

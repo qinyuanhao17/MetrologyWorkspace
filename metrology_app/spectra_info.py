@@ -104,6 +104,32 @@ def _raw_pairs(raw, spectra, required, verify_timestamp, *, coordinates=True):
     return sorted(pairs.items()), issues
 
 
+def original_identities(raw, mapped, spectra):
+    """Resolve already-renamed SME files without changing catalog records or keys."""
+    from dataclasses import replace
+    if raw is mapped or raw.empty:
+        return spectra
+    columns = {normalized(c): c for c in raw}
+    fields = ("waferid", "lotid", "padname", "dieseq")
+    if not set(fields) <= columns.keys():
+        return spectra
+    wafer = columns["waferid"]
+    aliases = defaultdict(set)
+    for row, values in enumerate(raw[[columns[n] for n in fields]].itertuples(index=False, name=None)):
+        old, lot, pad, die = map(_text, values)
+        new = _text(mapped[wafer].iat[row])
+        for name in {old, new}:
+            aliases[name, lot, pad, canonical_die(die)].add(old)
+    resolved = []
+    for s in spectra:
+        i = s.identity
+        ids = aliases.get((i.wafer.strip(), i.lot.strip(), i.pad.strip(), canonical_die(i.die_seq)), ())
+        if len(ids) == 1 and i.wafer not in ids:
+            s = replace(s, identity=replace(i, wafer=next(iter(ids))))
+        resolved.append(s)
+    return tuple(resolved)
+
+
 def group_rows_in_raw_order(raw, spectra, *, verify_timestamp=True):
     """Project matched spectra onto Raw order and retain all remaining spectra."""
     if raw is None or raw.empty or not raw.columns.is_unique or not spectra:

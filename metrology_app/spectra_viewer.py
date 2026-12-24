@@ -79,8 +79,8 @@ ROLE_SORT_TEXT = Qt.ItemDataRole.UserRole + 4
 ROLE_BASE_TEXT = Qt.ItemDataRole.UserRole + 5
 ROLE_HIGHLIGHT = Qt.ItemDataRole.UserRole + 6
 GROUP_LABELS = (("wafer", "Wafer ID"), ("lot", "Lot"), ("pad", "PAD Name"), ("die", "Die"), ("folder", "Folder"))
-GROUP_KINDS = {key for key, _ in GROUP_LABELS}
-WAFER_AGGREGATES = {"average": average_series, "3sigma": three_sigma_series}
+GROUP_KINDS = {key for key, _ in GROUP_LABELS} | {"mark2"}
+WAFER_AGGREGATES = {"mark2_average": average_series, "average": average_series, "3sigma": three_sigma_series}
 TREE_COORDINATE_COLUMNS = ("X (mm)", "Y (mm)")
 TREE_COLUMNS = (
     "Wafer / Spectrum",
@@ -102,7 +102,7 @@ TREE_COLUMNS = (
     "Channel Count",
     "Channel ID",
 )
-TREE_GROUP_COLUMNS = {"wafer": "Wafer ID", "lot": "Lot ID", "pad": "PAD Name", "die": "Die Seq", "folder": "Folder"}
+TREE_GROUP_COLUMNS = {"mark2": TREE_COLUMNS[0], "wafer": "Wafer ID", "lot": "Lot ID", "pad": "PAD Name", "die": "Die Seq", "folder": "Folder"}
 TREE_NUMERIC_COLUMNS = {"Die Seq", "FIELD X", "FIELD Y", "Channel Count"}
 
 
@@ -256,6 +256,7 @@ class SpectraViewerWindow(QMainWindow):
         self.test_flag_values = [0, 1, -1]
         self.test_flag_grouping = ["wafer", "lot", "pad"]
         self._spectra_info_source = None
+        self._mapped_wafer_source = None
         self._spectra_info_reference_columns = None
         self.info_window = None
         self._info_refresh_timer = QTimer(self, singleShot=True, interval=0)
@@ -435,6 +436,8 @@ class SpectraViewerWindow(QMainWindow):
             lambda: self.choose_folder(replace=False)
         )
         self.file_menu.addAction(self.add_spectra_action)
+        self.statistics_action = self.file_menu.addAction("Export Statistical Spectra…", self.choose_statistics)
+        self.statistics_action.setEnabled(False)
 
         self.data_menu = self.menuBar().addMenu("Data")
         self.data_selection_action = self.data_menu.addAction("Data selection…")
@@ -475,7 +478,8 @@ class SpectraViewerWindow(QMainWindow):
         self.analysis_action_group = QActionGroup(self)
         self.analysis_actions = {}
         for key, label in (("original", "Original"), ("residual", "Residual"),
-                           ("average", "Wafer Average"), ("3sigma", "3-Sigma")):
+                           ("average", "Wafer Average"), ("3sigma", "3-Sigma"),
+                           ("mark2_average", "Mark2 Average")):
             action = self.analysis_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(key == "original")
@@ -1041,6 +1045,7 @@ class SpectraViewerWindow(QMainWindow):
             self.group_options.refresh_enabled()
         self.spectra_info_button.setEnabled(bool(spectra))
         self.view_all_action.setEnabled(bool(self._checked_keys))
+        self.statistics_action.setEnabled(bool(self._checked_keys))
         self.test_flag_action.setEnabled(bool(spectra))
         self.copy_wkb_selection_action.setEnabled(self._workbook_selection_source is not None and bool(spectra))
         if not spectra:
@@ -1171,7 +1176,7 @@ class SpectraViewerWindow(QMainWindow):
 
     def _update_tree_sort_headers(self):
         group_by = self.group_by_combo.currentData()
-        primary = {"wafer": "Wafer", "lot": "Lot", "pad": "PAD", "die": "Die", "folder": "Folder"}[group_by]
+        primary = {"wafer": "Wafer", "lot": "Lot", "pad": "PAD", "die": "Die", "folder": "Folder", "mark2": "Mark2"}[group_by]
         header = self.tree.headerItem()
         for column, label in enumerate((f"{primary} / Spectrum", *TREE_COLUMNS[1:])):
             field = self._group_sort_field(column)
@@ -1378,7 +1383,9 @@ class SpectraViewerWindow(QMainWindow):
                     add_groups(item, members, depth + 1)
                 self._set_aggregate_state(item)
 
-        add_groups(self.tree.invisibleRootItem(), self.catalog.grouped(group_by, folder_key=self._folder_key))
+        groups = self.catalog.grouped(group_by, folder_key=self._folder_key,
+                                      mark2_key=lambda s: self.group_options.mark2_caption(s))
+        add_groups(self.tree.invisibleRootItem(), groups)
         if self.catalog.issues:
             errors = self._new_group_item("Load errors", "errors")
             errors.setFlags(errors.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
@@ -1457,6 +1464,12 @@ class SpectraViewerWindow(QMainWindow):
         export = menu.addMenu("Export Checked Spectra…")
         for mode, label in (("original", "Original Folder"), ("wafer", "Wafer Folder"), ("group", "Group Folder")):
             export.addAction(label, lambda _checked=False, mode=mode: self.choose_spectra_export(mode))
+        if self.group_options.mark2["columns"]:
+            from .spectra_statistics import choose_rebuild
+            export.addAction("Mark2 Folder (rebuild SE3.5 from samples)…", lambda: choose_rebuild(self))
+            export.addAction("Mark2 Folder (original files)", lambda: self.choose_spectra_export("mark2"))
+        export.addSeparator()
+        export.addAction("Export Statistical Spectra…", self.choose_statistics)
         export.setEnabled(bool(self._checked_keys) and self._loader is None and self._exporter is None)
         return menu
 
@@ -1477,6 +1490,10 @@ class SpectraViewerWindow(QMainWindow):
             self.map_window.statusBar().showMessage(message)
             self.map_window.statusBar().setToolTip(self.status.toolTip())
 
+    def choose_statistics(self):
+        from .spectra_statistics import choose_export
+        choose_export(self)
+
     def choose_spectra_export(self, layout="original"):
         if self._exporter is not None or not self._checked_keys:
             return
@@ -1494,6 +1511,8 @@ class SpectraViewerWindow(QMainWindow):
         folders = None
         if layout == "wafer":
             folders = {s.path: (s.identity.wafer,) for s in spectra}
+        elif layout == "mark2":
+            folders = {s.path: (self.group_options.mark2_caption(s), s.identity.wafer) for s in spectra}
         elif layout == "group":
             groups = self.group_options.labels()
             folders = {s.path: (self._group_caption(groups.get(s.key, {})) or "Unassigned", s.identity.wafer)
@@ -1553,8 +1572,9 @@ class SpectraViewerWindow(QMainWindow):
         if self._workbook_selection_source is None or self._loader is not None or not self.catalog.spectra:
             return False
         spectra = self.catalog.spectra
-        dialog = self._data_selection_dialog()
+        dialog = None
         try:
+            dialog = self._data_selection_dialog(workbook=True)
             copied = dialog.apply_selection_script(self._workbook_selection_source(), allow_partial=True)
             self._data_selection_view = dialog.view_state()
             checked = set(copied["checked"])
@@ -1563,15 +1583,23 @@ class SpectraViewerWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot copy WKB selection", str(error))
             return False
         finally:
-            dialog.deleteLater()
+            if dialog is not None:
+                dialog.deleteLater()
         self.status.setText(f"Copied WKB selection to {copied['matched']} spectra; {copied['unmatched']} unmatched spectra kept their state.")
         return True
 
-    def _data_selection_dialog(self):
+    def workbook_spectra(self):
+        if self._mapped_wafer_source is None:
+            return self.catalog.spectra
+        from .spectra_info import original_identities
+        return original_identities(self._spectra_workbook_owner._active_raw_frame(),
+                                   self._mapped_wafer_source(), self.catalog.spectra)
+
+    def _data_selection_dialog(self, *, workbook=False):
         from .data_selection import FrameSelectionDialog
         from .sme_spectra import file_metadata_dataframe
         from .match_groups import participation_source_keys
-        spectra = self.catalog.spectra
+        spectra = self.workbook_spectra() if workbook else self.catalog.spectra
         frame = file_metadata_dataframe(spectra)
         ids = participation_source_keys(frame)
         excluded = [key for key, source in zip(ids, spectra) if source.key not in self._checked_keys]
@@ -1601,12 +1629,22 @@ class SpectraViewerWindow(QMainWindow):
 
     def spectra_info(self):
         from .spectra_info import build_spectra_info
-        sources = self.catalog.spectra
+        sources = self.workbook_spectra()
         raw, reference = self._spectra_info_source() if self._spectra_info_source is not None else (None, None)
         defaults = self._spectra_info_reference_columns
         columns = defaults() if defaults is not None else None
         if columns is not None:
             columns = set(columns) | self.info_included_columns
+        if self._mapped_wafer_source is not None and raw is not None:
+            from .match_groups import normalized
+            mapped = self._mapped_wafer_source()
+            if mapped is not raw:
+                wafer = next((c for c in mapped if normalized(c) == "waferid"), None)
+                if wafer is not None:
+                    reference = reference.copy()
+                    reference["New Wafer ID"] = mapped[wafer].to_numpy()
+                    if "New Wafer ID" not in self.info_included_columns:
+                        columns = set(reference.columns) - {"New Wafer ID"}
         return build_spectra_info(raw, reference, sources, checked_keys=self._checked_keys,
                                   visible_keys=self._checked_keys, verify_timestamp=self.verify_spectra_time_action.isChecked(),
                                   flags=self.test_flags, reference_columns=columns)
@@ -1617,7 +1655,7 @@ class SpectraViewerWindow(QMainWindow):
         if self._spectra_info_source is None:
             return None
         raw, _reference = self._spectra_info_source()
-        return group_rows_in_raw_order(raw, self.catalog.spectra,
+        return group_rows_in_raw_order(raw, self.workbook_spectra(),
                                        verify_timestamp=self.verify_spectra_time_action.isChecked())
 
     def open_spectra_info(self):
@@ -1817,6 +1855,10 @@ class SpectraViewerWindow(QMainWindow):
             return
         remaining = {source.key for source in self.catalog.spectra}
         self._checked_keys.intersection_update(remaining)
+        labels = self.group_options.mark2
+        self.group_options.mark2 = {**labels, "records": {
+            key: values for key, values in labels["records"].items()
+            if key in remaining or key in self._unavailable_paths}}
         self._apply_highlights(self.highlighted_keys & remaining)
         self.test_flags = {key: value for key, value in self.test_flags.items()
                            if key in remaining}
@@ -2130,10 +2172,12 @@ class SpectraViewerWindow(QMainWindow):
     @property
     def color_mode(self):
         # A 3σ curve represents multiple files, so retain one wafer/channel key.
+        if self._analysis_mode == "mark2_average":
+            return "mark2"
         return "wafer" if self._analysis_mode in WAFER_AGGREGATES else self._color_mode
 
     def set_color_mode(self, mode):
-        if mode not in ("wafer", "sme", "folder", "testflag", "group"):
+        if mode not in ("wafer", "sme", "folder", "testflag", "group", "mark2"):
             raise ValueError("Unknown spectrum color mode")
         self._color_mode = mode
         self._refresh_plots()
@@ -2177,6 +2221,8 @@ class SpectraViewerWindow(QMainWindow):
     def _color_assignments(self):
         if self.color_mode == "group":
             return self._group_color_labels
+        if self.color_mode == "mark2":
+            return tuple(self.group_options.mark2_caption(s) for s in self.catalog.spectra)
         return frozenset(self.test_flags.items()) if self.color_mode == 'testflag' else None
 
     def _color_key(self, spectrum, channel):
@@ -2186,7 +2232,9 @@ class SpectraViewerWindow(QMainWindow):
             self._color_order.clear()
         mode = self.color_mode
         value = None
-        if mode == "testflag":
+        if mode == "mark2":
+            value = self.group_options.mark2_caption(spectrum)
+        elif mode == "testflag":
             value = str(self.test_flags.get(spectrum.key, 0))
         elif mode == "group":
             value = self._group_color_labels.get(spectrum.key, "Unassigned")
@@ -2328,6 +2376,8 @@ class SpectraViewerWindow(QMainWindow):
                    if self._analysis_mode == "3sigma" else
                    "Average of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength."
                    if self._analysis_mode == "average" else
+                   "Average of checked spectra per Mark2 label and channel."
+                   if self._analysis_mode == "mark2_average" else
                    "Residual = measured − BSL at exact wavelengths; no interpolation or phase wrapping."
                    if self._analysis_mode == "residual" else "Original measured spectrum.")
                 )
@@ -2405,9 +2455,10 @@ class SpectraViewerWindow(QMainWindow):
         self._refresh_group_color_levels()
         self._refresh_folder_levels()
         self.color_by_combo.setToolTip(
+            "Colors follow Mark2 and channel." if self._analysis_mode == "mark2_average" else
             "Colors follow Wafer ID / Lot / PAD and channel in this plot mode."
             if aggregate_by_wafer else
-            "Color by Wafer ID/Lot/PAD, SME file, source Folder, TestFlag or applied Group, with distinct channel colors.")
+            "Color by Wafer ID/Lot/PAD, SME file, source Folder, TestFlag, Group or Mark2, with distinct channel colors.")
         self._legend_angles = {}
         self._color_members = {}
         for source in self.catalog.spectra:

@@ -133,6 +133,15 @@ def create_default_registry():
         "Consolidate NOVA, PMISH, KLA, or CDSEM1 reference exports with checks and provenance.",
         "Reference data tools", create_reference_summary,
     ))
+    def create_organize_tem():
+        from .tem_window import TemWindow
+        return TemWindow()
+
+    registry.register(ComponentSpec(
+        "organize_tem", "Organize TEM",
+        "Record TEM measurements, review site statistics and compare wafers.",
+        "Metrology analysis", create_organize_tem,
+    ))
     return registry
 
 

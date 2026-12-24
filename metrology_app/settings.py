@@ -20,7 +20,7 @@ SETTINGS_PATH = (Path(os.environ["METROLOGY_SETTINGS_PATH"]).expanduser()
 MAX_RECENT_WKBS = 20
 
 DEFAULTS = {
-    "theme": "dark",
+    "theme": "light",
     "resolution": "High",
     "color_map": "turbo",
     "color_range_low": 0.1019607843,

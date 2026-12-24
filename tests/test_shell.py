@@ -242,6 +242,7 @@ class ShellTests(unittest.TestCase):
                 "dynamic_analysis",
                 "auto_weighting_writer",
                 "reference_summary",
+                "organize_tem",
             ],
         )
 
@@ -265,7 +266,7 @@ class ShellTests(unittest.TestCase):
         shell = MainWindow()
         try:
             self.assertEqual(shell.loaded_component_ids, ())
-            self.assertEqual(len(shell.module_buttons), 7)
+            self.assertEqual(len(shell.module_buttons), 8)
             first = shell.open_component("wafer_map")
             second = shell.open_component("wafer_map")
             APP.processEvents()

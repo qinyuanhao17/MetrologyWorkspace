@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionToolButton,
     QStyleOptionViewItem,
     QTableView,
     QTableWidget,
@@ -84,6 +85,8 @@ from .plotting import InteractivePlotWidget, place_legend_above_frame
 from .plotting.sequence_axis import SpanLabelAxis, space_wafer_plot
 from .plotting.wafer_metrics import MetricPlotSettingsLink, WaferMetricPlot
 from .wafer_metrics import DEFAULT_METRIC_PLOTS, METRIC_PLOTS
+from .matching.scatter import scatter_groups, scatter_series
+from .plotting.match_scatter import ScatterLegend
 from .plotting.annotations import attach_point_hover, plain_y_axes, set_plot_statistics
 from .plotting.identity_labels import plot_label_options
 from .settings import (
@@ -394,7 +397,7 @@ class _WaferMetricsModel(DataFrameModel):
             if role == Qt.ItemDataRole.CheckStateRole:
                 return Qt.CheckState.Checked if self.frame.iat[index.row(), index.column()] else Qt.CheckState.Unchecked
             if role == Qt.ItemDataRole.ToolTipRole:
-                if pd.isna(self.frame.iloc[index.row()]["Slope"]):
+                if not getattr(self, "tem", False) and pd.isna(self.frame.iloc[index.row()]["Slope"]):
                     return "Match unavailable: need at least two finite pairs with distinct Raw values."
                 return "Click anywhere in this cell, or press Space, to toggle this measurement set's Match, Trend and Bias plots."
             return None
@@ -402,7 +405,7 @@ class _WaferMetricsModel(DataFrameModel):
 
     def flags(self, index):
         flags = super().flags(index)
-        if index.isValid() and self.frame.columns[index.column()] == "Draw" and pd.notna(self.frame.iloc[index.row()]["Slope"]):
+        if index.isValid() and self.frame.columns[index.column()] == "Draw" and (getattr(self, "tem", False) or pd.notna(self.frame.iloc[index.row()]["Slope"])):
             flags |= Qt.ItemFlag.ItemIsUserCheckable
         return flags
 
@@ -416,6 +419,25 @@ class _WaferMetricsModel(DataFrameModel):
         self.dataChanged.emit(index, index, [role])
         self.checkedChanged.emit(index.row(), checked)
         return True
+
+
+class _OrganizeTemButton(QToolButton):
+    """Use the toolbar split style with an inert arrow and no popup actions."""
+
+    def __init__(self):
+        super().__init__(text="Organize TEM", objectName="primary")
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        option.features |= QStyleOptionToolButton.ToolButtonFeature.HasMenu
+
+    def hitButton(self, position):
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ToolButton, option, QStyle.SubControl.SC_ToolButtonMenu, self)
+        return not arrow.contains(position) and super().hitButton(position)
 
 
 class _DrawCellDelegate(QStyledItemDelegate):
@@ -668,6 +690,7 @@ class _MatchPlotWidget(InteractivePlotWidget):
         plot.setTitle(None)
         plot.layout.setRowFixedHeight(0, self.HEADER_HEIGHT)
 
+        self.series_legend = None
         self.heading = QWidget(self)
         heading_layout = QHBoxLayout(self.heading)
         heading_layout.setContentsMargins(42, 0, 8, 0)
@@ -684,7 +707,25 @@ class _MatchPlotWidget(InteractivePlotWidget):
         heading_layout.addWidget(self.title_label, 3)
         heading_layout.addWidget(self.formula_label, 2)
 
+    def show_series(self, title, series, raw, reference, rows, dies):
+        if self.series_legend is None:
+            self.series_legend = ScatterLegend(self)
+        self.heading.hide()
+        legend = self.series_legend
+        legend.draw(self, title, series, raw, reference, rows, dies)
+        height = 34 + max(1, min(3, len(series))) * max(20, legend.table.sizeHintForRow(0))
+        self.getPlotItem().layout.setRowFixedHeight(0, height)
+        legend.setGeometry(0, 0, self.width(), height)
+        legend.show()
+        legend.raise_()
+
     def set_match_heading(self, title, formula):
+        if self.series_legend is not None:
+            self.series_legend.hide()
+            self.series_legend.deleteLater()
+            self.series_legend = None
+            self.heading.show()
+            self.getPlotItem().layout.setRowFixedHeight(0, self.HEADER_HEIGHT)
         self.title_label.setText(str(title))
         self.formula_label.setText(str(formula))
 
@@ -694,6 +735,8 @@ class _MatchPlotWidget(InteractivePlotWidget):
             return
         self.heading.setGeometry(0, 0, self.width(), self.HEADER_HEIGHT)
         self.heading.raise_()
+        if self.series_legend is not None:
+            self.series_legend.resize(self.width(), self.series_legend.height())
 
 
 class _TrendPlotWidget(InteractivePlotWidget):
@@ -805,6 +848,7 @@ class MatchingWindow(QMainWindow):
         self._parameter_order = []
         self._displayed_raw_mode = "preview"
         self._raw_sources = {"preview": "No data", "final": "No data"}
+        self._multi_scatter_stages = set()
         self._trend_card_state = {}
         self._statistics_state = {}
         self._plot_layout_states = {}
@@ -868,7 +912,11 @@ class MatchingWindow(QMainWindow):
         self.metric_highlighting = _metric_highlighting_limits()
         self.trend_axis_mode = "auto"
         self._recent_wkb_paths = list(recent_wkb_paths())
+        from .tem_match_ui import TemController
+        self.tem = TemController(self)
+        self.tem_radius = None
         self.reference_model = SheetModel()
+        self.reference_model.tem = self.tem
         self.raw_model = SheetModel()
         self.final_raw_model = SheetModel()
         self.mark2_model = SheetModel()
@@ -939,6 +987,8 @@ class MatchingWindow(QMainWindow):
     def apply_workbook_note_theme(self, theme):
         if self._workbook_note_window is not None:
             self._workbook_note_window.apply_note_theme(theme)
+        if self.tem.child:
+            apply_theme(self.tem.child, theme)
 
     def require_workbook_note_closed(self):
         if self._workbook_note_window is None:
@@ -981,6 +1031,8 @@ class MatchingWindow(QMainWindow):
                  "trend_axis_settings": {"ratio": self.second_axis_ratio, "mode": self.trend_axis_mode},
                  "grouping_state": capture(self.group_controls.state),
                  "draft": not (self._analysis_current or self._group_only_pending) or self.result is None or not mappings or bool(any(self._input_sheet_errors.values()))}
+        if self.tem.active:
+            state["tem"] = self.tem.snapshot()
         ui = {"mapping_choices": self._mapping_state(),
               "manual_type1_mappings": self._manual_type1_mappings,
               "filename_fields": dict(self._filename_fields),
@@ -1003,6 +1055,7 @@ class MatchingWindow(QMainWindow):
               "plot_layouts": capture(self._plot_layout_states),
               "plot_labels": capture(self._plot_label_options),
               "expand_wafer_ids": self.expand_wafer_ids.isChecked(),
+              "multi_scatter_stages": sorted(self._multi_scatter_stages),
               "trend_cards": [[list(key), value] for key, value in self._trend_card_state.items()],
               "statistics": [[list(key), value] for key, value in self._statistics_state.items()]}
         if self._grr_scope is not None:
@@ -1056,6 +1109,9 @@ class MatchingWindow(QMainWindow):
             raise ValueError("Close this Workbook’s Note window before switching workbooks.")
         workbook_notes = WorkbookNoteStore(snapshot.states.get(WORKBOOK_NOTES_SCOPE))
         workbook_type = normalize_workbook_type(snapshot.states["match"].get("workbook_type", "type1"))
+        if workbook_type == "type2" and snapshot.states["match"].get("match_type") == "TEM":
+            from .tem_match import validate_state
+            validate_state(snapshot.states["match"].get("tem", {}))
         saved_card_sources = card_sources(snapshot.states["match"].get("card_sources"))
         matching_keys = normalized_matching_keys(snapshot.states["match"].get("matching_keys"))
         from .wafer_id_mapping import config as wafer_mapping_config
@@ -1065,6 +1121,9 @@ class MatchingWindow(QMainWindow):
         metric_limits = _metric_highlighting_limits(snapshot.states.get("match_ui", {}).get("metric_highlighting"))
         plot_layouts = normalize_plot_layouts(snapshot.states.get("match_ui", {}).get("plot_layouts"))
         labels = plot_label_options(snapshot.states.get("match_ui", {}).get("plot_labels"))
+        multi_scatter = snapshot.states.get("match_ui", {}).get("multi_scatter_stages", [])
+        if not isinstance(multi_scatter, list) or any(stage not in ("preview", "final") for stage in multi_scatter):
+            raise ValueError("Invalid multi-series scatter stages.")
         expanded = snapshot.states.get("match_ui", {}).get("expand_wafer_ids", False)
         if type(expanded) is not bool:
             raise ValueError("Invalid Expand Wafers setting.")
@@ -1140,7 +1199,11 @@ class MatchingWindow(QMainWindow):
             from .spectra_workbook import close_children
             close_children(self)
         self._close_stage_workspaces(tuple(self._stage_windows))
+        self.tem.reset(snapshot.states["match"].get("tem", {}))
         self.workbook_type = workbook_type
+        if workbook_type == "type2":
+            with QSignalBlocker(self.match_type):
+                self.match_type.setCurrentText("TEM" if snapshot.states["match"].get("match_type") == "TEM" else "Reference")
         self._card_sources = saved_card_sources
         self.matching_keys = matching_keys
         self.wafer_id_mapping = wafer_mapping
@@ -1174,6 +1237,7 @@ class MatchingWindow(QMainWindow):
                                   if name not in ("match", "match_ui", "recovery", WORKBOOK_NOTES_SCOPE)}
         self._workbook_notes = workbook_notes
         self._workspace_frames = {name: frame.copy() for name, frame in snapshot.frames.items() if "." in name}
+        self._multi_scatter_stages = set(multi_scatter)
         self._trend_card_state = {tuple(key): value for key, value in snapshot.states.get("match_ui", {}).get("trend_cards", [])}
         self._statistics_state = {tuple(key): bool(value) for key, value in snapshot.states.get("match_ui", {}).get("statistics", [])}
         self._plot_layout_states = plot_layouts
@@ -1204,7 +1268,11 @@ class MatchingWindow(QMainWindow):
         """Apply one Workbook-wide policy without intermediate recalculations."""
         settings = normalized_analysis_settings({"workbook_type": self.workbook_type, **settings})
         changed_type = self.workbook_type != settings["workbook_type"]
+        if self.workbook_type == settings["workbook_type"] == "type2":
+            settings["match_type"] = self.match_type.currentText()
         self.workbook_type = settings["workbook_type"]
+        with QSignalBlocker(self.match_type):
+            self.match_type.setCurrentText(settings["match_type"])
         self._update_workbook_type_ui()
         mapping_state = self._mapping_state()
         changed_stage = self.result_mode.currentText().lower() != settings["result_mode"]
@@ -1277,7 +1345,7 @@ class MatchingWindow(QMainWindow):
                                      ("preview_map", "preview_map_frame"), ("final_map", "final_map_frame"),
                                      ("preview_dynamic", "preview_dynamic_frame"), ("final_dynamic", "final_dynamic_frame")):
                 setattr(self, attribute, snapshot.frames.get(name, pd.DataFrame() if name.endswith("raw") else None))
-            self.match_type.setCurrentText("Reference" if self.workbook_type == "type2" else state.get("match_type", "KLA"))
+            self.match_type.setCurrentText("Reference" if self.workbook_type == "type2" and state.get("match_type") != "TEM" else state.get("match_type", "KLA"))
             self.result_mode.setCurrentText(state.get("result_mode", "preview").title())
             self._show_raw_mode(self.result_mode.currentText().lower())
             self._primary_bias_mode = state.get("bias_mode", "absolute")
@@ -1352,6 +1420,9 @@ class MatchingWindow(QMainWindow):
         self.mode_tabs.addTab("Final")
         mode_row.addWidget(self.mode_tabs)
         mode_row.addStretch()
+        self.organize_tem = _OrganizeTemButton()
+        self.organize_tem.clicked.connect(self.tem.open)
+        self.organize_tem.hide()
         self.correlation_button = QToolButton(
             text="Open Correlation and Trend", objectName="primary"
         )
@@ -1416,6 +1487,7 @@ class MatchingWindow(QMainWindow):
         toolbar.addWidget(indicator, 0, 1)
         toolbar.addLayout(mode_row, 1, 0)
         toolbar.addWidget(self.spectra_button, 1, 1, Qt.AlignmentFlag.AlignHCenter)
+        toolbar.addWidget(self.organize_tem, 1, 2, Qt.AlignmentFlag.AlignRight)
         for button, kind, stage in ((self.correlation_button, "correlation", None),
                                     (self.preview_dynamic_button, "dynamic", "preview"),
                                     (self.final_dynamic_button, "dynamic", "final"),
@@ -1720,9 +1792,9 @@ class MatchingWindow(QMainWindow):
             except ValueError as error:
                 QMessageBox.warning(self, "Cannot plot Groups", str(error))
 
-    def selection_script(self):
+    def selection_script(self, *, spectra=False):
         from .data_selection import selection_frame
-        from .match_groups import GroupPlan
+        from .match_groups import GroupPlan, normalized
         from .selection_script import export_script, selection_view
         raw = self._effective_raw_frame()
         if raw.empty:
@@ -1731,7 +1803,14 @@ class MatchingWindow(QMainWindow):
                      else self.reference_frame if len(self.reference_frame) == len(raw) else None)
         flags = self.group_controls.order_model.flags_frame(len(raw))
         plan = GroupPlan(raw, flags, self.group_controls.state, reference)
-        return export_script(selection_frame(plan), {"checked": list(plan.included_rows),
+        frame = selection_frame(plan)
+        if spectra:
+            # Keep the WKB participation calculation, but address the original SME.
+            literal = self._active_raw_frame()
+            for column in literal:
+                if normalized(column) == "waferid":
+                    frame[f"Raw Data / {column}"] = literal[column].to_numpy()
+        return export_script(frame, {"checked": list(plan.included_rows),
                              **selection_view(plan.state["data_selection"])})
 
     def _chart_records(self):
@@ -1752,7 +1831,7 @@ class MatchingWindow(QMainWindow):
         identifiers = participation_ids(raw, previous)
         excluded = set((previous or {}).get("excluded", ()))
         if previous is None:
-            included = set(self.result.source_rows)
+            included = set(self.result.group_plan.point_selected_rows if self.tem.active else self.result.source_rows)
             excluded.update(key for row, key in enumerate(identifiers) if row not in included)
         changed = {row for row in rows if 0 <= row < len(raw) and (identifiers[row] in excluded) == checked}
         if not changed:
@@ -1866,6 +1945,8 @@ class MatchingWindow(QMainWindow):
         if had_result:
             self._show_mapping_results()
         self._update_mode_actions()
+        if self.tem.active:
+            self._analysis_current = False
         self._update_state()
         if had_result and self.analyze_button.isEnabled():
             try:
@@ -1965,6 +2046,7 @@ class MatchingWindow(QMainWindow):
             "Raw Data", "Rows are matched to Reference from top to bottom.", self.raw_model
         )
         inputs.addWidget(self.order_stack)
+        self.reference_view.customContextMenuRequested.connect(self.tem.table_menu)
         inputs.addWidget(self.reference_card)
         inputs.addWidget(self.raw_card)
         inputs.setSizes([280, 570, 650])
@@ -2054,6 +2136,11 @@ class MatchingWindow(QMainWindow):
         self.mapping_size = _label("", "hint")
         mapping_footer.addWidget(self.mapping_size)
         mapping_footer.addStretch()
+        self.tem_errors = QCheckBox("Show TEM Error Bars")
+        self.tem_errors.setToolTip("Show TEM error bars in Trend. TEM Radius has its own Plot Settings.")
+        self.tem_errors.toggled.connect(self.tem.set_show_errors)
+        self.tem_errors.hide()
+        mapping_footer.addWidget(self.tem_errors)
         mapping_layout.addLayout(mapping_footer)
         self.card_source_controls = CardSourceControls(self)
         mapping_layout.addWidget(self.card_source_controls)
@@ -2071,6 +2158,10 @@ class MatchingWindow(QMainWindow):
         self.setup_splitter.addWidget(inputs)
         self.setup_splitter.addWidget(self.mapping_card)
         self.setup_splitter.addWidget(self.results_panel)
+        self._setup_handles = (self.setup_splitter.handle(1), self.setup_splitter.handle(2))
+        self._setup_drag = None
+        for handle in self._setup_handles:
+            handle.installEventFilter(self)
         self.setup_splitter.setSizes([430, 190, 520])
         self.setup_splitter.setMinimumHeight(1120)
 
@@ -2095,7 +2186,10 @@ class MatchingWindow(QMainWindow):
         if isinstance(model, SheetModel):
             guidance += ("\nRow 1 = headers · Ctrl+V paste · Ctrl+Shift+V replace table"
                          " · Ctrl+Z undo.")
-        heading.addWidget(help_title_label(title, guidance))
+        label = help_title_label(title, guidance)
+        if model is self.reference_model:
+            self.reference_title = label
+        heading.addWidget(label)
         heading.addStretch()
         if action is not None:
             heading.addWidget(action)
@@ -2522,6 +2616,8 @@ class MatchingWindow(QMainWindow):
         mapping_state = self._mapping_state()
         self.reference_frame = frame.reset_index(drop=True)
         self._load_input_sheet(self.reference_model, source_frame)
+        if self.tem.active:
+            self.tem.refresh(edited=True)
         self._input_sheet_errors["reference"] = ""
         self.reference_source.setText(self._source_text(source, self.reference_frame))
         self._refresh_selection_columns_warning()
@@ -2610,6 +2706,8 @@ class MatchingWindow(QMainWindow):
         self._input_sheet_errors[name] = error
         if name == "reference":
             self.reference_frame = frame
+            if self.tem.active and not error:
+                self.tem.refresh(edited=True)
             source = self.reference_source
         elif name == "final_raw":
             self.final_match_frame = frame
@@ -2934,6 +3032,26 @@ class MatchingWindow(QMainWindow):
         if hasattr(self, "document"):
             self.document.refresh_identity()
 
+    def _toggle_multi_scatter(self, enabled):
+        stage = self.result_mode.currentText().lower()
+        if enabled:
+            self._multi_scatter_stages.add(stage)
+        else:
+            self._multi_scatter_stages.discard(stage)
+        if self._analysis_current and self.result is not None and self.result.result_mode == stage:
+            for parameter, group in self.plot_groups.items():
+                if "source_data" in group:
+                    self._draw_match_scatter(parameter, group, group["source_data"])
+        self.document.refresh_identity()
+
+    def _scatter_scope(self):
+        stage = self.workbook.result_mode
+        source = self.workbook.card_sources[stage]
+        if (self.workbook.workbook_type == "type2" and stage in self._multi_scatter_stages
+                and source["mode"] == "group"):
+            return source["scope"]
+        return None
+
     def _card_source_changed(self, source):
         stage = self.result_mode.currentText().lower()
         if source == self._card_sources[stage]:
@@ -2948,7 +3066,10 @@ class MatchingWindow(QMainWindow):
         self._group_only_pending = False
         self._clear_mapping_results()
         self.card_source_controls.refresh()
-        self._set_status("Card source changed. Run analysis to apply.", warning=True)
+        if self.tem.active:
+            self._analysis_input_changed()
+        else:
+            self._set_status("Card source changed. Run analysis to apply.", warning=True)
         self.document.refresh_identity()
 
     def _refresh_mark2_size(self):
@@ -3311,6 +3432,14 @@ class MatchingWindow(QMainWindow):
         ]
         if self.workbook_type == "type2":
             reference_columns = [name for name in reference_columns if name not in id_fields]
+        if self.tem.active:
+            from .tem_match import parameters
+            reference_columns = [c for c in parameters(self.reference_frame) if c not in id_fields
+                                 and (c in reference_columns or self.reference_frame[c].replace("", pd.NA).isna().all())]
+            for name in reference_columns:
+                if name.casefold() in raw_names and len(raw_names[name.casefold()]) == 1:
+                    suggestion_by_reference.setdefault(name, ParameterMapping(name, name, raw_names[name.casefold()][0]))
+            self.tem.refresh()
         self._mapping_candidates = tuple(reference_columns)
         reference_columns = [column for column in reference_columns if column not in self._removed_mapping_columns]
         rows = [state for state in selected_rows if state["reference_column"] in reference_columns]
@@ -3320,6 +3449,7 @@ class MatchingWindow(QMainWindow):
         self.mapping_table.blockSignals(True)
         self.mapping_table.setColumnHidden(MAPPING_UNIT_COLUMN, self.workbook_type == "type2")
         self.mapping_table.setRowCount(len(rows))
+        error_choices = self.tem.error_choices() if self.tem.active else []
         for row, mapping_state in enumerate(rows):
             reference_column = mapping_state["reference_column"]
             default_name = (
@@ -3384,6 +3514,14 @@ class MatchingWindow(QMainWindow):
             )
             self.mapping_table.setCellWidget(row, 3, raw_picker)
             self._mapping_cell_context_menu(raw_picker)
+            if self.tem.active:
+                raw_picker.setObjectName("temMappingPicker")
+                for side in range(2):
+                    column = MAPPING_UNIT_COLUMN + 1 + side
+                    picker = self.tem.error_picker(reference_column, side, error_choices, column)
+                    picker.setObjectName("temMappingPicker")
+                    self.mapping_table.setCellWidget(row, column, picker)
+                    self._mapping_cell_context_menu(picker)
             limit_cell = QWidget()
             limit_layout = QHBoxLayout(limit_cell)
             limit_layout.setContentsMargins(4, 0, 4, 0)
@@ -3393,6 +3531,7 @@ class MatchingWindow(QMainWindow):
             show_limit.setAccessibleName(f"Show Bias limit for {reference_column}")
             show_limit.setChecked(mapping_state.get("show_bias_limit", False))
             limit_spin = QDoubleSpinBox(objectName="biasLimit")
+            limit_spin.setProperty("temMapping", self.tem.active)
             limit_spin.setDecimals(6)
             limit_spin.setRange(0, float(np.finfo(float).max))
             limit_spin.setSingleStep(.1)
@@ -3465,6 +3604,9 @@ class MatchingWindow(QMainWindow):
             widget.installEventFilter(self)
 
     def eventFilter(self, watched, event):
+        if (self.workbook_type == "type2" and watched in getattr(self, "_setup_handles", ())
+                and self._drag_setup_handle(watched, event)):
+            return True
         # Handle the editor's event before QAbstractSpinBox can route it to
         # its built-in text menu. Child wrappers need no Python signal slots.
         if event.type() == QEvent.Type.ContextMenu and isinstance(watched, QWidget):
@@ -3641,7 +3783,8 @@ class MatchingWindow(QMainWindow):
                 item = self.mapping_table.item(row, column)
                 value = None if summary is None else summary[field]
                 if value is None or pd.isna(value):
-                    text = ""
+                    text = ("N/A" if self.tem.active and summary is not None
+                            and field in ("Slope", "Intercept", "R²") else "")
                 elif isinstance(value, (float, np.floating)):
                     text = f"{float(value):.8g}"
                 else:
@@ -3802,7 +3945,10 @@ class MatchingWindow(QMainWindow):
                     widget.deleteLater()
         self.plot_groups.clear()
         self.results_panel.setMinimumHeight(520)
-        self.setup_splitter.setMinimumHeight(1120)
+        if self.workbook_type == "type2":
+            self._size_type2_panels(*self.setup_splitter.sizes()[:2])
+        else:
+            self.setup_splitter.setMinimumHeight(1120)
 
     def _show_empty_plot_hint(self, text):
         self._clear_plot_groups()
@@ -3827,6 +3973,8 @@ class MatchingWindow(QMainWindow):
         self._update_state()
 
     def _update_state(self, *_):
+        if self.tem_radius and not self._analysis_current:
+            self.tem_radius.refresh()
         has_reference = not self.reference_frame.empty
         if hasattr(self, "card_source_controls"):
             if self.card_source_controls.mode.currentData() == "manual":
@@ -3834,7 +3982,8 @@ class MatchingWindow(QMainWindow):
             else:
                 self.card_source_controls.refresh_offset()
         if hasattr(self, "mapping_size"):
-            count = self.mapping_table.columnCount() - self.mapping_table.isColumnHidden(MAPPING_UNIT_COLUMN)
+            count = sum(not self.mapping_table.isColumnHidden(i)
+                        for i in range(self.mapping_table.columnCount()))
             self.mapping_size.setText(
                 f"{self.mapping_table.rowCount():,} rows × {count} columns")
         raw_frame = self._active_raw_frame()
@@ -3921,6 +4070,11 @@ class MatchingWindow(QMainWindow):
             message = "Ready to run. Rows will be matched by the selected ID fields."
         else:
             message = "Ready to run. Rows will be matched from top to bottom."
+        if self.tem.active:
+            message = message.replace("Reference", "TEM Data")
+            if self.tem.negative:
+                message = (message + " " if warning else "") + self.tem.negative
+                warning = True
         self._set_status(message, warning=warning)
 
     def _set_status(self, message, warning=False):
@@ -3950,6 +4104,38 @@ class MatchingWindow(QMainWindow):
         self.group_controls.mark2_file_buttons.setVisible(type2)
         self.manage_mark2_action.setVisible(type2)
         self._refresh_mark2_table()
+        if self.tem.active and self.tem_radius is None:
+            from .tem_radius_ui import RadiusPage
+            self.tem_radius = RadiusPage(self)
+            tabs.insertTab(metrics_index + 1, self.tem_radius, "TEM Radius")
+            tabs.currentChanged.connect(self.tem_radius.refresh)
+        if self.tem_radius is not None:
+            tabs.setTabVisible(tabs.indexOf(self.tem_radius), self.tem.active)
+        self.organize_tem.setVisible(self.tem.active)
+        self.tem_errors.setVisible(self.tem.active)
+        with QSignalBlocker(self.tem_errors):
+            self.tem_errors.setChecked(self.tem.state.get("show_errors", True))
+        # Keep logical result indices stable for all workbook modes.
+        table = self.mapping_table
+        table.setColumnCount(MAPPING_UNIT_COLUMN + 1 + (2 if self.tem.active else 0))
+        if self.tem.active:
+            table.verticalHeader().setDefaultSectionSize(38)
+        else:
+            table.verticalHeader().resetDefaultSectionSize()
+        if self.tem.active:
+            header = table.horizontalHeader()
+            for side, label in enumerate(("PosError", "NegError")):
+                column = MAPPING_UNIT_COLUMN + 1 + side
+                table.setHorizontalHeaderItem(column, QTableWidgetItem(label))
+                table.setColumnWidth(column, 155)
+                header.moveSection(header.visualIndex(column), 4 + side)
+        self.reference_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu if self.tem.active
+                                                  else Qt.ContextMenuPolicy.DefaultContextMenu)
+        self.tem.title()
+        reference_name = "TEM Data" if self.tem.active else "Reference"
+        self.matching_conditions.reference_label.setText(reference_name + " matching fields")
+        self.matching_conditions.lists["reference"].setAccessibleName(reference_name + " matching fields")
+        self.mapping_table.horizontalHeaderItem(2).setText(reference_name + " column")
         self.matching_conditions.setVisible(type2)
         self.match_type_menu.menuAction().setVisible(not type2)
         self.mapping_table.setColumnHidden(8, type2)
@@ -3961,28 +4147,65 @@ class MatchingWindow(QMainWindow):
         self._apply_matching_settings_expansion()
         self._sync_matching_fields()
 
+    def _size_type2_panels(self, inputs, settings):
+        """Grow the scrollable page rather than borrowing height from another panel."""
+        inputs = max(self.inputs_splitter.minimumHeight(), inputs)
+        settings = max(self.mapping_card.minimumHeight(), min(settings, self.mapping_card.maximumHeight()))
+        results = self.results_panel.minimumHeight()
+        splitter = self.setup_splitter
+        splitter.setFixedHeight(inputs + settings + results + 2 * splitter.handleWidth())
+        splitter.setSizes([inputs, settings, results])
+
+    def _drag_setup_handle(self, handle, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            index = self._setup_handles.index(handle) if self.matching_settings_toggle.isChecked() else 0
+            self._setup_drag = (index, event.globalPosition().y(), self.setup_splitter.sizes()[:2])
+            return True
+        if self._setup_drag is None:
+            return False
+        if kind == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+            index, start, original = self._setup_drag
+            sizes = original.copy()
+            sizes[index] += round(event.globalPosition().y() - start)
+            self._size_type2_panels(*sizes)
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            index, _, original = self._setup_drag
+            self._setup_drag = None
+            height = self.setup_splitter.sizes()[index]
+            if height != original[index]:
+                if index == 1:
+                    self._matching_settings_expanded_size = height
+                self.document.refresh_identity()
+            return True
+        return False
+
     def _apply_matching_settings_expansion(self):
-        expanded = self.workbook_type == "type1" or self.matching_settings_toggle.isChecked()
+        type2 = self.workbook_type == "type2"
+        expanded = not type2 or self.matching_settings_toggle.isChecked()
+        inputs = self.setup_splitter.sizes()[0]
         self.matching_settings_body.setVisible(expanded)
         if expanded:
             self.mapping_card.setMaximumHeight(16_777_215)
-            self.mapping_card.setMinimumHeight(560 if self.workbook_type == "type2" else 170)
+            self.mapping_card.setMinimumHeight(560 if type2 else 170)
         else:
             margins = self.mapping_card.layout().contentsMargins()
             height = self.matching_settings_bar.sizeHint().height() + margins.top() + margins.bottom()
             self.mapping_card.setFixedHeight(height)
+        if type2:
+            self._size_type2_panels(inputs, self._matching_settings_expanded_size)
+        elif self.setup_splitter.minimumHeight() == self.setup_splitter.maximumHeight():
+            # Returning from Type2 restores the ordinary Type1 splitter.
+            self.setup_splitter.setMaximumHeight(16_777_215)
+            self.setup_splitter.setMinimumHeight(1120)
 
     def _matching_settings_expansion_changed(self, expanded):
         if self.workbook_type != "type2":
             return
-        sizes = self.setup_splitter.sizes()
         if not expanded:
-            self._matching_settings_expanded_size = max(450, sizes[1])
+            self._matching_settings_expanded_size = max(450, self.setup_splitter.sizes()[1])
         self._apply_matching_settings_expansion()
-        target = self._matching_settings_expanded_size if expanded else self.mapping_card.maximumHeight()
-        self.setup_splitter.setSizes([sizes[0], target,
-                                     max(self.results_panel.minimumHeight(), sizes[2] + sizes[1] - target)])
-        self._resize_results_for_plot_groups()
         if hasattr(self, "document"):
             self.document.refresh_identity()
 
@@ -4017,13 +4240,15 @@ class MatchingWindow(QMainWindow):
             alignment = align_reference(self.reference_frame, self._effective_raw_frame(), self.matching_keys)
             self._id_match_error = ""
             self._id_alignment = alignment
-            self.matching_conditions.status.setText(alignment.message)
+            self.matching_conditions.status.setText(alignment.message.replace("Reference", "TEM Data")
+                                                    if self.tem.active else alignment.message)
             self.matching_conditions.status.setToolTip(alignment.details)
             return alignment.reference
         except ValueError as error:
             self._id_match_error = str(error)
             self._id_alignment = None
-            self.matching_conditions.status.setText(str(error))
+            self.matching_conditions.status.setText(str(error).replace("Reference", "TEM Data")
+                                                    if self.tem.active else str(error))
             self.matching_conditions.status.setToolTip(str(error))
             if strict:
                 raise
@@ -4051,6 +4276,7 @@ class MatchingWindow(QMainWindow):
             card_sources=self._card_sources,
             wafer_id_mapping=self.wafer_id_mapping,
             match_type=self.match_type.currentText(),
+            tem=self.tem.snapshot() if self.tem.active else None,
             result_mode=self.result_mode.currentText().lower(),
             bias_mode=self._primary_bias_mode,
             bias_limit=self._default_bias_limit,
@@ -4613,7 +4839,7 @@ class MatchingWindow(QMainWindow):
 
     def _single_stage_window(self):
         """TEM keeps one analysis window at a time; KLA and NOVA allow all."""
-        return str(self.match_type.currentText()).strip().upper() == "TEM"
+        return self.workbook_type == "type1" and str(self.match_type.currentText()).strip().upper() == "TEM"
 
     def _workspace_data_follows_workbook(self):
         """KLA and NOVA derive Map/Dynamic from the workbook's Raw Data.
@@ -4673,6 +4899,7 @@ class MatchingWindow(QMainWindow):
             str(self.match_type.currentText()),
             self._matching_key_signature(),
             deepcopy(self._card_sources),
+            deepcopy(self.tem.state.get("excluded")) if self.tem.active else None,
         )
 
     @staticmethod
@@ -5647,6 +5874,7 @@ class MatchingWindow(QMainWindow):
         if not self.document.confirm_close():
             event.ignore()
             return
+        self.tem.reset({})
         from .spectra_workbook import close_children
         close_children(self)
         for window in self._bias_die_maps.values():
@@ -5937,6 +6165,8 @@ class MatchingWindow(QMainWindow):
         self._plot_layout_identity_timer.start()
 
     def _publish_match_statistics(self):
+        if self.tem_radius:
+            self.tem_radius.refresh()
         if self.workbook_type == "type2":
             return
         layouts = {parameter: variants[WAFER_STATISTICS_LAYOUT]
@@ -6077,6 +6307,8 @@ class MatchingWindow(QMainWindow):
                      and group.get("source_card") == source_card
                      and data.equals(group.get("source_data")))
         if same_data and group.get("source_identity") == identity:
+            if self._scatter_scope() or group["plots"]["match"].series_legend is not None:
+                self._draw_match_scatter(parameter, group, data)
             self._draw_bias_limit(parameter)
             return
         if group is None:
@@ -6304,6 +6536,57 @@ class MatchingWindow(QMainWindow):
         return (counts.get("match") == 2 and counts.get("trend") == 2
                 and all(counts.get(name, 1) == 1 for name in ("bias", "bias-percent")))
 
+    def _draw_match_scatter(self, parameter, group, data, *, reuse=False):
+        """Repaint just Match when the display option changes, keeping Trend and Bias intact."""
+        match_plot = group["plots"]["match"]
+        result = group.get("result", self.result)
+        indices, dies_all, _ = group["annotation_data"]
+        dies = np.asarray(dies_all, dtype=object)
+        rows = np.asarray(data["Source row"] if "Source row" in data else result.source_rows, dtype=int)
+        raw = data["Raw"].to_numpy(float)
+        reference = data["Reference"].to_numpy(float)
+        scope = self._scatter_scope() if result is self.result else None
+        if scope or match_plot.series_legend is not None or not reuse:
+            match_plot.clear()
+            match_plot._selectable_points.clear()
+            reuse = False
+        if scope:
+            series = scatter_series(result.group_plan, scope, rows, raw, reference, PLOT_LIMIT)
+            if series:
+                match_plot.show_series(parameter, series, raw, reference, rows, dies)
+                match_plot.getViewBox().updateAutoRange()
+                return
+
+        fit_card = group.get("fit_card") or result.card(parameter)
+        raw, reference = raw[indices], reference[indices]
+        valid = np.isfinite(raw) & np.isfinite(reference)
+        fit_text = ""
+        if reuse:
+            points = match_plot.listDataItems()[0]
+            points.setData(raw[valid], reference[valid])
+        else:
+            points = match_plot.plot(raw[valid], reference[valid], pen=None, symbol="o", symbolSize=5,
+                                     symbolBrush=CORRELATION_POINT_COLOR, symbolPen=None)
+        attach_point_hover(points, dies[indices][valid])
+        match_plot.set_point_rows(points.scatter, rows[indices][valid])
+        if valid.any() and np.isfinite(fit_card.slope) and np.isfinite(fit_card.intercept):
+            low, high = float(np.min(raw[valid])), float(np.max(raw[valid]))
+            x_line = np.array([low, high])
+            y_line = fit_card.slope * x_line + fit_card.intercept
+            if reuse:
+                match_plot.listDataItems()[1].setData(x_line, y_line)
+            else:
+                match_plot.plot(x_line, y_line, pen=pg.mkPen(CORRELATION_FIT_COLOR, width=2))
+            intercept_sign = "+" if fit_card.intercept >= 0 else "-"
+            fit_text = (
+                f"y = {fit_card.slope:.6g}x {intercept_sign} "
+                f"{abs(fit_card.intercept):.6g}"
+            )
+            if np.isfinite(fit_card.r_squared):
+                fit_text += f"\nR² = {fit_card.r_squared:.6g}"
+        match_plot.set_match_heading(parameter, fit_text)
+        match_plot.getViewBox().updateAutoRange()
+
     def _draw_parameter_group(self, parameter, group, *, refresh="full", data=None):
         """Paint one parameter card.
 
@@ -6323,7 +6606,6 @@ class MatchingWindow(QMainWindow):
                     if grouped or result.group_plan.mark2_enabled or collect or result.group_plan.state["trend_order"] == "wafers"
                     else result.series(parameter))
         card = result.card(parameter)
-        fit_card = group.get("fit_card", card)
         mapping = next(
             (
                 candidate
@@ -6418,36 +6700,12 @@ class MatchingWindow(QMainWindow):
                 axis.refresh()
 
         match_plot = plots["match"]
-        valid = np.isfinite(raw) & np.isfinite(reference)
-        if not axes_only and not sequence_only:
-            fit_text = ""
-            if values_only:
-                points = match_plot.listDataItems()[0]
-                points.setData(raw[valid], reference[valid])
-            else:
-                points = match_plot.plot(raw[valid], reference[valid], pen=None, symbol="o", symbolSize=5,
-                                         symbolBrush=CORRELATION_POINT_COLOR, symbolPen=None)
-            attach_point_hover(points, np.asarray(dies_all, dtype=object)[indices][valid])
-            match_plot.set_point_rows(points.scatter, chart_rows[valid])
-            if valid.any() and np.isfinite(fit_card.slope) and np.isfinite(fit_card.intercept):
-                low, high = float(np.min(raw[valid])), float(np.max(raw[valid]))
-                x_line = np.array([low, high])
-                y_line = fit_card.slope * x_line + fit_card.intercept
-                if values_only:
-                    match_plot.listDataItems()[1].setData(x_line, y_line)
-                else:
-                    match_plot.plot(x_line, y_line, pen=pg.mkPen(CORRELATION_FIT_COLOR, width=2))
-                intercept_sign = "+" if fit_card.intercept >= 0 else "-"
-                fit_text = (
-                    f"y = {fit_card.slope:.6g}x {intercept_sign} "
-                    f"{abs(fit_card.intercept):.6g}"
-                )
-                if np.isfinite(fit_card.r_squared):
-                    fit_text += f"\nR² = {fit_card.r_squared:.6g}"
-            match_plot.set_match_heading(parameter, fit_text)
+        if (not axes_only and not sequence_only or match_plot.series_legend is not None
+                or result is self.result and self._scatter_scope()):
+            self._draw_match_scatter(parameter, group, data, reuse=values_only)
 
         group["trend_data"] = (row, reference, raw, card_value)
-        if sequence_only:
+        if sequence_only and not workbook.type2_tem:
             # Collected Wafer order: the observations are the same, so every
             # Trend and Bias curve keeps its identity while its ordinals move.
             self._draw_collected_trend(parameter, group, row, reference, raw, card_value)
@@ -6513,6 +6771,8 @@ class MatchingWindow(QMainWindow):
         header_height = max(_MatchPlotWidget.HEADER_HEIGHT,
                             *(getattr(plot, "_caption_header_height", 0) for plot in plots.values()))
         for primary_plot in plots.values():
+            if primary_plot is match_plot and match_plot.series_legend is not None:
+                continue
             primary_plot.getPlotItem().layout.setRowFixedHeight(
                 0, header_height
             )
@@ -6574,7 +6834,9 @@ class MatchingWindow(QMainWindow):
         card = trend.card_checkbox.isChecked()
         enabled = True
         if enabled and data is None:
-            data = group.get("result", self.result).series(group["parameter"])
+            data = group.get("tem_data")
+            if data is None:
+                data = group.get("result", self.result).series(group["parameter"])
         series = ({"trend": [("PMISH", data["Card Value" if card else "Raw"].to_numpy(float)),
                              (reference_name, data["Reference"].to_numpy(float))],
                   "bias": [("Bias", data["Bias"].to_numpy(float))],
@@ -6587,6 +6849,8 @@ class MatchingWindow(QMainWindow):
             for item in plot.listDataItems():
                 if item.opts.get("symbol") is not None and item.xData is not None:
                     labels = dies if len(item.xData) == len(dies) else np.asarray(dies, dtype=object)[indices]
+                    if "TEM Mean" in data and name == "trend":
+                        labels = np.asarray(dies, dtype=object)[item.xData.astype(int) - 1]
                     attach_point_hover(item, labels)
             set_plot_statistics(plot, values, enabled)
 
@@ -6656,6 +6920,16 @@ class MatchingWindow(QMainWindow):
         trend_plot = group["plots"]["trend"]
         result = group.get("result", self.result)
         workbook = group.get("workbook", self.workbook)
+        if workbook.type2_tem:
+            if data is not None:
+                group["tem_data"] = data
+            data = group["tem_data"]
+            column = next(m.reference_column for m in workbook.mappings if m.name == parameter)
+            trend_plot.point_selection.tem_menu = lambda menu, rows: self.tem.menu(
+                menu, ((result.id_alignment.reference_rows[i], column) for i in rows
+                       if result.id_alignment.reference_rows[i] is not None))
+        else:
+            trend_plot.point_selection.tem_menu = None
         if result.group_plan.enabled:
             mode = "global" if trend_plot.card_checkbox.isChecked() else "raw"
             if data is not None:
@@ -6679,6 +6953,11 @@ class MatchingWindow(QMainWindow):
                 trend_plot.plot(row, values, pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
                     symbol=None if workbook.workbook_type == "type2" and not np.isfinite(values).any() else "o",
                     symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None, name=name)
+        if workbook.type2_tem:
+            from .tem_match_ui import decorate_trend
+            source = np.asarray(data.get("Source row", result.source_rows), dtype=int)
+            indices = group["annotation_data"][0]
+            decorate_trend(trend_plot, data.iloc[indices], source[indices])
         place_legend_above_frame(trend_plot)
         title = parameter
         trend_plot.setLabel("left", title)
@@ -6727,6 +7006,7 @@ class MatchingWindow(QMainWindow):
             display.rename(columns={"Wafer": "Classification"}, inplace=True)
         elif field is not None:
             display.rename(columns={"Wafer": f"Mark2 · {field}"}, inplace=True)
+        group["wafer_model"].tem = self.tem.active
         group["wafer_model"].set_frame(display)
         group["wafer_uncheck_all"].setEnabled(bool(display["Draw"].any()))
         wafer_view = group.get("wafer_view")
@@ -6913,7 +7193,7 @@ class MatchingWindow(QMainWindow):
         selected = self._metrics_plot_checks()[parameter]
         labels = group["wafer_keys"]
         for label in tuple(details):
-            if label not in selected or label not in labels or pd.isna(summary.iloc[labels.index(label)]["Slope"]):
+            if label not in selected or label not in labels or (not self.tem.active and pd.isna(summary.iloc[labels.index(label)]["Slope"])):
                 group["wafer_detail_layout"].removeWidget(details[label]["card"])
                 removed = details.pop(label)["card"]
                 removed.hide()
@@ -6932,7 +7212,26 @@ class MatchingWindow(QMainWindow):
             if label not in labels:
                 continue
             row = labels.index(label)
-            if pd.isna(summary.iloc[row]["Slope"]):
+            if pd.isna(summary.iloc[row]["Slope"]) and not self.tem.active:
+                continue
+            if self.tem.active:
+                # Keep original Raw row IDs for selection and point actions in the detail panel.
+                rows = self.result.wafer_source_rows(row, mark2_column=field, wafer_only=wafer_only,
+                                                     custom_fields=custom_fields)
+                scoped = self.result.plot_scope(rows, local_card=True, label=label)
+                scoped.group_plan.enabled = False
+                detail = details.get(label)
+                if detail is None:
+                    detail = self._create_plot_group(parameter, "single-tem:" + json.dumps([parameter, label]))
+                    details[label] = detail
+                else:
+                    for plot in detail["plots"].values():
+                        plot.clear()
+                detail.update(workbook=self.workbook, result=scoped, source_raw=scoped._raw)
+                detail["card"].findChild(_ParameterDragHandle).setText("⋮⋮  " + parameter + " · " + str(summary.iloc[row]["Wafer"]))
+                self._draw_parameter_group(parameter, detail)
+                self._single_wafer_tick_labels(detail)
+                detail["card"].setFixedHeight(54 + detail["plot_scroll"].height())
                 continue
             reference, raw = self.result.wafer_frames(row, mark2_column=field, wafer_only=wafer_only,
                                                      custom_fields=custom_fields)
@@ -7061,7 +7360,11 @@ class MatchingWindow(QMainWindow):
                 group["wafer_card"].setFixedHeight(wafer_height)
                 wafer_total += wafer_height + self.wafer_groups_layout.spacing()
         result_height = max(total, wafer_total)
+        upper_sizes = self.setup_splitter.sizes()[:2]
         self.results_panel.setMinimumHeight(max(520, result_height))
+        if self.workbook_type == "type2":
+            self._size_type2_panels(*upper_sizes)
+            return
         upper_height = sum(self.setup_splitter.sizes()[:2])
         self.setup_splitter.setMinimumHeight(max(
             1120, max(650, upper_height + 2 * self.setup_splitter.handleWidth())
@@ -7073,6 +7376,9 @@ class MatchingWindow(QMainWindow):
         if sip.isdeleted(self.setup_splitter):
             return
         if len(sizes) != self.setup_splitter.count() or len(sizes) != 3:
+            return
+        if self.workbook_type == "type2":
+            self._size_type2_panels(*sizes[:2])
             return
         current_total = sum(self.setup_splitter.sizes())
         if current_total <= 0:
@@ -7099,7 +7405,7 @@ class MatchingWindow(QMainWindow):
         from copy import copy
         from .match_groups import applied_state
         cached = self._result_cache.get(book.result_mode)
-        if cached is not None and cached[0] == self._analysis_inputs(book.result_mode):
+        if not book.type2_tem and cached is not None and cached[0] == self._analysis_inputs(book.result_mode):
             result = cached[1]
             state = applied_state(book.grouping_state)
             plan = result.group_plan
@@ -7192,7 +7498,7 @@ class MatchingWindow(QMainWindow):
             if frame is None and kind == "map":
                 # A linked map derives data from the corresponding stage.
                 raw = self.final_match_frame if stage == "final" and not self.final_match_frame.empty else self.raw_frame
-                if (self.workbook.match_type == "TEM" and getattr(self.workbook, f"{stage}_raw") is None
+                if (self._single_stage_window() and getattr(self.workbook, f"{stage}_raw") is None
                         or raw.empty):
                     continue
             elif frame is None or frame.empty:
@@ -7204,7 +7510,16 @@ class MatchingWindow(QMainWindow):
             name = window_metadata(scope, saved)['name']
             reports.append((f'{name} ', report))
             sources.append((scope, frame, saved))
-        return {"book": self.workbook, "stages": stages, "reports": reports, "extra_frames": extra_frames,
+        groups = {}
+        for stage, result, _, _ in stages:
+            mode = stage.result_mode
+            source = stage.card_sources[mode]
+            if (stage.workbook_type == "type2" and mode in self._multi_scatter_stages
+                    and source["mode"] == "group" and source["scope"]):
+                rows = np.asarray(result.source_rows, dtype=int)
+                groups[mode] = [(label, active, rows[indices]) for label, active, indices
+                                in scatter_groups(result.group_plan, source["scope"], rows)]
+        return {"scatter_groups": groups, "book": self.workbook, "stages": stages, "reports": reports, "extra_frames": extra_frames,
                 "metrics": self._metrics_export_settings(stages), "plot_labels": dict(self._plot_label_options["trend"]),
                 "wafer_statistics_options": {"plot_type": self.match_statistics_page.plot_type,
                                             "zoom_bar_y_axis": self.match_statistics_page.zoom_bar_y_axis,
@@ -7212,21 +7527,32 @@ class MatchingWindow(QMainWindow):
 
     def excel_export_sheet_plan(self, *, native, preview=False):
         from .export_sheets import export_sheet_contents
+        self.tem_export_options = {}
         plan, sources = self._export_plan(outline_only=True)
         report_outputs, frame_outputs = {}, {}
         contents = export_sheet_contents(plan, matching=True, native=native,
                                          report_outputs=report_outputs, frame_outputs=frame_outputs)
 
         def capture(selected, cancelled, *, image_dpi=None):
-            return self.excel_export_snapshot(plan, sources, report_outputs, frame_outputs, selected,
-                                              cancelled=cancelled, image_dpi=image_dpi)
+            for stage, *_ in plan["stages"]:
+                if stage.type2_tem:
+                    stage.tem = dict(stage.tem, **self.tem_export_options)
+            snapshot = self.excel_export_snapshot(plan, sources, report_outputs, frame_outputs, selected,
+                                                  cancelled=cancelled, image_dpi=image_dpi)
+            included = {source[0].result_mode for name, (kind, source) in contents.items()
+                        if name in selected and kind == "match" and source[-1] == "all"}
+            snapshot["scatter_groups"] = {mode: groups for mode, groups in plan["scatter_groups"].items()
+                                          if mode in included}
+            return snapshot
 
         if not preview:
             return list(contents), capture
         from .export_preview import preview_charts
-        charts = preview_charts(contents, plot_labels=plan['plot_labels'], native=native)
+        charts = preview_charts(contents, plot_labels=plan['plot_labels'], native=native,
+                                scatter_groups=plan['scatter_groups'])
         child_names = set().union(*report_outputs.values())
-        child_names.update(name for name, (kind, _) in contents.items() if kind == 'fullmap')
+        fullmap_sheets = {name for name, (kind, _) in contents.items() if kind == 'fullmap'}
+        child_names.update(fullmap_sheets)
 
         def load_chart_sheet(name, cancelled):
             snapshot = capture([name], cancelled)
@@ -7234,8 +7560,7 @@ class MatchingWindow(QMainWindow):
             return preview_charts({name: captured[name]}, plot_labels=plan['plot_labels'], native=native).get(name, ())
 
         bias_percent = any('percent' in stage.bias_views for stage, *_ in plan['stages']) if plan['stages'] else None
-        may_have_pictures = any(kind == 'fullmap' for kind, _ in contents.values())
-        return list(contents), capture, charts, child_names - charts.keys(), load_chart_sheet, bias_percent, may_have_pictures
+        return list(contents), capture, charts, child_names - charts.keys(), load_chart_sheet, bias_percent, fullmap_sheets
 
     def excel_export_snapshot(self, plan=None, sources=None, report_outputs=None,
                               frame_outputs=None, selected=None, *, cancelled=lambda: False, image_dpi=None):
@@ -7270,8 +7595,12 @@ class MatchingWindow(QMainWindow):
             else:
                 report = capture_window(source, image_dpi=image_dpi)
             if "fullmap_parameters" in outline:
+                options = getattr(self, "tem_export_options", {}) if book.type2_tem else {}
+                if book.type2_tem and not options.get("fullmap_radius"):
+                    report["pictures"] = [pic for pic in report["pictures"] if pic[0] != "Radius"]
                 report.update(scope=outline["scope"], fullmap_parameters=parameters,
-                              include_fullmap_trends=book.match_type == "TEM", plot_labels=plot_labels)
+                              include_fullmap_trends=(options.get("fullmap_trend", False) if book.type2_tem
+                                                      else book.match_type == "TEM"), plot_labels=plot_labels)
             reports.append((prefix, report))
         def include_frame(stage, index):
             return chosen is None or frame_outputs.get((stage, index)) in chosen
@@ -7286,7 +7615,8 @@ class MatchingWindow(QMainWindow):
             stages.append((stage, result, raw.copy(deep=True), stage_frames))
         extra_frames = [(title, book.stage_frame(mode) if include_frame(None, index) else None)
                         for index, (title, mode) in enumerate(plan["extra_frames"])]
-        return {"reference": self.reference_model.document_frame(), "stages": stages, "reports": reports,
+        return {"scatter_groups": plan["scatter_groups"],
+                "reference": self.reference_model.document_frame(), "stages": stages, "reports": reports,
                 "extra_frames": extra_frames, "plot_labels": plot_labels, "fullmap_parameters": parameters,
                 "metrics": plan["metrics"], "wafer_statistics_options": plan["wafer_statistics_options"]}
 
@@ -7314,7 +7644,11 @@ class MatchingWindow(QMainWindow):
     def export_excel(self, path, *, native=True, images=None):
         """Export a human-readable workbook with native, cell-bound Excel charts."""
         target = Path(path).with_suffix(".xlsx")
-        write_workbook(target, native=native, images=images, **self.excel_export_snapshot())
+        from .export_job import confirm_multi_scatter, scatter_sizes
+        snapshot = self.excel_export_snapshot()
+        if native and not confirm_multi_scatter(self, scatter_sizes(snapshot)):
+            return None
+        write_workbook(target, native=native, images=images, **snapshot)
         self.result_status.setText(f"Exported {target.name}")
         return target
 
@@ -7448,9 +7782,13 @@ class MatchingWindow(QMainWindow):
             target = self.document.choose_target(path)
             if target is None:
                 return None
+            self.tem.saving_other = child is not None and not capture_children
+            if self.tem.child and not self.tem.saving_other:
+                self.tem.child.finish_input()
             snapshot = self.workspace_snapshot()
             candidate = self._accepted_workspace_state()
         finally:
+            self.tem.saving_other = False
             # Candidate construction must not accept anything before durable IO.
             self._restore_accepted_workspace_state(previous)
         expected = self.document.revision if target == self.document.path else self.document.selected_target_revision
@@ -7466,6 +7804,8 @@ class MatchingWindow(QMainWindow):
         self.document.untrusted_recovery = False
         if capture_children:
             self._recovered_children.clear()
+        if self.tem.active and (capture_children or child is None):
+            self.tem.accepted(snapshot.states["match"]["tem"])
         self.document.mark_clean(snapshot)
         for scope, spectra in self._spectra_windows.items():
             if spectra.document.path is None:

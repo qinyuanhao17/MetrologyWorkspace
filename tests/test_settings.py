@@ -20,6 +20,14 @@ from metrology_app.settings import (
 
 
 class RecentWkbSettingsTests(unittest.TestCase):
+    def test_first_launch_is_light_and_saved_theme_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.yaml"
+            self.assertEqual(load_settings(path)["theme"], "light")
+            for theme in ("dark", "light"):
+                save_settings({"theme": theme}, path)
+                self.assertEqual(load_settings(path)["theme"], theme)
+
     def test_legacy_preferences_keep_overlay_and_color_defaults_on_partial_save(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "settings.yaml"
@@ -43,7 +51,7 @@ class RecentWkbSettingsTests(unittest.TestCase):
             for content in (b"theme: [unfinished", b"- not a settings mapping", b"\xff\xfe\x00"):
                 with self.subTest(content=content):
                     path.write_bytes(content)
-                    self.assertEqual(load_settings(path)["theme"], "dark")
+                    self.assertEqual(load_settings(path)["theme"], "light")
                     with self.assertRaisesRegex(OSError, "read|invalid"):
                         save_settings({"font_size": 12}, path)
                     self.assertEqual(path.read_bytes(), content)

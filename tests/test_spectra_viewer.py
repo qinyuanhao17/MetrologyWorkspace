@@ -1611,7 +1611,8 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.assertIsInstance(self.window.add_spectra_action, QAction)
         self.assertEqual(
             [action.text() for action in self.window.file_menu.actions() if not action.isSeparator()],
-            ["Open Spectra File…", "Save Spectra", "Save Spectra As…", "Load Spectra…", "Add Spectra…"],
+            ["Open Spectra File…", "Save Spectra", "Save Spectra As…", "Load Spectra…", "Add Spectra…",
+             "Export Statistical Spectra…"],
         )
         self.assertEqual(self.window.options_menu.title(), "Options")
         self.assertEqual(self.window.views_menu.title(), "Views")

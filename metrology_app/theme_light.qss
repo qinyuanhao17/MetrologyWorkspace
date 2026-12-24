@@ -4,6 +4,9 @@ QMainWindow, QWidget#appRoot { background: #f7f7f8; }
 QWidget#shellRoot { background: #f2f2f3; }
 QWidget#dataPage, QWidget#plotPage, QWidget#radiusPage, QWidget#correlationPage { background: transparent; }
 QLabel { background: transparent; }
+QLabel#coordinateStatus[status="valid"] { color: #15803d; }
+QLabel#coordinateStatus[status="partial"] { color: #925600; }
+QLabel#coordinateStatus[status="mismatch"] { color: #b42318; }
 QLabel#brand { font-size: 18px; font-weight: 600; color: #18181b; }
 QLabel#pageTitle { font-size: 26px; font-weight: 600; color: #18181b; }
 QLabel#panelTitle { font-size: 16px; font-weight: 600; color: #18181b; }
@@ -207,6 +210,7 @@ QLineEdit, QComboBox, QDoubleSpinBox { background: #ffffff; color: #18181b; bord
 QLineEdit:focus, QComboBox:focus { border-color: #2563eb; }
 QLineEdit:read-only { color: #4b4b53; background: #f7f7f8; }
 QDoubleSpinBox:disabled { color: #9a9aa0; background: #fafafa; border-color: #e9e9ec; }
+QComboBox#temMappingPicker, QDoubleSpinBox#biasLimit[temMapping="true"] { margin: 4px 0; padding: 3px 8px; min-height: 18px; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; }
 QComboBox::down-arrow { image: url("__ARROW_DOWN__"); width: 10px; height: 6px; }
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { subcontrol-origin: border; width: 16px; border: none; background: transparent; }

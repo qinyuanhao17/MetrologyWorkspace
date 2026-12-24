@@ -63,6 +63,15 @@ def export_sheet_contents(snapshot, *, matching, native=True, report_outputs=Non
     scopes = set()
     for workbook, result, _raw, stage_frames in snapshot['stages']:
         suffix = stage_suffix(result.result_mode)
+        if workbook.type2_tem:
+            from .tem_radius import project
+            model = project(workbook, result)
+            if not model.message and model.points:
+                add('TEM Radius', suffix, 'tem_radius', model)
+            layer = workbook.tem.get('layer', {})
+            if layer.get('wafers') and layer.get('parameters') and 'TEM Measurement' not in names:
+                for title in ('TEM Measurement', 'TEM Summary', 'TEM Plot'):
+                    add(title)
         add('Match Original', suffix, 'match', (workbook, result, 'original', None, 'all'))
         if result.group_plan.enabled:
             add('Match Group', suffix, 'match', (workbook, result, 'group', False, 'all'))
@@ -101,7 +110,7 @@ def export_sheet_contents(snapshot, *, matching, native=True, report_outputs=Non
                 report = reports[map_index][1] if map_index is not None else None
                 add(name, suffix, 'fullmap', fullmap(frame, report,
                     parameters=tuple(mapping.name for mapping in workbook.mappings),
-                    include_trends=str(workbook.match_type).upper() == 'TEM'))
+                    include_trends=workbook.tem.get('fullmap_trend', False) if workbook.type2_tem else str(workbook.match_type).upper() == 'TEM'))
             else:
                 add(sheet_title(name, set(), suffix))
             if index < len(stage_frames) and frame_outputs is not None:

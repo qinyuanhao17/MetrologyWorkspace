@@ -261,6 +261,11 @@ class TableReplace(QUndoCommand):
         self.before = ((self._version_cells(version), model.height, model.width)
                        if version is not None else model.snapshot())
         self.after = self._matrix_state(matrix)
+        controller = getattr(model, "tem", None)
+        self.tem = controller if controller and controller.active else None
+        if self.tem:
+            self.tem_before = self.tem.table_state()
+            self.tem_after = None
 
     def _version_cells(self, version):
         return VersionCells(version, changed=self.model._direct_cells_changed)
@@ -295,9 +300,19 @@ class TableReplace(QUndoCommand):
 
     def redo(self):
         self._restore(self.after)
+        if self.tem:
+            if self.tem_after is not None:
+                self.tem.restore_table(self.tem_after)
+            else:
+                if hasattr(self, "tem_copy"):
+                    self.tem.state.update(copied=self.tem_copy, manual=False, errors={})
+                    self.tem.title()
+                self.tem_after = self.tem.table_state()
 
     def undo(self):
         self._restore(self.before)
+        if self.tem:
+            self.tem.restore_table(self.tem_before)
 
 
 class SheetModel(QAbstractTableModel):
@@ -358,6 +373,13 @@ class SheetModel(QAbstractTableModel):
                 return f"<b>Pasted update</b><br>Before: {before}<br>After: {after}"
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole):
             return value
+        if hasattr(self, "tem") and (index.row(), index.column()) in self.tem.marked:
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return QColor(234, 167, 80, 70)
+            if role == Qt.ItemDataRole.FontRole:
+                font = QFont()
+                font.setStrikeOut(True)
+                return font
         if index.row() == 0:
             background, foreground = header_colours()
             if role == Qt.ItemDataRole.BackgroundRole:

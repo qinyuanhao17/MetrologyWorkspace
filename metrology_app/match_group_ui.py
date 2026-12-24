@@ -1746,6 +1746,9 @@ def draw_group_trend(plot, result, parameter, key="all", card_mode="raw", *, gro
     rows = data["Source row"].tolist()
     plot.set_point_rows(reference.scatter, rows)
     plot.set_point_rows(trend.scatter, rows)
+    if "TEM Mean" in data:
+        from .tem_match_ui import decorate_trend
+        decorate_trend(plot, data, rows)
     die_values = plan.raw[die_column].to_numpy() if die_column else None
     die = [str(die_values[row]) if die_values is not None else str(row + 1) for row in rows]
     positions = np.unique(np.linspace(0, max(0, len(rows) - 1), min(24, len(rows)), dtype=int)) if rows else []

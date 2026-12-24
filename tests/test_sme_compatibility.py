@@ -88,6 +88,27 @@ class SMECompatibilityTests(unittest.TestCase):
                     with self.assertRaises(UnsupportedSME):
                         parse_sme_file(path)
 
+    def test_se34_accepts_one_zero_word_before_each_wavelength_array(self):
+        compact = reflectance_payload(expanded=False, global_word=False)
+        se34 = compact.replace(qstring("SE9.1"), qstring("SE3.4"), 1)
+        wavelength = struct.pack(">I3d", 3, 11000, 11001, 11002)
+        prefixed = se34.replace(wavelength, bytes(4) + wavelength)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "source.sme"
+            for payload in (se34, prefixed):
+                with self.subTest(extra_field=payload is prefixed):
+                    path.write_bytes(b"SE3" + base64.b64encode(payload))
+                    channels = parse_sme_file(path).channels
+                    self.assertEqual(len(channels), 2)
+                    for channel in channels:
+                        np.testing.assert_array_equal(channel.wavelength, [11000, 11001, 11002])
+                        np.testing.assert_array_equal(channel.series("reflectance"), [0.1, 0.4, 0.2])
+            for broken in (prefixed[:-1], se34.replace(wavelength, struct.pack(">I", 1) + wavelength),
+                           compact.replace(wavelength, bytes(4) + wavelength)):
+                path.write_bytes(b"SE3" + base64.b64encode(broken))
+                with self.assertRaises(UnsupportedSME):
+                    parse_sme_file(path)
+
     @unittest.skipUnless(LDSR.is_file(), "supplied multichannel reflectance unavailable")
     def test_reflectance_channels_keep_their_own_sampling_and_source_identity(self):
         before = hashlib.sha256(LDSR.read_bytes()).hexdigest()

@@ -149,6 +149,65 @@ class Type2MatchingTests(unittest.TestCase):
             window.document.force_close = True
             window.close(); window.deleteLater(); APP.processEvents()
 
+    def test_type2_drag_resizes_only_the_target_and_restores_both_heights(self):
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtTest import QTest
+
+        window = MatchingWindow()
+        splitter = window.setup_splitter
+
+        def drag(index, delta):
+            handle = splitter.handle(index)
+            window.setup_scroll.ensureWidgetVisible(handle)
+            APP.processEvents()
+            center = handle.rect().center()
+            QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=center)
+            QTest.mouseMove(handle, center + QPoint(0, delta))
+            QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=center)
+            APP.processEvents()
+
+        try:
+            ref, raw = sources()
+            window.apply_analysis_settings({"workbook_type": "type2"}, refresh=False)
+            window.set_reference_frame(ref)
+            window.set_raw_frame(raw)
+            window.set_matching_keys(KEYS)
+            window.run_analysis()
+            window.resize(1400, 900)
+            window.show()
+            QTest.qWait(30)
+            first, second, results = splitter.sizes()
+            window.document.mark_clean()
+            QTest.mouseClick(splitter.handle(2), Qt.MouseButton.LeftButton)
+            self.assertFalse(window.document.is_dirty())
+            drag(1, 100)
+            self.assertTrue(window.document.is_dirty())
+            self.assertEqual(splitter.sizes(), [first + 100, second, results])
+            drag(2, 90)
+            self.assertEqual(splitter.sizes(), [first + 100, second + 90, results])
+            drag(2, -30)
+            window.matching_settings_toggle.setChecked(False)
+            APP.processEvents()
+            bar = window.mapping_card.height()
+            self.assertEqual(splitter.sizes(), [first + 100, bar, results])
+            drag(1, -25)
+            drag(2, 50)
+            self.assertEqual(splitter.sizes(), [first + 125, bar, results])
+            with TemporaryDirectory() as folder:
+                saved = window.save_workbook(Path(folder) / "drag.mwkb")
+                window.load_workbook(saved)
+                APP.processEvents()
+                self.assertEqual(splitter.sizes()[:2], [first + 125, bar])
+                window.matching_settings_toggle.setChecked(True)
+                window.run_analysis()
+                APP.processEvents()
+                self.assertEqual(splitter.sizes(), [first + 125, second + 60, results])
+        finally:
+            window.document.force_close = True
+            window.close()
+            window.deleteLater()
+            APP.processEvents()
+
     def test_collapsed_settings_survive_save_recovery_and_old_files_default_expanded(self):
         ref, raw = sources()
         window, reopened, recovered = MatchingWindow(), MatchingWindow(), MatchingWindow()

@@ -79,7 +79,7 @@ def analysis_settings(state=None, *, allow_empty_bias=False):
     """Normalize only launch settings, retaining older workbook axis policies."""
     state = state or {}
     workbook_type = normalize_workbook_type(state.get("workbook_type", "type1"))
-    match_type = "Reference" if workbook_type == "type2" else state.get("match_type", "KLA")
+    match_type = "Reference" if workbook_type == "type2" and state.get("match_type") != "TEM" else state.get("match_type", "KLA")
     result_mode = state.get("result_mode", "preview")
     views = tuple(state.get("bias_views", [state.get("bias_mode", "absolute")]))
     primary = state.get("bias_mode", "absolute")
@@ -195,6 +195,10 @@ class WorkbookStartupDialog(QDialog):
         self.match_type = QComboBox()
         self.match_type.addItems(MATCH_TYPES)
         form.addRow("Match Type", self.match_type)
+        self.type2_mode = QComboBox()
+        self.type2_mode.addItems(["Baseline", "TEM"])
+        form.addRow("Match Type", self.type2_mode)
+        self.type2_label = form.labelForField(self.type2_mode)
         self.match_type_label = form.labelForField(self.match_type)
         bias_row = QWidget()
         bias_layout = QHBoxLayout(bias_row)
@@ -238,6 +242,7 @@ class WorkbookStartupDialog(QDialog):
 
     def select_new(self):
         self.path, self.snapshot = None, None
+        self.type2_mode.setCurrentIndex(0)
         self._saved_settings = analysis_settings()
         self.file_label.setText("New Workbook")
         self.restore_button.hide()
@@ -289,7 +294,10 @@ class WorkbookStartupDialog(QDialog):
         try:
             self.workbook_type.setCurrentIndex(self.workbook_type.findData(
                 normalize_workbook_type(settings.get("workbook_type", "type1"))))
-            self.match_type.setCurrentText(settings["match_type"])
+            if settings["workbook_type"] == "type2":
+                self.type2_mode.setCurrentText("TEM" if settings["match_type"] == "TEM" else "Baseline")
+            else:
+                self.match_type.setCurrentText(settings["match_type"])
             self.absolute_bias.setChecked("absolute" in settings["bias_views"])
             self.percent_bias.setChecked("percent" in settings["bias_views"])
             self.axis_mode.setCurrentIndex(self.axis_mode.findData(settings["trend_axis_settings"]["mode"]))
@@ -304,7 +312,7 @@ class WorkbookStartupDialog(QDialog):
         views = [name for name, control in (("absolute", self.absolute_bias), ("percent", self.percent_bias))
                  if control.isChecked()]
         return analysis_settings({"workbook_type": self.workbook_type.currentData(),
-                                  "match_type": self.match_type.currentText(), "bias_views": views,
+                                  "match_type": (self.type2_mode if self.workbook_type.currentData() == "type2" else self.match_type).currentText(), "bias_views": views,
                                   "bias_mode": self._saved_settings["bias_mode"],
                                   "result_mode": self.stage.currentText().lower(),
                                   "trend_axis_settings": {"mode": self.axis_mode.currentData(), "ratio": self.axis_ratio.value()}})
@@ -313,6 +321,9 @@ class WorkbookStartupDialog(QDialog):
         if self._setting_controls:
             return
         instrument = self.workbook_type.currentData() == "type1"
+        self.type2_mode.setEnabled(self.path is None)
+        self.type2_mode.setVisible(not instrument)
+        self.type2_label.setVisible(not instrument)
         self.match_type.setVisible(instrument)
         self.match_type_label.setVisible(instrument)
         self.axis_ratio.setEnabled(self.axis_mode.currentData() == "auto")

@@ -218,12 +218,19 @@ class ExportFigureView(QWidget):
                 plot_item = pg.PlotDataItem(x, y, pen=pen, connect='finite', symbolPen=None,
                                            symbol='o' if data.get('markers', True) else None,
                                            symbolBrush=color, symbolSize=6 * self.layout_scale)
+                if data.get("excluded"):
+                    plot_item.setSymbol("x")
+                    plot_item.setSymbolSize(11 * self.layout_scale)
+                if "errors" in data:
+                    neg, pos = data["errors"]
+                    values[view].extend((y-neg, y+pos))
+                    view.addItem(pg.ErrorBarItem(x=x, y=y, top=pos, bottom=neg, pen=pg.mkPen(color)))
                 self.curves.append(plot_item)
             plot_item.setZValue(3 if data.get('reference') or data.get('source') == 'Reference' else 2)
             view.addItem(plot_item)
             if not bars and len(x) and np.all(x[:-1] <= x[1:]):
                 plot_item.setClipToView(True)
-            if self.plot.getPlotItem().legend is not None:
+            if self.plot.getPlotItem().legend is not None and data['name']:
                 self.plot.getPlotItem().legend.addItem(plot_item, data['name'])
         guides = [y for y, _color in spec.get('guides', ())]
         if guides:

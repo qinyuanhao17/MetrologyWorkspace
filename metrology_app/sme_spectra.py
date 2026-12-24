@@ -27,6 +27,7 @@ M_COL_INDEX = {name: 8 + index for index, name in enumerate(M_COLS)}
 MAX_SPECTRAL_POINTS = 1_000_000
 PARSER_VERSION = "3.2.0"
 SPECTRUM_GROUP_FIELDS = {
+    "mark2": ("mark2", "wafer", "lot", "pad"),
     "wafer": ("wafer", "lot", "pad"),
     "lot": ("lot", "wafer", "pad"),
     "pad": ("pad", "wafer", "lot"),
@@ -385,16 +386,19 @@ def create_channel(
 
 
 def parse_counted_channels(
-    reader: SMEReader, base: dict[str, Any], *, expanded: bool,
+    reader: SMEReader, base: dict[str, Any], *, layout: str,
 ) -> list[ParsedChannel]:
     """Read counted arrays by structure; head, mode and version are metadata."""
+    prefix_count = {"compact": 0, "expanded": 5, "se3.4_zero_prefix": 1}[layout]
     output = []
     for channel_id in range(1, base["declared_channel_count"] + 1):
         header = read_channel_header(reader)
         zero = reader.f64_array("zero_channel")
         # These are fixed metadata words, not empty vectors. Some heads store
         # nonzero settings here; their interpretation is deliberately left raw.
-        prefix_words = [reader.u32() for _ in range(5)] if expanded else []
+        prefix_words = [reader.u32() for _ in range(prefix_count)]
+        if layout == "se3.4_zero_prefix" and prefix_words[0] != 0:
+            raise ValueError("Expected a zero word before the SE3.4 wavelength array")
         wavelength = reader.f64_array("wavelength")
         validate_wavelength(wavelength, "wavelength")
         count = len(wavelength)
@@ -416,7 +420,9 @@ def parse_counted_channels(
         if len(matrix) not in (0, 16 * count) or not np.isfinite(matrix).all():
             raise ValueError(f"Invalid Mueller array at channel {channel_id}")
         has_scalars = all(len(values) == count for values in scalars)
-        has_matrix = bool(np.count_nonzero(matrix))
+        # Identical measurements can produce a genuine all-zero 3σ matrix.
+        has_matrix = bool(np.count_nonzero(matrix)) or (
+            matrix.size == 16 * count and header["header_label"] in ("MW:Mean:mueller", "MW:3Sigma:mueller", "MW:Rebuilt:mueller"))
         if reflectance.size:
             if has_matrix or any(values.size for values in scalars):
                 raise UnsupportedSME("Combined reflectance and ellipsometry layout not verified")
@@ -439,7 +445,7 @@ def parse_counted_channels(
             raise UnsupportedSME("No supported measured series in channel")
         output.append(create_channel(
             base, header, channel_id, spectrum_type, wavelength, numeric,
-            serialized_layout="expanded" if expanded else "compact",
+            serialized_layout=layout,
             series_prefix_words=str(prefix_words), auxiliary_units="unknown",
             mij_status="measured" if has_matrix else "all_zero_placeholder_not_measured" if matrix.size else "absent",
             footer_length=len(footer),
@@ -527,7 +533,10 @@ def parse_one(path: Path) -> list[ParsedChannel]:
     start = reader.pos
     matches, errors = [], []
     # The optional global word and numeric layout are structural candidates.
-    # Version/head spelling is preserved as metadata, not an allowlist.
+    # The additional single-word layout is only verified for SE3.4.
+    layouts = ("compact", "expanded")
+    if version == "SE3.4":
+        layouts += ("se3.4_zero_prefix",)
     for shift in (0, 4):
         reader.pos = start
         try:
@@ -537,10 +546,10 @@ def parse_one(path: Path) -> list[ParsedChannel]:
             continue
         at = reader.pos
         common = base_metadata(path, version, embedded_name, channel_count, global_tag)
-        for expanded in (False, True):
+        for layout in layouts:
             reader.pos = at
             try:
-                channels = parse_counted_channels(reader, common, expanded=expanded)
+                channels = parse_counted_channels(reader, common, layout=layout)
             except ValueError as error:
                 errors.append(str(error))
                 continue
@@ -616,6 +625,9 @@ def spectrum_identity(metadata: dict[str, Any]) -> SpectrumIdentity:
     lot = str(metadata.get("lot_id_filename") or parsed.lot_id or "").strip()
     tool_sn = str(metadata.get("tool_sn_filename") or parsed.tool_sn or "").strip()
     pad = str(metadata.get("pad_name_filename") or parsed.pad_name or "").strip()
+    if str(metadata.get("header_label", "")).startswith(("MW:Mean:", "MW:3Sigma:", "MW:Rebuilt:")):
+        wafer, lot, tool_sn, pad = (s.replace("%5F", "_").replace("%25", "%")
+                                    for s in (wafer, lot, tool_sn, pad))
     poi_seq = _die_number(metadata.get("poi_seq_filename", parsed.poi_seq))
     die_seq = None if poi_seq is not None else _die_number(metadata.get("die"))
     if die_seq is None and poi_seq is None:
@@ -1060,7 +1072,7 @@ class SpectrumCatalog:
             )
         return self._ordered
 
-    def grouped(self, group_by: str = "wafer", *, folder_key=None) -> dict:
+    def grouped(self, group_by: str = "wafer", *, folder_key=None, mark2_key=None) -> dict:
         if group_by == "folder" and folder_key is not None:
             fields = ("folder",)
         elif group_by in SPECTRUM_GROUP_FIELDS:
@@ -1072,6 +1084,8 @@ class SpectrumCatalog:
             if group_by == "folder":
                 return (folder_key(spectrum),)
             identity = spectrum.identity
+            if group_by == "mark2":
+                return (mark2_key(spectrum), identity.wafer, identity.lot, identity.pad)
             return tuple(identity.point_id if field == "die" else getattr(identity, field)
                          for field in fields)
 

@@ -68,6 +68,172 @@ class Type2V51IntegrationTests(unittest.TestCase):
         viewer.set_spectrum_checks({s.key: True for s in self.spectra})
         return viewer
 
+    def test_multi_scatter_uses_all_labels_without_replacing_the_selected_card(self):
+        window = self.window
+        controls = window.card_source_controls
+        self.assertTrue(controls.multi_scatter.isHidden())
+        ref = self.ref.copy()
+        ref.loc[[0, 1], "REF CD"] = ["35", "25"]
+        window.set_reference_frame(ref)
+        controls.mode.setCurrentIndex(controls.mode.findData("group"))
+        controls.scope.setCurrentText("Mark2 · Wafer")
+        controls.value.setCurrentText("Pool")
+        window.run_analysis()
+        self.assertFalse(controls.multi_scatter.isHidden())
+        self.assertFalse(controls.multi_scatter.isChecked())
+        result = window.result
+        before = result.series("CD").copy()
+        controls.multi_scatter.setChecked(True)
+        self.assertIs(window.result, result)
+        self.assertTrue(window._analysis_current)
+        pd.testing.assert_frame_equal(before, result.series("CD"))
+        plot = window.plot_groups["CD"]["plots"]["match"]
+        points = {item.name(): item for item in plot.listDataItems() if item.opts["symbol"]}
+        self.assertEqual(set(points), {"Pool", "Other"})
+        self.assertEqual(set(points["Pool"].scatter._selection_rows), {0, 1, 3})
+        np.testing.assert_allclose(sorted(points["Pool"].xData), [1, 2, 4])
+        self.assertAlmostEqual(result.card("CD").slope, 2)
+        self.assertEqual(len(plot.listDataItems()), 4)
+        with TemporaryDirectory() as directory:
+            saved = window.save_workbook(Path(directory) / "scatter.mwkb")
+            window.load_workbook(saved)
+            self.assertTrue(controls.multi_scatter.isChecked())
+            plot = window.plot_groups["CD"]["plots"]["match"]
+            self.assertEqual(len(plot.listDataItems()), 4)
+            controls.multi_scatter.setChecked(False)
+            self.assertEqual(len(plot.listDataItems()), 2)
+
+    def test_final_multi_scatter_is_independent_and_enlarges_the_visible_series(self):
+        from unittest.mock import patch
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QDialog
+        from metrology_app.plotting.match_scatter import ScatterLegend
+
+        window = self.window
+        controls = window.card_source_controls
+        window.result_mode.setCurrentText("Final")
+        window.set_raw_frame(self.raw)
+        window._populate_mappings([ParameterMapping("CD", "REF CD", "CD")])
+        controls.mode.setCurrentIndex(controls.mode.findData("group"))
+        controls.scope.setCurrentText("Mark2 · Wafer")
+        controls.value.setCurrentText("Pool")
+        controls.multi_scatter.setChecked(True)
+        window.run_analysis()
+        plot = window.plot_groups["CD"]["plots"]["match"]
+        legend = plot.series_legend
+        legend.table.topLevelItem(0).setCheckState(0, Qt.CheckState.Unchecked)
+
+        def inspect(dialog):
+            expanded = dialog.findChild(ScatterLegend)
+            self.assertEqual(len(expanded.curves), 2)
+            self.assertFalse(any(item.isVisible() for item in expanded.curves[0]))
+            for small, large in zip(legend.curves[1], expanded.curves[1]):
+                np.testing.assert_array_equal(small.xData, large.xData)
+                np.testing.assert_array_equal(small.yData, large.yData)
+
+        with patch.object(QDialog, "exec", inspect):
+            legend.enlarge()
+        window.result_mode.setCurrentText("Preview")
+        self.assertFalse(controls.multi_scatter.isChecked())
+        window.result_mode.setCurrentText("Final")
+        self.assertTrue(controls.multi_scatter.isChecked())
+
+    def test_basic_group_scatter_excludes_combined_duplicates_and_toggles_fits(self):
+        from PyQt6.QtCore import Qt
+        from metrology_app.match_groups import row_ids
+
+        window = self.window
+        groups = window.group_controls
+        groups.mark2_enabled.setChecked(False)
+        groups.mark_enabled.setChecked(True)
+        groups.change("mark_rows", {"New": list(row_ids(self.raw)[3:])})
+        groups.change("combined_groups", [{"id": "combined:test", "name": "Both",
+                                           "members": ["Old:", "New:"]}])
+        controls = window.card_source_controls
+        controls.mode.setCurrentIndex(controls.mode.findData("group"))
+        controls.scope.setCurrentText("Group · Both")
+        controls.multi_scatter.setChecked(True)
+        window.run_analysis()
+        plot = window.plot_groups["CD"]["plots"]["match"]
+        legend = plot.series_legend
+        self.assertEqual([part[0].name() for part in legend.curves], ["Old", "New"])
+        self.assertEqual(sum(len(part[0].xData) for part in legend.curves), 5)
+        self.assertEqual(window.result.card("CD").valid_pairs, 5)
+        legend.table.topLevelItem(0).setCheckState(0, Qt.CheckState.Unchecked)
+        self.assertFalse(any(item.isVisible() for item in legend.curves[0]))
+        self.assertTrue(all(item.isVisible() for item in legend.curves[1]))
+        controls.mode.setCurrentIndex(controls.mode.findData("all"))
+        window.run_analysis()
+        self.assertTrue(controls.multi_scatter.isHidden())
+        self.assertIsNone(window.plot_groups["CD"]["plots"]["match"].series_legend)
+
+    def test_series_fit_uses_all_pairs_and_preserves_rare_labels(self):
+        from metrology_app.match_groups import GroupPlan, row_ids
+        from metrology_app.matching.scatter import scatter_series
+
+        raw = pd.DataFrame({"Wafer ID": ["W1"] * 101, "Die Seq": np.arange(101)})
+        plan = GroupPlan(raw, state={"mark_enabled": True, "new_rows": row_ids(raw)[-1:]})
+        x = np.arange(101, dtype=float)
+        y = x * 3 + 8
+        y[42] += 100
+        rows = np.arange(100, -1, -1)
+        old, new = scatter_series(plan, ["group", "Old:"], rows, x[rows], y[rows], limit=20)
+        self.assertTrue(old.active)
+        self.assertLessEqual(len(old.indices), 20)
+        self.assertEqual(old.card.valid_pairs, 100)
+        np.testing.assert_allclose([old.card.slope, old.card.intercept], np.polyfit(x[:100], y[:100], 1))
+        self.assertEqual(new.indices.tolist(), [0])
+        self.assertIsNone(new.card)
+        flat, _ = scatter_series(plan, ["group", "Old:"], rows, np.ones_like(x), y[rows], limit=20)
+        self.assertIsNone(flat.card)
+
+    def test_native_multi_scatter_references_interleaved_pairs_and_keeps_the_selected_card(self):
+        from openpyxl import load_workbook
+        from openpyxl.utils import range_boundaries
+
+        w = self.window
+        c = w.card_source_controls
+        c.mode.setCurrentIndex(c.mode.findData("group"))
+        c.scope.setCurrentText("Mark2 · Wafer")
+        c.value.setCurrentText("Pool")
+        c.multi_scatter.setChecked(True)
+        w.run_analysis()
+        with TemporaryDirectory() as folder:
+            path = w.export_excel(Path(folder) / "multi.xlsx")
+            book = load_workbook(path)
+            sheet = book["Match Original (WO Card)"]
+            helper = book["_Plot data"]
+            self.assertEqual(helper.sheet_state, "hidden")
+            chart = sheet._charts[0]
+            self.assertFalse(chart.visible_cells_only)
+            self.assertEqual([s.tx.v for s in chart.series], ["Other", "Pool"])
+            self.assertEqual(len({s.trendline.trendlineLbl.layout.manualLayout.x for s in chart.series}), 2)
+            for series, rows in zip(chart.series, ([3, 5, 6], [1, 2, 4])):
+                self.assertTrue(series.trendline.dispEq and series.trendline.dispRSqr)
+                x, y = series.xVal.numRef.f, series.yVal.numRef.f
+                self.assertTrue(x.startswith("'_Plot data'!"))
+                col, start, _, end = range_boundaries(x.split("!")[1])
+                self.assertEqual([helper.cell(i, col-2).value for i in range(start, end+1)], rows)
+                self.assertEqual(range_boundaries(y.split("!")[1]), (col+1, start, col+1, end))
+                for i in range(start, end+1):
+                    for j in (col, col+1):
+                        self.assertIn("'Match Original (WO Card)'!", helper.cell(i, j).value)
+            self.assertEqual(w.result.card("CD").valid_pairs, 3)
+            book.close()
+
+    def test_scatter_export_limit_requires_confirmation_only_above_either_threshold(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+        from metrology_app.export_job import confirm_multi_scatter
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
+            self.assertTrue(confirm_multi_scatter(self.window, [("preview", 3000, 5)]))
+            ask.assert_not_called()
+            self.assertFalse(confirm_multi_scatter(self.window, [("preview", 3001, 5)]))
+            self.assertFalse(confirm_multi_scatter(self.window, [("final", 3000, 6)]))
+            ask.return_value = QMessageBox.StandardButton.Yes
+            self.assertTrue(confirm_multi_scatter(self.window, [("preview", 3001, 6)]))
+            self.assertEqual(ask.call_count, 3)
+
     def test_card_source_selects_a_mark2_label_and_restores_stage_manual_coefficients(self):
         from unittest.mock import patch
         from metrology_app.card_source_ui import ManualCardDialog
