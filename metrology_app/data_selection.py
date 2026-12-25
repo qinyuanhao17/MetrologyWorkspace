@@ -73,24 +73,51 @@ def _selection_display(frame, state):
     return shown.iloc[:, positions]
 
 
+def _selection_steps(owner, ids, slot):
+    saved = getattr(owner, "_selection_histories", {}).get(slot)
+    if saved and saved[0] == tuple(ids):
+        return saved[1], saved[2]
+    return (), 0
+
+
+def _save_steps(owner, ids, slot, steps, index):
+    # Keep only source IDs and deltas, never a closed dialog or its Qt commands.
+    if not hasattr(owner, "_selection_histories"):
+        owner._selection_histories = {}
+    owner._selection_histories[slot] = (tuple(ids), steps, index)
+
+
+def record_chart_checks(owner, ids, added, removed, *, slot="raw"):
+    if not added and not removed:
+        return
+    steps, index = _selection_steps(owner, ids, slot)
+    steps = steps[:index] + ((frozenset(added), frozenset(removed), None),)
+    _save_steps(owner, ids, slot, steps, len(steps))
+
+
 class _ParticipationEdit(QUndoCommand):
-    def __init__(self, model, added, removed, redraw):
+    def __init__(self, model, added, removed, redraw=None, hide=None):
         super().__init__("Change participation")
         self.model = ref(model)
         self.added, self.removed = added, removed
         self.redraw = redraw
+        self.hide = hide
 
-    def _apply(self, added, removed, redraw=None):
+    def _apply(self, added, removed, *, undo=False):
         model = self.model()
-        if model is not None:
-            model._apply_checks(added, removed, redraw)
+        if model is None or model.restoring_history:
+            return
+        if self.hide is not None:
+            model.parent().hide_excluded.setChecked(not self.hide if undo else self.hide)
+        else:
+            model._apply_checks(added - model.locked_unchecked, removed - model.locked_unchecked, self.redraw)
 
     def redo(self):
-        self._apply(self.added, self.removed, self.redraw)
+        self._apply(self.added, self.removed)
         self.redraw = None
 
     def undo(self):
-        self._apply(self.removed, self.added)
+        self._apply(self.removed, self.added, undo=True)
 
 
 class ParticipationModel(QAbstractTableModel):
@@ -107,6 +134,7 @@ class ParticipationModel(QAbstractTableModel):
         self.locked_unchecked = frozenset(locked_unchecked)
         self.checked = set(checked)
         self.history = QUndoStack(self)
+        self.restoring_history = False
         self.headers = ["Use"] + list(frame.columns)
         self.rows = list(range(len(frame)))
         self.sort_column, self.sort_order = -1, Qt.SortOrder.AscendingOrder
@@ -132,7 +160,7 @@ class ParticipationModel(QAbstractTableModel):
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             if column == 0:
                 if role == Qt.ItemDataRole.ToolTipRole and self.ids[row] in self.locked_unchecked:
-                    return "Excluded by the Wafers panel. Enable the wafer to restore its point choices."
+                    return "Excluded by the wafer filter. Enable the wafer to restore its point choices."
                 return "Participates" if role == Qt.ItemDataRole.ToolTipRole and self.ids[row] in self.checked else ""
             value = self.frame.iat[row, column - 1]
             return "" if pd.isna(value) else str(value)
@@ -379,6 +407,8 @@ class SelectionDialog(QDialog):
         self.model.changed.connect(self.update_status)
         self.model.changed.connect(self.selectionChanged.emit)
         self.hide_excluded.toggled.connect(self.selectionChanged.emit)
+        self.hide_excluded.clicked.connect(self._record_hide)
+        self._history_owner = None
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.timeout.connect(self.refresh_rows)
@@ -386,6 +416,30 @@ class SelectionDialog(QDialog):
         self.model.modelReset.connect(lambda: setattr(self.table, "anchor", None))
         self._rebuild_filter_rows()
         self.refresh_rows()
+
+    def _record_hide(self, hidden):
+        self.model.history.push(_ParticipationEdit(self.model, set(), set(), hide=hidden))
+
+    def bind_history(self, owner, slot="raw"):
+        self._history_owner = owner
+        self._history_slot = slot
+        steps, index = _selection_steps(owner, self.model.ids, slot)
+        # QUndoStack.push calls redo. The current model already reflects Apply.
+        self.model.restoring_history = True
+        try:
+            for added, removed, hide in steps:
+                self.model.history.push(_ParticipationEdit(self.model, added, removed, hide=hide))
+            self.model.history.setIndex(index)
+        finally:
+            self.model.restoring_history = False
+
+    def accept(self):
+        if self._history_owner is not None:
+            stack = self.model.history
+            steps = tuple((cmd.added, cmd.removed, cmd.hide)
+                          for cmd in (stack.command(i) for i in range(stack.count())))
+            _save_steps(self._history_owner, self.model.ids, self._history_slot, steps, stack.index())
+        super().accept()
 
     def _size_columns(self):
         self.table.setColumnWidth(0, 56)
@@ -802,10 +856,10 @@ def selection_frame(plan):
 class DataSelectionDialog(SelectionDialog):
     """The Match Workbook's Order / Reference / Raw participation dialog."""
 
-    def __init__(self, plan, parent=None):
+    def __init__(self, plan, parent=None, *, source_label=None):
         self.plan = plan
         self.selection = deepcopy(plan.state["data_selection"])
-        frame = selection_frame(plan)
+        frame = plan.raw if source_label else selection_frame(plan)
         ids = participation_ids(plan.raw, self.selection)
         checked = [ids[row] for row in plan.included_rows]
         locked = {ids[row] for row in plan.wafer_excluded}
@@ -815,6 +869,12 @@ class DataSelectionDialog(SelectionDialog):
                          row_bools=view["row_bools"], group_bools=view["group_bools"],
                          show=view["show"], search=view["search"], hide_excluded=view["hide_excluded"],
                          locked_unchecked=locked)
+        if parent is not None and not source_label:
+            self.bind_history(parent)
+        if source_label:
+            self.setWindowTitle(source_label + " Data Selection")
+            self.hide_excluded.setToolTip("Hide unchecked points and their linked partners without deleting source rows.")
+            return
         self.hide_excluded.setToolTip("Apply hides unchecked records in Order, Reference, Raw Data and linked Match-selection views. Uncheck and Apply to restore them; source data is never deleted.")
 
     def accept(self):
@@ -838,14 +898,14 @@ class FrameSelectionDialog(SelectionDialog):
 
     def __init__(self, frame, excluded=(), parent=None, extra_frames=None, *,
                  filters=None, row_bools=None, group_bools=None, show="all", search="", hide_excluded=False,
-                 prefix_raw=False, context=None):
+                 prefix_raw=False, context=None, history_slot="raw", record_ids=None):
         self.excluded = []
         self.saved_filters = deepcopy([list(row) for row in (filters or [])])
         self.saved_row_bools = [list(bools) for bools in (row_bools or [])]
         self.saved_group_bools = list(group_bools or [])
         self.saved_show = show
         frame = frame.reset_index(drop=True)
-        keys = participation_source_keys(frame)
+        keys = participation_source_keys(frame) if record_ids is None else tuple(record_ids)
         self._previous_excluded = set(excluded)
         checked = [key for key in keys if key not in self._previous_excluded]
         display = frame
@@ -862,6 +922,8 @@ class FrameSelectionDialog(SelectionDialog):
                          title="Data selection — rows used by this window",
                          row_bools=self.saved_row_bools, group_bools=self.saved_group_bools,
                          show=self.saved_show, search=search, hide_excluded=hide_excluded, context=context)
+        if parent is not None:
+            self.bind_history(parent, history_slot)
 
     def accept(self):
         absent = self._previous_excluded.difference(self.model.ids)

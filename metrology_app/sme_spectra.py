@@ -652,6 +652,9 @@ def natural_key(value: Any) -> tuple:
     )
 
 
+CHANNEL_FIELDS = ("Instrument", "CH", "AOI", "AZI")
+
+
 @dataclass(frozen=True, slots=True)
 class ChannelKey:
     instrument: str
@@ -659,6 +662,21 @@ class ChannelKey:
     aoi_deg: float | None
     azi_deg: float | None
     spectrum_type: str
+    fields: tuple[str, ...] = CHANNEL_FIELDS
+
+    def grouped(self, fields, family=False):
+        """Return a display key without changing the physical channel."""
+        if fields == CHANNEL_FIELDS and not family:
+            return self
+        instrument = self.instrument if "Instrument" in fields else ""
+        if family:
+            match = re.fullmatch(r"([A-Za-z]+)(?:[ _-]*\d+|[ _-]+[IVX]+)\+?", instrument)
+            if match:
+                instrument = match[1]
+        return ChannelKey(instrument, self.channel_id if "CH" in fields else 0,
+                          self.aoi_deg if "AOI" in fields else None,
+                          self.azi_deg if "AZI" in fields else None,
+                          self.spectrum_type if fields == CHANNEL_FIELDS else "", fields)
 
     @property
     def sort_key(self) -> tuple:
@@ -674,7 +692,9 @@ class ChannelKey:
     def legend_label(self) -> str:
         aoi = "?" if self.aoi_deg is None else f"{self.aoi_deg:.0f}°"
         azi = "?" if self.azi_deg is None else f"{self.azi_deg:.0f}°"
-        return f"{self.instrument} · CH{self.channel_id} · AOI {aoi} · AZI {azi}"
+        labels = (self.instrument, f"CH{self.channel_id}", f"AOI {aoi}", f"AZI {azi}")
+        return " \u00b7 ".join(label for name, label in zip(CHANNEL_FIELDS, labels)
+                          if name in self.fields) or "All channels"
 
 
 @dataclass(frozen=True, slots=True)

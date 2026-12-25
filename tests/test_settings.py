@@ -133,6 +133,16 @@ class RecentWkbSettingsTests(unittest.TestCase):
             self.assertEqual(get_settings(), active)
             self.assertEqual({item.name for item in Path(folder).iterdir()}, {"settings.yaml"})
 
+    def test_invalid_recovery_retention_never_enables_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.yaml"
+            for days in (0, -1, True, 366, "invalid"):
+                path.write_text(yaml.safe_dump({"recovery_retention_enabled": True,
+                                                "recovery_retention_days": days}), encoding="utf-8")
+                settings = load_settings(path)
+                self.assertEqual(settings["recovery_retention_days"], 7)
+                self.assertFalse(settings["recovery_retention_enabled"])
+
     def test_invalid_stored_recovery_intervals_fall_back_to_a_safe_default(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "settings.yaml"

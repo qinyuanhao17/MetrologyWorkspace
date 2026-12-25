@@ -479,6 +479,18 @@ def recovery_directory():
     return Path(override) if override else Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MetrologyWorkspace" / "recovery"
 
 
+def clean_expired_recovery():
+    """Only expire generated drafts that are not owned by a live document."""
+    from .settings import get_settings
+    settings = get_settings()
+    if not settings["recovery_retention_enabled"]:
+        return
+    from .recovery import expire_drafts
+    protected = {path for doc in tuple(DOCUMENTS)
+                 for path in (doc.recovery_path, doc.path, doc._recovery_target) if path}
+    expire_drafts(recovery_directory(), settings["recovery_retention_days"], protected)
+
+
 def apply_recovery_settings():
     """Update every open document, keeping managed-child timers stopped."""
     from .settings import get_settings

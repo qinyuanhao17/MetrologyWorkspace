@@ -577,7 +577,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         if frame.empty or not self._independent_reference_rows():
             return
         view = self._reference_selection_view
-        dialog = FrameSelectionDialog(frame, self._reference_excluded, self,
+        dialog = FrameSelectionDialog(frame, self._reference_excluded, self, history_slot="ref",
                                       filters=view.get("filters"), row_bools=view.get("row_bools"),
                                       group_bools=view.get("group_bools"), show=view.get("show", "all"),
                                       search=view.get("search", ""), context=view.get("context"),
@@ -620,6 +620,8 @@ class CorrelationWindow(DataWorkspaceWindow):
                    and (keys[row] in before) == checked}
         updated = {keys[row] for row in changed}
         if changed:
+            from .data_selection import record_chart_checks
+            record_chart_checks(self, keys, updated if checked else (), () if checked else updated, slot="ref")
             self._reference_excluded = before - updated if checked else before | updated
         changed_raw = super()._change_chart_checks(raw, checked)
         if changed and not changed_raw:

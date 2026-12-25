@@ -111,6 +111,9 @@ class ReferenceAlignmentTests(unittest.TestCase):
             self.assertEqual(page.links, links)
             self.assertEqual([raw[0] for _, raw, _ in page.results], ids)
             self.assertEqual([raw[0] for _, raw, _ in window.trend_page._results], ids)
+            if ids:
+                analysis.copy_reference(["Wafer ID"])
+                self.assertEqual(QApplication.clipboard().text().splitlines(), ["Wafer ID", *ids])
             for model in (analysis.reference_model, analysis.raw_model):
                 self.assertEqual(model.document_frame().get("Wafer ID", pd.Series(dtype=str)).tolist(), ids)
             for chart in (analysis.correlation_page, analysis.sequence_page,
@@ -135,6 +138,54 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.filter_wafers(page.raw_wafers)
         check(["D1", "D2", "D3"])
         self.assertEqual(page.ref.frame()["CD"].tolist(), ["1.00", "2.10", "3"])
+
+    def test_independent_source_selections_remember_filtered_rows(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QDialog
+        from metrology_app.data_selection import DataSelectionDialog
+        from metrology_app.reference_summary_window import ReferenceSummaryWindow
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        page = window.alignment
+        for sheet, prefix in ((page.ref, "R"), (page.raw, "D")):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": [prefix + n for n in "1213"],
+                                          "Die Seq": [1, 1, 2, 1], "X(mm)": [0, 1, 2, 3],
+                                          "Y(mm)": [0] * 4, "CD": [1, 2, 3, 4]}))
+        page.link_aligned()
+        page.draw()
+        self.filter_wafers(page.raw_wafers, "D1")
+
+        def edit(dialog):
+            raw = dialog.windowTitle() == "Raw Data Selection"
+            self.assertEqual(dialog.plan.raw["Wafer ID"].tolist(), [("D" if raw else "R") + n for n in "1213"])
+            self.assertEqual(list(dialog.model.rows), list(range(4)))
+            dialog.check_visible(True)
+            ids = dialog.model.ids
+            self.assertEqual(dialog.model.checked, {ids[0], ids[2]} if raw else set(ids))
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "selection.csv"
+                dialog.export_selection_csv(path)
+                self.assertEqual(pd.read_csv(path)["Selection"].tolist(), [1, 0, 1, 0] if raw else [1] * 4)
+            dialog.hide_excluded.setChecked(raw)
+            dialog.model.checked.remove(ids[0 if raw else 2])
+            dialog.accept()
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(DataSelectionDialog, "exec", new=edit):
+            window.open_data_selection("raw")
+            window.open_data_selection("ref")
+        self.assertEqual(window.analysis.participating_positions(window._aligned_raw), set())
+        self.filter_wafers(page.raw_wafers)
+        self.assertEqual(window.analysis.participating_positions(window._aligned_raw), {1, 3})
+        for sheet in (page.raw, page.ref):
+            self.assertEqual(sheet.view.model().rowCount(), 3)
+        with tempfile.TemporaryDirectory() as folder:
+            window.load_workspace(window.save_reference(Path(folder) / "both.ref"))
+            self.assertEqual(window.analysis.participating_positions(window._aligned_raw), {1, 3})
+        window.change_analysis_rows({0, 2}, True)
+        self.assertEqual(window.analysis.participating_positions(window._aligned_raw), set(range(4)))
 
     def test_old_deleted_wafer_reopens_as_a_reversible_filter(self):
         from metrology_app.reference_summary_window import ReferenceSummaryWindow
@@ -374,6 +425,19 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertLess(left.value(), previous[0])
         self.assertLess(right.value(), previous[1])
         self.assertEqual(left.value(), right.value())
+
+        self.filter_wafers(ref, "R1")
+        app.processEvents()
+        self.assertLess(left.maximum(), right.maximum())
+        left.setValue(0)
+        right.setValue(0)
+        wheel(raw, -120, control)
+        self.assertEqual(left.value(), min(right.value(), left.maximum()))
+        left.setValue(left.maximum())
+        right.setValue(left.maximum())
+        wheel(ref, -120, control)
+        self.assertGreater(right.value(), left.maximum())
+        self.assertEqual(left.value(), left.maximum())
 
     def test_bias_converts_reference_into_raw_units(self):
         ref = pd.DataFrame({'Wafer ID':['R'],'X(mm)':['1.00'],'Y(mm)':['-2.00']})
@@ -861,7 +925,8 @@ class ReferenceAlignmentTests(unittest.TestCase):
         }))
         alignment.set_link(('R1', '', ''), ('D1', 'L', 'P'))
         alignment.apply_sort()
-        self.assertFalse(window.data_selection_action.isEnabled())
+        self.assertTrue(window.raw_data_selection_action.isEnabled())
+        self.assertTrue(window.ref_data_selection_action.isEnabled())
         self.assertTrue(window.analysis.model.document_frame().empty)
         self.assertTrue(window.analysis.reference_model.document_frame().empty)
         alignment.draw()
@@ -940,7 +1005,8 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(copied["Ref Die Seq"].tolist(), ["82", "", "80", "81"])
 
         alignment.clear_links()
-        self.assertFalse(window.data_selection_action.isEnabled())
+        self.assertTrue(window.raw_data_selection_action.isEnabled())
+        self.assertTrue(window.ref_data_selection_action.isEnabled())
         self.assertTrue(window.analysis.model.document_frame().empty)
         self.assertTrue(window.analysis.reference_model.document_frame().empty)
 
@@ -1166,14 +1232,14 @@ class ReferenceAlignmentTests(unittest.TestCase):
 
         def exclude_middle(dialog):
             self.assertEqual(len(dialog.plan.raw), 3)
-            self.assertIn('CD', dialog.plan.reference)
+            self.assertIn('CD', dialog.plan.raw)
             dialog.model.checked.remove(dialog.model.ids[1])
             dialog.hide_excluded.setChecked(True)
             dialog.accept()
             return QDialog.DialogCode.Accepted
 
         with patch.object(DataSelectionDialog, 'exec', new=exclude_middle):
-            window.data_selection_action.trigger()
+            window.raw_data_selection_action.trigger()
         analysis = window.analysis
         self.assertEqual(analysis.participating_positions(analysis.raw_model.document_frame()), {0, 2})
         self.assertEqual(analysis.sheet.model().rowCount(), 3)  # header and two participating rows
@@ -1193,7 +1259,7 @@ class ReferenceAlignmentTests(unittest.TestCase):
             self.assertEqual(sheet.source_rows, [2, 3, 4])
         for columns in (['CD'], ['Wafer ID', 'CD']):
             analysis.copy_reference(columns)
-            self.assertEqual(clipboard_frame(app.clipboard().text())['CD'].tolist(), ['1', '', '3'])
+            self.assertEqual(clipboard_frame(app.clipboard().text())['CD'].tolist(), ['1', '3'])
 
         with tempfile.TemporaryDirectory() as folder:
             reopened.load_workspace(window.save_reference(Path(folder) / 'selection.ref'))
@@ -1208,7 +1274,7 @@ class ReferenceAlignmentTests(unittest.TestCase):
             return QDialog.DialogCode.Accepted
 
         with patch.object(DataSelectionDialog, 'exec', new=show_excluded):
-            window.data_selection_action.trigger()
+            window.raw_data_selection_action.trigger()
         for sheet in (page.ref, page.raw):
             self.assertIs(sheet.view.model(), sheet.model)
         analysis.copy_reference(['Wafer ID', 'CD'])
@@ -1507,6 +1573,56 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(page.raw.source_rows, [2, 3, 4, 5, 6])
         self.assertEqual([key[0] for key in page.raw_wafers.keys() if key], ['D2', 'Unlinked', 'D1'])
         self.assertTrue(page.status.isHidden())
+
+    def test_raw_order_pairs_ambiguous_fields_by_numeric_field_xy_before_restoring_raw(self):
+        from metrology_app.reference_alignment_ui import ReferenceAlignmentPage, CoordinateTrendPage
+
+        page = ReferenceAlignmentPage(CoordinateTrendPage())
+        self.addCleanup(page.close)
+        page.ref.set_frame(pd.DataFrame({
+            "Wafer ID": ["R"] * 4, "Field X": [10, 2, -3, 2], "Field Y": [0, 9, 0, -1],
+            "X(mm)": ["10", "2", "-3", "2"], "Y(mm)": ["0", "9", "0", "-1"],
+            "Value": ["10.00", "2.90", "-3.00", "2.01"],
+        }))
+        page.raw.set_frame(pd.DataFrame({
+            "Wafer ID": ["D"] * 4, "Field X": [2, -3, 2, 11], "Field Y": [-1, 0, 9, 0],
+            "X(mm)": ["12.1", "-2.9", "2.1", "10.1"], "Y(mm)": ["-1", "0", "9", "0"],
+        }))
+        page.link_aligned()
+        original = page.raw.frame()
+        page.raw.reorder([2, 0, 3, 1])
+        page.apply_raw_order()
+        pd.testing.assert_frame_equal(page.raw.frame(), original)
+        self.assertEqual(page.ref.source_rows, [5, 4, 3, 2])
+        self.assertEqual(page.ref.frame()["Value"].tolist(), ["2.01", "-3.00", "2.90", "10.00"])
+        page.draw()
+        result = page.results[0][2]
+        self.assertEqual(result["Raw source row"].tolist(), [2, 3, 4, 5])
+        self.assertEqual(result["Ref source row"].tolist(), [5, 4, 3, 2])
+        self.assertEqual(result["Bias X (mm)"].round(6).tolist(), [10.1, 0.1, 0.1, 0.1])
+        self.assertEqual(result["Bias Y (mm)"].tolist(), [0] * 4)
+
+    def test_linked_order_keeps_field_priority_and_requires_two_complete_xy_sets(self):
+        from metrology_app.reference_alignment import linked_row_order
+
+        ref = pd.DataFrame({"Wafer ID": ["R"] * 3, "Field X": [1, 2, 3], "Field Y": [0] * 3,
+                            "X(mm)": [1, 2, 3], "Y(mm)": [0] * 3})
+        raw = ref.assign(**{"Wafer ID": "D", "Field X": [3, 1, 2]})
+        links = {("R", "", ""): ("D", "", "")}
+
+        def order():
+            return linked_row_order(ref, raw, infer_alignment_columns(ref),
+                                    infer_alignment_columns(raw), links)[0]
+
+        self.assertEqual(order(), [2, 0, 1])
+        raw["Field X"] = [3, 1, 1]
+        raw["Field Y"] = [0, float("nan"), 0]
+        self.assertEqual(order(), [0, 1, 2])
+        raw["Field Y"] = [0, 0, 0]
+        self.assertEqual(order(), [2, 0, 1])
+        raw.drop(index=2, inplace=True)
+        raw["Field X"] = [2, 3]
+        self.assertEqual(order(), [1, 2, 0])
 
     def test_linked_order_buttons_restore_original_anchor_and_preserve_pairs_after_sort(self):
         from PyQt6.QtWidgets import QApplication

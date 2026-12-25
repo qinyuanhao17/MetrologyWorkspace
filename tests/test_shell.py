@@ -309,6 +309,29 @@ class ShellTests(unittest.TestCase):
             shell.deleteLater()
             APP.processEvents()
 
+    def test_activity_click_keeps_text_visible_and_double_click_restores_window(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from metrology_app.settings import save_settings
+
+        for theme in ("light", "dark"):
+            save_settings({"theme": theme})
+            shell = MainWindow()
+            self.addCleanup(shell.close)
+            shell.show()
+            window = shell.open_component("wafer_map")
+            window.showMinimized()
+            APP.processEvents()
+            log = shell.activity
+            pos = log.visualItemRect(log.item(0)).center()
+            QTest.mouseClick(log.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            self.assertFalse(log.selectedItems(), theme)
+            self.assertTrue(window.isMinimized())
+            QTest.mouseDClick(log.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            self.assertFalse(window.isMinimized())
+            self.assertFalse(log.selectedItems())
+            shell.close()
+
     def test_activity_targets_exact_instance_then_reopens_saved_file(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

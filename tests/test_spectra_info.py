@@ -58,6 +58,28 @@ class SpectraInfoTests(unittest.TestCase):
                 self.assertEqual(loaded["Depth"].tolist(), ["004.200", "003.100"])
                 self.assertEqual(loaded["Note"].str.replace("\r\n", "\n").tolist(), ["D\nE", 'A,  "B"\tC'])
 
+    def test_ocd_extra_trailing_comma_is_not_a_measurement_column(self):
+        from metrology_app.spectra_info import group_test_flags_from_csv, load_spectra_info_csv
+
+        raw, spectra = self.sources()
+        report = build_spectra_info(raw, pd.DataFrame(), spectra, checked_keys={s.key for s in spectra})
+        data = report.with_flags.copy()
+        data["Test Flag"] = [3, -1]
+        data["Note"] = ["quoted,", ""]
+        lines = data.to_csv(index=False, lineterminator="\n").splitlines()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ocd.csv"
+            for suffixes in ((",", ",", ","), ("", ", \t", ""), (",", "", "")):
+                with self.subTest(suffixes=suffixes):
+                    path.write_text("\n".join(line + tail for line, tail in zip(lines, suffixes)), encoding="utf-8-sig")
+                    self.assertEqual(group_test_flags_from_csv(path, raw), ({0: 3, 1: -1}, 0))
+                    loaded, _ = load_spectra_info_csv(path, report)
+                    self.assertEqual(loaded["Note"].tolist(), ["quoted,", ""])
+                    self.assertEqual(list(loaded), list(data.drop(columns=list(INFO_COLUMNS))))
+            path.write_text(lines[0] + ",\n" + lines[1] + ",extra", encoding="utf-8-sig")
+            with self.assertRaisesRegex(ValueError, "wrong number of fields"):
+                load_spectra_info_csv(path, report)
+
     def test_selection_csv_uses_sme_until_copy_wkb_selection(self):
         from metrology_app.selection_script import export_script
         raw, sources = self.sources()
@@ -110,6 +132,9 @@ class SpectraInfoTests(unittest.TestCase):
                 self.assertTrue(paths[1].name.startswith("Spectra_Info_L_2"))
                 single = folder / "single.csv"
                 info.export_csv(single)
+                for output in [single, *paths]:
+                    for line in output.read_text(encoding="utf-8-sig").splitlines():
+                        self.assertFalse(line.endswith(","), line)
                 expected = pd.read_csv(single, dtype=str, keep_default_na=False)
                 for lot, path in zip(("L1", "L/2"), paths):
                     actual = pd.read_csv(path, dtype=str, keep_default_na=False)

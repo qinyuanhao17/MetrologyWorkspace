@@ -103,6 +103,9 @@ def _read_spectra_info_csv(path):
         reader = csv.reader(_ocd_csv_lines(stream), strict=True)
         headers = ["Test Flag" if normalized(c) == "testflag" else c.strip()
                    for c in next((row for row in reader if row), [])]
+        # OCD may append one delimiter independently to the header and data rows.
+        if headers and not headers[-1]:
+            headers.pop()
         missing = [name for name in INFO_COLUMNS if name not in headers]
         if missing:
             raise ValueError("Missing Spectra Info columns: " + ", ".join(missing))
@@ -112,6 +115,8 @@ def _read_spectra_info_csv(path):
         for row in reader:
             if not row:
                 continue
+            if len(row) == len(headers) + 1 and not row[-1].strip(" \t"):
+                row.pop()
             if len(row) != len(headers):
                 raise ValueError(f"CSV row {reader.line_num} has the wrong number of fields.")
             rows.append([value.strip(" \t") for value in row])

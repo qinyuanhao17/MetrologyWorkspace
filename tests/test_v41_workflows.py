@@ -163,6 +163,62 @@ class V41Workflows(unittest.TestCase):
                 warning.assert_called_once()
                 self.assertEqual([model.index(i, 4).data() for i in range(6)], ["0"] * 6)
 
+    def test_selection_history_keeps_steps_chart_edits_and_redo_after_apply(self):
+        from metrology_app.data_selection import DataSelectionDialog
+        window = self.match()
+
+        def open_dialog(edit, apply=True):
+            def choose(dialog):
+                edit(dialog)
+                if apply:
+                    dialog.accept()
+                    return dialog.DialogCode.Accepted
+                return dialog.DialogCode.Rejected
+
+            with patch.object(DataSelectionDialog, "exec", choose):
+                window.select_analysis_data()
+
+        def first(dialog):
+            dialog.model.change_checks(dialog.model.ids[:1], False)
+            dialog.model.change_checks(dialog.model.ids[1:2], False)
+
+        open_dialog(first)
+        self.assertEqual(len(window._chart_edits.uncheck({2, 3})), 2)
+
+        def undo_chart(dialog):
+            self.assertTrue(dialog.undo_button.isEnabled())
+            dialog.undo_button.click()
+            self.assertEqual(dialog.model.checked, set(dialog.model.ids[2:]))
+
+        open_dialog(undo_chart, apply=False)
+        open_dialog(undo_chart)
+        self.assertEqual(window.result.source_rows, (2, 3, 4, 5))
+        open_dialog(lambda d: d.redo_button.click())
+        self.assertEqual(window.result.source_rows, (4, 5))
+
+        def branch(dialog):
+            dialog.undo_button.click()
+            dialog.undo_button.click()
+            self.assertEqual(dialog.model.checked, set(dialog.model.ids[1:]))
+            dialog.model.change_checks(dialog.model.ids[-1:], False)
+            self.assertFalse(dialog.redo_button.isEnabled())
+
+        open_dialog(branch)
+        self.assertEqual(window.result.source_rows, (1, 2, 3, 4))
+
+    def test_hide_rows_uses_applied_selection_with_unfinished_group_edit(self):
+        window = self.match()
+        controls = window.group_controls
+        controls.order_model.edit({(1, 0): "invalid"})
+        self.assertIsNone(controls.plan)
+        self.select(window, True)
+        for view in (window.reference_view, window.raw_view):
+            self.assertEqual(view.model().rowCount(), 4)
+        self.assertEqual(window.order_view.model().rowCount(), 3)
+        self.select(window, False, exclude=False)
+        self.assertIs(window.reference_view.model(), window.reference_model)
+        self.assertIs(window.raw_view.model(), window.raw_model)
+
     def test_hidden_participation_is_reversible_and_edits_only_visible_source_rows(self):
         window = self.match()
         before = window.workspace_snapshot().frames

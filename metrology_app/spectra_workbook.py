@@ -11,14 +11,17 @@ import zlib
 import numpy as np
 import pandas as pd
 
-from .sme_spectra import ChannelKey, LoadIssue, LoadResult, SpectrumChannel, SpectrumFile, SpectrumIdentity
+from .sme_spectra import CHANNEL_FIELDS, ChannelKey, LoadIssue, LoadResult, SpectrumChannel, SpectrumFile, SpectrumIdentity
 from .spectra_plots import WaferChannelKey
 from .workspace_store import WorkspaceSnapshot, json_text
 
 
 def _key(value):
     value = dict(value)
-    value["channel"] = ChannelKey(**value["channel"])
+    channel = dict(value["channel"])
+    level = channel.pop("level", 4)
+    channel["fields"] = tuple(channel.get("fields", CHANNEL_FIELDS[:level]))
+    value["channel"] = ChannelKey(**channel)
     if value.get("category") == "folder" and value.get("category_value"):
         value["category_value"] = str(PureWindowsPath(value["category_value"]))
     return WaferChannelKey(**value)
@@ -124,6 +127,10 @@ def snapshot(viewer):
           "baseline": viewer._baseline_key, "analysis": viewer.analysis_mode,
           "group_by": viewer.group_by_combo.currentData(), "color_by": viewer._color_mode,
           "group_color_level": viewer._group_color_level,
+          "channel_level": viewer.channel_slider.value(),
+          "channel_fields": list(viewer.channel_fields),
+          "instrument_family": viewer.family_action.isChecked(),
+          "split_color": viewer.split_color_action.isChecked(),
           "folder_level": viewer._folder_level,
           "folder_path": viewer._folder_path,
           "import_folders": list(viewer._import_folders),
@@ -199,12 +206,17 @@ def _validate_ui(viewer, draft):
         raise ValueError("Invalid Spectra Info or Test Flag settings.")
     if (ui.get("version") != 1 or ui.get("analysis") not in {"original", "residual", "average", "3sigma"}
             or ui.get("color_by") not in {"wafer", "sme", "folder", "testflag", "group"}
+            or type(ui.get("channel_level", 4)) is not int or not 0 <= ui.get("channel_level", 4) <= 4
             or type(ui.get("group_color_level", 0)) is not int or ui.get("group_color_level", 0) < 0
             or ui.get("group_by") not in {"wafer", "lot", "pad", "die", "folder"}
             or type(ui.get("folder_level", 0)) is not int or ui.get("folder_level", 0) < 0
             or (ui.get("folder_path") is not None and not isinstance(ui["folder_path"], str))
             or list(draft.frames["spectra"].columns) != ["source", "metadata", "samples"]):
         raise ValueError("Invalid or unsupported Spectra file settings.")
+    fields = ui.get("channel_fields")
+    if ("channel_fields" in ui and (not isinstance(fields, list) or fields != [f for f in CHANNEL_FIELDS if f in fields])
+            or type(ui.get("instrument_family", False)) is not bool or type(ui.get("split_color", True)) is not bool):
+        raise ValueError("Invalid channel grouping.")
     for name in ("checked", "selected"):
         if not isinstance(ui.get(name), list) or not all(isinstance(key, str) for key in ui[name]):
             raise ValueError("Invalid spectrum selection.")
@@ -313,6 +325,8 @@ def restore(viewer, draft):
     selection_frame = file_metadata_dataframe(spectra).rename(columns=lambda c: f"Raw Data / {c}")
     view = validate_view(selection_frame, ui.get("data_selection", {}))
     # Restore on an invisible window, avoiding a separate redraw for each choice.
+    viewer._set_channel_fields(ui.get("channel_fields", CHANNEL_FIELDS[:ui.get("channel_level", 4)]),
+                               ui.get("instrument_family", False), ui.get("split_color", True))
     viewer.apply_load_result(LoadResult(tuple(spectra), issues), replace=True, allow_empty_replace=True)
     viewer.spec_save_type = ui.get("save_type", "embedded")
     viewer.spec_save_actions[viewer.spec_save_type].setChecked(True)

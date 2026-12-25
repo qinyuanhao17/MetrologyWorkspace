@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QSizePolicy,
     QPushButton,
+    QSlider,
     QSplitter,
     QStyle,
     QStyleOptionViewItem,
@@ -47,6 +48,7 @@ from .settings import apply_theme as apply_window_theme, get_settings, save_sett
 from .widgets import ScrollSafeComboBox
 from .sme_spectra import (
     M_COLS,
+    CHANNEL_FIELDS,
     ChannelKey,
     LoadResult,
     SpectrumCatalog,
@@ -114,6 +116,51 @@ LEGEND_METRICS = {
     "Psi Delta": ("psi", "delta"),
     "Reflectance": ("reflectance",),
 }
+
+
+class _ChannelSlider(QSlider):
+    levels = ("All", *CHANNEL_FIELDS)
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setRange(0, len(self.levels) - 1)
+        self.setValue(self.maximum())
+        self.setPageStep(1)
+        self.setFixedSize(106, 28)
+        self.setAccessibleName("Channel grouping level")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        y = self.height() // 2
+        step = (self.width() - 2 * y) / self.maximum()
+        center = y + round(self.value() * step)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.palette().midlight())
+        painter.drawRoundedRect(0, 1, self.width(), 2 * y - 2, y - 1, y - 1)
+        painter.setBrush(QColor("#0986dc"))
+        painter.drawRoundedRect(1, 2, center + y - 2, 2 * y - 4, y - 2, y - 2)
+        for i in range(self.maximum() + 1):
+            painter.setBrush(QColor("white") if i <= self.value() else self.palette().shadow())
+            r = 9 if i == self.value() else 2
+            painter.drawEllipse(y + round(i * step) - r, y - r, 2 * r, 2 * r)
+        if self.hasFocus():
+            painter.setPen(self.palette().highlight().color())
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(0, 0, self.width() - 1, self.height() - 1, y, y)
+
+    def _move_to(self, event):
+        x = event.position().x() - self.height() / 2
+        self.setValue(round(x * self.maximum() / (self.width() - self.height())))
+        QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), self.toolTip(), self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._move_to(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._move_to(event)
 
 
 class _SpectrumTreeItem(QTreeWidgetItem):
@@ -562,7 +609,7 @@ class SpectraViewerWindow(QMainWindow):
         self.group_by_combo = QComboBox()
         for key, label in GROUP_LABELS:
             self.group_by_combo.addItem(label, key)
-        self.group_by_combo.setMinimumWidth(150)
+        self.group_by_combo.setMinimumWidth(134)
         self.group_by_combo.currentIndexChanged.connect(self._grouping_changed)
         heading.addWidget(self.group_by_combo)
         heading.addWidget(QLabel("Color By", objectName="navigationLabel"))
@@ -572,7 +619,7 @@ class SpectraViewerWindow(QMainWindow):
         self.color_by_combo.addItem("Folder", "folder")
         self.color_by_combo.addItem("TestFlag", "testflag")
         self.color_by_combo.addItem("Group", "group")
-        self.color_by_combo.setMinimumWidth(125)
+        self.color_by_combo.setMinimumWidth(116)
         self.color_by_combo.currentIndexChanged.connect(
             lambda index: self.set_color_mode(self.color_by_combo.itemData(index)))
         heading.addWidget(self.color_by_combo)
@@ -601,6 +648,27 @@ class SpectraViewerWindow(QMainWindow):
         self.spectra_info_button = QPushButton("Spectra Info", objectName="primary")
         self.spectra_info_button.setEnabled(False)
         self.spectra_info_button.clicked.connect(self.open_spectra_info)
+        self.channel_slider = _ChannelSlider()
+        self.channel_button = QPushButton("Channel")
+        menu = SpectrumViewMenu(self.channel_button)
+        self.channel_button.setMenu(menu)
+        self.channel_actions = {}
+        for name in CHANNEL_FIELDS:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.triggered.connect(self._channel_fields_changed)
+            self.channel_actions[name] = action
+        menu.addSeparator()
+        self.family_action = menu.addAction("Merge instrument models (UVSE 3 / 4 \u2192 UVSE)")
+        self.family_action.setCheckable(True)
+        self.family_action.triggered.connect(self._channel_fields_changed)
+        self.split_color_action = menu.addAction("Separate by Color By value")
+        self.split_color_action.setCheckable(True)
+        self.split_color_action.triggered.connect(self._channel_fields_changed)
+        self._set_channel_fields(CHANNEL_FIELDS)
+        heading.addWidget(self.channel_button)
+        heading.addWidget(self.channel_slider)
+        self.channel_slider.valueChanged.connect(self._channel_level_changed)
         self.wavelength_start_edit, self.wavelength_stop_edit = (QLineEdit(), QLineEdit())
         for field, label in ((self.wavelength_start_edit, "Wavelength Start"),
                              (self.wavelength_stop_edit, "Wavelength Stop")):
@@ -924,6 +992,7 @@ class SpectraViewerWindow(QMainWindow):
         imported = tuple(str(Path(folder).resolve()) for folder in folders)
         if replace:
             self.edit_history.clear()
+            self._selection_histories = {}
             self._imported_info = {}
             self._selection_xy = {}
             self._import_folders = tuple(dict.fromkeys(imported))
@@ -985,8 +1054,14 @@ class SpectraViewerWindow(QMainWindow):
         self.plot_placeholder.setText(text)
         checked = len(self._checked_keys)
         hidden = len(spectra) - checked if self._data_selection_view.get("hide_excluded") else 0
+        level = self.channel_slider.value()
+        count = self.catalog.channel_count
+        grouped = ""
+        if level < self.channel_slider.maximum() or self.family_action.isChecked():
+            groups = {self._display_channel(channel.key) for source in spectra for channel in source.channels}
+            grouped = f" ({len(groups)} display groups)"
         self.tree_summary.setText(
-            f"{len(spectra)} spectra · {self.catalog.channel_count} channels · {checked} checked · {hidden} hidden"
+            f"{len(spectra)} spectra · {count} channels{grouped} · {checked} checked · {hidden} hidden"
             + self._issue_summary(self.catalog.issues)
         )
 
@@ -1466,7 +1541,7 @@ class SpectraViewerWindow(QMainWindow):
     def _data_selection_dialog(self):
         from .data_selection import FrameSelectionDialog
         from .spectra_groups import materialized_groups
-        from .match_groups import GroupPlan, participation_source_keys
+        from .match_groups import GroupPlan
         spectra = self.catalog.spectra
         group_flags = self.group_options.group_flags()
         frame, state, flags = materialized_groups(spectra, self.group_options.saved, group_flags)
@@ -1476,10 +1551,10 @@ class SpectraViewerWindow(QMainWindow):
             for axis, column in enumerate(("X(mm)", "Y(mm)")):
                 frame[column] = [self._selection_xy[source.key][axis] if source.key in self._selection_xy else value
                                  for source, value in zip(spectra, frame[column])]
-        ids = participation_source_keys(frame)
-        excluded = [key for key, source in zip(ids, spectra) if source.key not in self._checked_keys]
+        ids = tuple(source.key for source in spectra)
+        excluded = set(ids) - self._checked_keys
         view = self._data_selection_view
-        return FrameSelectionDialog(frame, excluded, self, prefix_raw=True,
+        return FrameSelectionDialog(frame, excluded, self, prefix_raw=True, record_ids=ids,
                                       extra_frames=[("Order", order)],
                                       filters=view.get("filters"), row_bools=view.get("row_bools"),
                                       group_bools=view.get("group_bools"), show=view.get("show", "all"),
@@ -1829,7 +1904,12 @@ class SpectraViewerWindow(QMainWindow):
         self.group_options.apply_test_flags({key: int(value or 0) for key in keys}, from_chart=True)
 
     def set_spectrum_checks(self, updates):
-        valid = {s.key for s in self.catalog.spectra}
+        from .data_selection import record_chart_checks
+        ids = tuple(s.key for s in self.catalog.spectra)
+        valid = set(ids)
+        added = {key for key, value in updates.items() if value and key in valid and key not in self._checked_keys}
+        removed = {key for key, value in updates.items() if not value and key in self._checked_keys}
+        record_chart_checks(self, ids, added, removed)
         for key, checked in updates.items():
             if key in valid:
                 self._checked_keys.add(key) if checked else self._checked_keys.discard(key)
@@ -2080,6 +2160,34 @@ class SpectraViewerWindow(QMainWindow):
         self._color_mode = mode
         self._refresh_plots()
 
+    def _set_channel_fields(self, fields, family=False, split=True):
+        self.channel_fields = tuple(fields)
+        for name, action in self.channel_actions.items():
+            action.setChecked(name in fields)
+        self.family_action.setEnabled("Instrument" in fields)
+        self.family_action.setChecked(family)
+        self.split_color_action.setChecked(split)
+        with QSignalBlocker(self.channel_slider):
+            self.channel_slider.setValue(len(fields))
+        description = " + ".join("Instrument family" if family and name == "Instrument" else name
+                                 for name in fields) or "All channels"
+        self.channel_slider.setAccessibleDescription(description)
+        self.channel_slider.setToolTip("Channel grouping: " + description)
+        self.channel_button.setToolTip("Choose grouping fields: " + description)
+        self.channel_button.setAccessibleName("Channel grouping: " + description)
+
+    def _channel_level_changed(self, level):
+        for name, action in self.channel_actions.items():
+            action.setChecked(name in CHANNEL_FIELDS[:level])
+        self._channel_fields_changed()
+
+    def _channel_fields_changed(self):
+        fields = tuple(name for name, action in self.channel_actions.items() if action.isChecked())
+        self._set_channel_fields(fields, self.family_action.isChecked(), self.split_color_action.isChecked())
+        self._plot_revision += 1
+        self._refresh_placeholder()
+        self._refresh_plots()
+
     def _group_color_level_changed(self, index):
         self._group_color_level = self.group_color_level_combo.itemData(index)
         self._refresh_plots()
@@ -2123,6 +2231,9 @@ class SpectraViewerWindow(QMainWindow):
             return self._group_color_labels
         return frozenset(self.test_flags.items()) if self.color_mode == 'testflag' else None
 
+    def _display_channel(self, key):
+        return key.grouped(self.channel_fields, self.family_action.isChecked())
+
     def _color_key(self, spectrum, channel):
         if self._color_key_revision != self._plot_revision:
             self._color_key_revision = self._plot_revision
@@ -2142,12 +2253,15 @@ class SpectraViewerWindow(QMainWindow):
             return cached
         if mode == "folder":
             value = self._folder_key(spectrum)
-        if value is not None:
-            key = WaferChannelKey("", channel.key, category=mode, category_value=value)
+        display = self._display_channel(channel.key)
+        if not self.split_color_action.isChecked():
+            key = WaferChannelKey("", display)
+        elif value is not None:
+            key = WaferChannelKey("", display, category=mode, category_value=value)
         else:
             identity = spectrum.identity
             individual = mode == "sme"
-            key = WaferChannelKey(identity.wafer, channel.key, identity.lot, identity.pad,
+            key = WaferChannelKey(identity.wafer, display, identity.lot, identity.pad,
                                   spectrum.key if individual else "", spectrum.path.name if individual else "")
         self._color_keys[cache_key] = key
         if key not in self._color_order:
@@ -2166,7 +2280,8 @@ class SpectraViewerWindow(QMainWindow):
         if self._analysis_mode != "original" and cached is not None and cached[0] == signature:
             self._analysis_notes.update(cached[2])
             return cached[1]
-        groups: dict[WaferChannelKey, list[CurveSegment]] = {}
+        groups = {}
+        aggregate = WAFER_AGGREGATES.get(self._analysis_mode)
         notes = {}
         baseline = self.baseline_spectrum if self._analysis_mode == "residual" else None
         for spectrum in self.checked_spectra():
@@ -2189,19 +2304,21 @@ class SpectraViewerWindow(QMainWindow):
                         notes[spectrum.key, channel.key, metric] = f"{spectrum.path.name} · {metric}: {result}"
                         continue
                     x, values = result.wavelength, result.values
-                groups.setdefault(self._color_key(spectrum, channel), []).append(
+                display = self._color_key(spectrum, channel)
+                # Preserve separate physical series even when their legend is shared.
+                key = (display, channel.key, self._wafer_identity(spectrum)) if aggregate else display
+                groups.setdefault(key, []).append(
                     CurveSegment(
                         spectrum.key,
                         x,
                         values,
                     )
                 )
-        aggregate = WAFER_AGGREGATES.get(self._analysis_mode)
         if aggregate is not None:
             aggregated = {}
-            for key, segments in groups.items():
+            for (key, physical, wafer), segments in groups.items():
                 membership = tuple(s.spectrum_key for s in segments)
-                cache_key = self._analysis_mode, metric, key
+                cache_key = self._analysis_mode, metric, key, physical, wafer
                 previous = self._aggregate_cache.get(cache_key)
                 if previous is None or previous[0] != membership:
                     try:
@@ -2213,8 +2330,8 @@ class SpectraViewerWindow(QMainWindow):
                 if isinstance(result, str):
                     notes[key, metric] = f"{key.legend_label} · {metric}: {result}"
                     continue
-                aggregated[key] = [CurveSegment(f"{self._analysis_mode}:{key!r}", result.wavelength, result.values,
-                                                frozenset(membership))]
+                aggregated.setdefault(key, []).append(CurveSegment(
+                    f"{self._analysis_mode}:{key!r}:{physical!r}:{wafer!r}", result.wavelength, result.values, frozenset(membership)))
             groups = aggregated
         if self._analysis_mode != "original":
             self._analysis_segments[metric] = signature, groups, notes
@@ -2261,7 +2378,7 @@ class SpectraViewerWindow(QMainWindow):
             legend.blockSignals(False)
         for index, key in enumerate(channel_keys):
             item = legend.item(index)
-            label = self.group_options.legend_label(key)
+            label = self.group_options.legend_label(key) if self.split_color_action.isChecked() else key.channel.legend_label
             display = label
             if key.category == "folder":
                 folder = PureWindowsPath(key.category_value)
@@ -2833,10 +2950,15 @@ class SpectraViewerWindow(QMainWindow):
     def toggle_channel(self, key: ChannelKey | WaferChannelKey):
         self.set_channel_visible(key, self.channel_hidden(key))
 
+    def _channel_display_keys(self, key):
+        if isinstance(key, WaferChannelKey):
+            return {key}
+        target = self._display_channel(key)
+        return {self._color_key(source, channel) for source in self.catalog.spectra
+                for channel in source.channels if self._display_channel(channel.key) == target}
+
     def set_channel_visible(self, key: ChannelKey | WaferChannelKey, visible: bool):
-        keys = ({key} if isinstance(key, WaferChannelKey) else {
-            self._color_key(s, c) for s in self.catalog.spectra
-            for c in s.channels if c.key == key})
+        keys = self._channel_display_keys(key)
         if visible:
             self._hidden_channel_keys.difference_update(keys)
         else:
@@ -2844,10 +2966,7 @@ class SpectraViewerWindow(QMainWindow):
         self._refresh_plots()
 
     def channel_hidden(self, key: ChannelKey | WaferChannelKey) -> bool:
-        if isinstance(key, WaferChannelKey):
-            return key in self._hidden_channel_keys
-        keys = {self._color_key(s, c) for s in self.catalog.spectra
-                for c in s.channels if c.key == key}
+        keys = self._channel_display_keys(key)
         return bool(keys) and keys <= self._hidden_channel_keys
 
     def _view_visibility_changed(self, _checked: bool):

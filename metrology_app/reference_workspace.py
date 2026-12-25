@@ -59,7 +59,8 @@ def snapshot(window):
         orders = ((page.ref_wafers.keys(), page.raw_wafers.keys()) if dataset is page._dataset else dataset.orders)
         entry.update(links=[[list(ref), list(raw)] for ref, raw in dataset.links.items()],
                      orders=[[None if key is None else list(key) for key in order] for order in orders],
-                     plotted=bool(dataset.results), data_selection=dataset.data_selection)
+                     plotted=bool(dataset.results), data_selection=dataset.raw.data_selection,
+                     ref_data_selection=dataset.ref.data_selection)
         for name, sheet in (("ref", dataset.ref), ("raw", dataset.raw)):
             frames[f"{name}.{index}"] = sheet.frame()
             entry[name] = {"vendor": sheet.vendor, "rows": list(sheet.source_rows),
@@ -243,8 +244,9 @@ def prepare(snapshot):
                                       ref_source_rows=ref_state["rows"], raw_source_rows=raw_state["rows"], notes=[])
             if not results:
                 raise ValueError("Saved XY Bias results could not be recovered.")
-        data_selection = group_state({'data_selection': entry.get('data_selection')})['data_selection']
-        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, orders, results, data_selection))
+        selections = [group_state({'data_selection': entry.get(key)})['data_selection']
+                      for key in ('data_selection', 'ref_data_selection')]
+        entries[path] = (entry["vendor"], ref, (ref_state, raw, raw_state, links, orders, results, selections))
     if active not in entries or entries[active][2] is None:
         raise ValueError("Reference workspace has no active data sheet.")
     return ui, sources, checked, parent, report, entries, active
@@ -294,10 +296,10 @@ def install(window, prepared):
             if ref is not None:
                 page._saved_output_frames[path] = ref
             continue
-        ref_state, raw, raw_state, links, orders, results, data_selection = state
+        ref_state, raw, raw_state, links, orders, results, selections = state
         dataset = page._new_dataset()
         dataset.path, dataset.links, dataset.orders, dataset.results = path, links, orders, results
-        dataset.data_selection = data_selection
+        dataset.raw.data_selection, dataset.ref.data_selection = selections
         _restore_sheet(dataset.ref, ref, ref_state)
         _restore_sheet(dataset.raw, raw, raw_state)
         if path is not None:

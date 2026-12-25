@@ -742,6 +742,23 @@ Feature: Review spectral measurements by wafer
       When the engineer opens a .spec with unsupported settings
       Then an error is reported before replacing the current spectra
 
+  Rule: Channel grouping controls display only
+
+    # SpectraViewerTreeTests.test_custom_channel_fields_merge_models_and_channel_ids_independently
+    # SpectraViewerTreeTests.test_channel_only_legend_keeps_wafers_separate_for_average
+    Scenario: Choose channel fields independently
+      When the engineer disables CH and merges instrument models in the Channel menu
+      Then UVSE 3 and UVSE 4 with the same AOI and AZI share one channel
+      And ignoring the Color By value merges legend entries while preserving per-wafer averages
+      And reopening the file restores the selected fields
+
+    # SpectraViewerTreeTests.test_channel_slider_groups_display_but_preserves_physical_averages
+    Scenario: Adjust the channel grouping beside the wavelength range
+      When the engineer moves the Channel slider from All through Instrument, CH, AOI and AZI
+      Then each level adds the next channel identifier to the legend and channel menu
+      And the original channel measurements remain separate for calculations
+      And the saved workspace restores the grouping level
+
   Rule: Spectra Info follows the current source values
 
     # SpectraInfoWorkflowTests.test_sync_only_applied_viewer_group_flags_with_undo_redo
@@ -751,6 +768,12 @@ Feature: Review spectral measurements by wafer
       And changing zero updates eligible unassigned rows while keeping zero available for resets
       And the engineer can add, rename or delete values
       And individual rows are edited in Group settings
+
+    # SpectraGroupTests.test_wkb_group_copy_is_one_time_local_and_persists_with_draggable_legend
+    Scenario: Copy applied Group flags from the workbook
+      When the engineer copies WKB Groups
+      Then matched spectra have applied Group flags including zero
+      And Spectra Info can restore those values after an edit
 
     Scenario: Synchronize Test Flags with the viewer's own applied Groups
       Given the engineer applied Test Flags in Spectra Viewer Group settings

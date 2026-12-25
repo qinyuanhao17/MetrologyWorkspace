@@ -12,7 +12,7 @@ from zipfile import BadZipFile
 
 from .file_paths import filesystem_path
 from .reference_input import check_cancel, iter_source_rows
-from .reference_merge import compact, is_kla_header, is_pmish_header, is_summary_row
+from .reference_merge import compact, is_kla_header, is_pmish_header, is_summary_row, kla_instrument_pairs, KLA_INSTRUMENT
 
 
 FIELDS = {
@@ -80,9 +80,14 @@ def source_metadata(vendor, path, cancelled=None):
         if cd_type_column is not None and source.get(cd_type_column, '').strip().casefold() != 'cd':
             continue
         if sectioned:
+            if vendor == 'KLA':
+                for name, value in kla_instrument_pairs(cells).items():
+                    _append(fields, name, value)
             # A preamble may be a single KLA pair or a sequence of PMISH pairs.
             if recognized and (0 in recognized or any(name.endswith(':') for name in recognized.values())):
                 for index, name in recognized.items():
+                    if vendor == 'KLA' and field_key(name) in KLA_INSTRUMENT:
+                        continue
                     if index + 1 < len(cells) and index + 1 not in recognized:
                         _append(fields, name, cells[index + 1])
                 columns = {}

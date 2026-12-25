@@ -83,6 +83,13 @@ Feature: Summarize multi-vendor reference exports
 
   Rule: Coordinate comparison uses explicit one-to-one wafer links
 
+    # Automation: ReferenceAlignmentTests.test_independent_source_selections_remember_filtered_rows
+    Scenario: Select Ref and Raw points independently
+      When the engineer opens Ref Data Selection or Raw Data Selection
+      Then filtered wafers on that side have unchecked locked points
+      And clearing the wafer filter restores the manual point choices
+      And analysis includes a pair only when both points are checked
+
     # Automation: ReferenceAlignmentTests.test_wafer_views_sort_and_filter_without_rewriting_sources
     # Automation: ReferenceAlignmentTests.test_wafer_filters_refresh_all_analysis_tabs_and_survive_reopen
     Scenario: Manage whole wafers on either side of Wafer Alignment
@@ -112,6 +119,7 @@ Feature: Summarize multi-vendor reference exports
       And unlinked wafers are not plotted
       And the window reports missing physical coordinates
 
+    # Automation: ReferenceAlignmentTests.test_raw_order_pairs_ambiguous_fields_by_numeric_field_xy_before_restoring_raw
     # Automation: ReferenceAlignmentTests.test_linked_order_buttons_restore_original_anchor_and_preserve_pairs_after_sort
     Scenario: Reorder Ref to match the original Raw order
       Given the Ref and Raw wafers have explicit links
@@ -119,7 +127,9 @@ Feature: Summarize multi-vendor reference exports
       When the engineer clicks Raw order on Wafer Alignment
       Then Raw returns to its original row order
       And linked Ref rows follow the matching Raw rows
-      And equal-length wafers keep their current pairs by position when Field X/Y matches are ambiguous
+      And equal-length wafers without a complete unique Field X/Y match pair by ascending Field X then Field Y
+      And exact coordinate ties retain their relative order
+      And incomplete Field coordinates on either side preserve current positional pairs
       And source row identities and wafer links are preserved
 
     Scenario: Reorder Raw to match the original Ref order
@@ -214,14 +224,15 @@ Feature: Summarize multi-vendor reference exports
       When the engineer applies Data selection from the Data menu
       Then the analysis tabs and XY Bias use the same included rows for this output
       And Hide excluded rows hides each unchecked pair in both Wafer Alignment tables
-      And Copy Reference leaves unchecked Raw row positions blank so pasted Ref values stay aligned
+      And Copy Reference omits hidden pairs and wafers excluded by either filter
+      And visible unchecked rows retain blank positions for pasting in Raw order
 
     # Automation: ReferenceAlignmentTests.test_analysis_data_waits_for_plot_and_copies_reference_in_raw_input_order
     Scenario: Copy every column shown in aligned Ref Data
       Given a Ref sheet is paired with a Raw sheet in Wafer Alignment
       When the engineer opens Copy Reference
       Then the available columns match Ref Data, including aligned Wafer ID and Die Seq
-      And the copied rows retain their Raw input order with blanks at unpaired positions
+      And the copied rows retain their Raw input order with blanks at unpaired positions when wafer filters are clear
 
     # Automation: ReferenceAlignmentTests.test_invalid_saved_group_options_leave_current_reference_document_intact
     Scenario: Reject invalid saved Group settings without changing the open Reference workspace

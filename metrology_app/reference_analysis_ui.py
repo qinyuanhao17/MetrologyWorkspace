@@ -256,6 +256,8 @@ class ReferenceAnalysisPages(CorrelationWindow):
 
     def copy_reference(self, columns):
         data = self.reference_values.loc[:, columns]
+        if self._hide_workbook_excluded:
+            data = data.loc[~data.index.isin(self._excluded_raw_rows)]
         output = StringIO(newline='')
         writer = csv.writer(output, delimiter=',' if len(columns) == 1 else '\t')
         writer.writerow(data.columns)

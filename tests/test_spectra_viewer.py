@@ -157,6 +157,90 @@ class SpectraViewerTreeTests(unittest.TestCase):
         submenu = next(a.menu() for a in regrouped.actions() if a.text() == "Select Channel")
         self.assertEqual(len(submenu.actions()), 2)
 
+    def test_custom_channel_fields_merge_models_and_channel_ids_independently(self):
+        source = make_spectrum(1)
+        base = source.channels[0]
+        def channel(model, number, aoi=65, azi=45):
+            return replace(base, metadata={**base.metadata, "instrument": model, "channel_id": number,
+                                           "angle_1_deg": aoi, "angle_3_deg": azi})
+        channels = (channel("UVSE 3", 3), channel("UVSE 4", 4), channel("UVSE 4", 4, 70),
+                    channel("UVSE 4", 4, 65, 90), channel("IRSE", 3))
+        w = self.window
+        w.apply_load_result(LoadResult((replace(source, channels=channels),), ()), replace=True)
+        w.check_all_spectra()
+        w.channel_actions["CH"].trigger()
+        self.assertEqual(w.legends["Mueller"].count(), 5)
+        w.family_action.trigger()
+        self.assertEqual(w.legends["Mueller"].count(), 4)
+        self.assertIn("UVSE · AOI 65° · AZI 45°",
+                      [key.channel.legend_label for key in w._segments_for("N")])
+        w.set_channel_visible(channels[0].key, False)
+        self.assertTrue(w.channel_hidden(channels[1].key))
+        self.assertFalse(w.channel_hidden(channels[2].key))
+        w.channel_actions["AZI"].trigger()
+        self.assertEqual(w.legends["Mueller"].count(), 3)
+        snapshot = w.workspace_snapshot()
+        w.channel_slider.setValue(4)
+        w.restore_workspace(snapshot)
+        self.assertEqual(w.channel_fields, ("Instrument", "AOI"))
+        self.assertTrue(w.family_action.isChecked())
+        self.assertEqual(w.legends["Mueller"].count(), 3)
+
+    def test_channel_only_legend_keeps_wafers_separate_for_average(self):
+        w = self.window
+        w.apply_load_result(LoadResult((make_spectrum(1), make_spectrum(2, wafer="W2")), ()), replace=True)
+        w.check_all_spectra()
+        self.assertEqual(w.legends["Mueller"].count(), 2)
+        w.split_color_action.trigger()
+        self.assertEqual(w.legends["Mueller"].count(), 1)
+        self.assertNotIn("W1", w.legends["Mueller"].item(0).text())
+        w.set_analysis_mode("average")
+        self.assertEqual(list(map(len, w._segments_for("N").values())), [2])
+
+    def test_channel_slider_groups_display_but_preserves_physical_averages(self):
+        source = make_spectrum(1)
+        base = source.channels[0]
+        variants = [{"instrument": "Other"}, {"channel_id": 2}, {"angle_1_deg": 70.0},
+                    {"angle_3_deg": 90.0}]
+        channels = (base, *(replace(base, metadata={**base.metadata, **update}) for update in variants))
+        window = self.window
+        window.apply_load_result(LoadResult((replace(source, channels=channels),), ()), replace=True)
+        window.check_all_spectra()
+        slider = window.channel_slider
+        self.assertEqual(slider.value(), 4)
+        for level in range(5):
+            slider.setValue(level)
+            self.assertEqual(window.legends["Mueller"].count(), level + 1)
+            self.assertEqual(sum(map(len, window._segments_for("N").values())), 5)
+        QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(6, slider.height() // 2))
+        self.assertEqual(slider.value(), 0)
+        window.set_channel_visible(base.key, False)
+        self.assertTrue(all(window.channel_hidden(channel.key) for channel in channels))
+        window.set_channel_visible(base.key, True)
+        window.set_analysis_mode("average")
+        self.assertEqual(list(map(len, window._segments_for("N").values())), [5])
+        snapshot = window.workspace_snapshot()
+        slider.setValue(4)
+        window.restore_workspace(snapshot)
+        self.assertEqual(slider.value(), 0)
+        self.assertEqual(window.legends["Mueller"].count(), 1)
+
+    def test_spectra_chart_check_history_survives_apply_and_cancel(self):
+        window = self.window
+        sources = (make_spectrum(1), make_spectrum(2))
+        window.apply_load_result(LoadResult(sources, ()), replace=True)
+        window.check_all_spectra()
+        window._change_chart_checks({sources[0].key}, False)
+        for apply in (False, True):
+            dialog = window._data_selection_dialog()
+            dialog.undo_button.click()
+            self.assertEqual(dialog.model.checked, set(dialog.model.ids))
+            if apply:
+                dialog.accept()
+            else:
+                dialog.reject()
+            dialog.deleteLater()
+
     def test_channel_checkboxes_remain_open_and_restore_hidden_checked_sources(self):
         first = make_spectrum(1)
         second_channel = replace(first.channels[0], metadata={**first.channels[0].metadata, "channel_id": 2})

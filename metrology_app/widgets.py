@@ -435,9 +435,12 @@ class CheckableListWidget(QListWidget):
 class LinkedVerticalScroll(QObject):
     """Use Ctrl+wheel to align the vertical scroll progress of peer views."""
 
-    def __init__(self, parent, views):
+    def __init__(self, parent, views, *, align_first_pair=False):
         super().__init__(parent)
         self.views = {view.viewport(): view.verticalScrollBar() for view in views}
+        # Paired sheets use the same scroll units. Other panels (Order,
+        # legends) have independent row heights and follow relative progress.
+        self.pair = tuple(self.views)[:2] if align_first_pair else ()
         for viewport in self.views:
             viewport.installEventFilter(self)
 
@@ -450,6 +453,14 @@ class LinkedVerticalScroll(QObject):
         if viewport not in peers:
             return False
         anchor = viewport if peers[viewport].maximum() > 0 else max(peers, key=lambda view: peers[view].maximum())
+        pair = [view for view in self.pair if view in peers]
+        if len(pair) == 2:
+            longest = max(pair, key=lambda view: peers[view].maximum())
+            # A wheel over the short side must still reach the long side's
+            # remaining rows and scroll back through them without jumping.
+            if viewport in pair and peers[viewport].value() == peers[viewport].maximum():
+                if peers[longest].maximum() > peers[viewport].maximum():
+                    anchor = longest
         source = peers[anchor]
         if source.maximum() == 0:
             return False
@@ -458,8 +469,15 @@ class LinkedVerticalScroll(QObject):
                              event.buttons(), event.modifiers() & ~control, event.phase(), event.inverted())
         QApplication.sendEvent(anchor, scroll)
         progress = source.value() / source.maximum()
-        for bar in peers.values():
-            if bar is not source:
+        if len(pair) == 2:
+            extent = peers[longest].maximum()
+            offset = source.value() if anchor in pair else round(progress * extent)
+            for view in pair:
+                peers[view].setValue(offset)
+            if extent:
+                progress = offset / extent
+        for view, bar in peers.items():
+            if bar is not source and (len(pair) != 2 or view not in pair):
                 bar.setValue(round(progress * bar.maximum()))
         event.accept()
         return True

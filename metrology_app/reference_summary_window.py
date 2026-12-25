@@ -372,8 +372,11 @@ class ReferenceSummaryWindow(QMainWindow):
         self.show_summary_action.triggered.connect(self.show_summary)
 
         self.data_menu = self.menuBar().addMenu('Data')
-        self.data_selection_action = self.data_menu.addAction('Data selection…')
-        self.data_selection_action.triggered.connect(self.open_data_selection)
+        self.ref_data_selection_action = self.data_menu.addAction('Ref Data Selection…')
+        self.raw_data_selection_action = self.data_menu.addAction('Raw Data Selection…')
+        self.ref_data_selection_action.triggered.connect(lambda: self.open_data_selection("ref"))
+        self.raw_data_selection_action.triggered.connect(lambda: self.open_data_selection("raw"))
+
 
         cancel_action = QAction(self)
         cancel_action.setShortcut(QKeySequence(Qt.Key.Key_Escape))
@@ -401,69 +404,102 @@ class ReferenceSummaryWindow(QMainWindow):
         return range(len(raw)) if raw is not None else range(0)
 
     def _publish_analysis_selection(self):
-        inputs = self._aligned_inputs
-        raw = self._aligned_raw
-        state = self.alignment._dataset.data_selection or {}
-        hide = state.get('hide_excluded', False)
-        allowed, excluded = set(), set()
-        excluded_raw, excluded_ref = set(), set()
-        if raw is not None:
-            from .match_groups import participation_rows, participation_source_keys
+        from .match_groups import participation_rows, participation_source_keys
 
-            allowed = set(participation_rows(raw, state))
-            if len(allowed) < len(raw):
-                excluded = {key for row, key in enumerate(participation_source_keys(raw)) if row not in allowed}
-                for row, (raw_source, ref_source) in enumerate(ordered_source_pairs(self.alignment.results)):
-                    if row not in allowed:
-                        excluded_raw.add(raw_source)
-                        excluded_ref.add(ref_source)
-        self.alignment.raw.hide_source_rows(excluded_raw if hide else ())
-        self.alignment.ref.hide_source_rows(excluded_ref if hide else ())
+        page = self.alignment
+        self.raw_data_selection_action.setEnabled(bool(page.raw.source_rows))
+        self.ref_data_selection_action.setEnabled(bool(page.ref.source_rows))
+
+        def excluded_sources(sheet):
+            if not (sheet.data_selection or {}).get("excluded"):
+                return set()
+            frame, sources = sheet.selection_source()
+            selected = set(participation_rows(frame, sheet.data_selection))
+            return {source for i, source in enumerate(sources) if i not in selected}
+
+        raw_out = excluded_sources(page.raw)
+        ref_out = excluded_sources(page.ref)
+        hide_raw = (page.raw.data_selection or {}).get("hide_excluded", False)
+        hide_ref = (page.ref.data_selection or {}).get("hide_excluded", False)
+        hidden_raw = raw_out.copy() if hide_raw else set()
+        hidden_ref = ref_out.copy() if hide_ref else set()
+        allowed, excluded, excluded_raw = set(), set(), set()
+        raw = self._aligned_raw
+        if raw is not None:
+            for i, (r, f) in enumerate(ordered_source_pairs(page.results)):
+                if r in raw_out or f in ref_out:
+                    excluded_raw.add(r)
+                    if hide_raw or hide_ref:
+                        hidden_raw.add(r)
+                        hidden_ref.add(f)
+                else:
+                    allowed.add(i)
+            if excluded_raw:
+                excluded = {key for i, key in enumerate(participation_source_keys(raw)) if i not in allowed}
+        page.raw.hide_source_rows(hidden_raw)
+        page.ref.hide_source_rows(hidden_ref)
+        self._selected_pair_rows = allowed
         if self._analysis is not None:
-            self._analysis.set_alignment_inputs(inputs, excluded, hide, excluded_raw_rows=excluded_raw)
-        self.data_selection_action.setEnabled(inputs is not None and not inputs[1].empty)
+            self._analysis.set_alignment_inputs(self._aligned_inputs, excluded, hide_raw or hide_ref,
+                                                excluded_raw_rows=excluded_raw)
         self.trend_page.refresh_point_checks(allowed)
 
-    def open_data_selection(self):
-        if self._aligned_inputs is None or self._aligned_inputs[1].empty:
-            return
+    def open_data_selection(self, side):
         from .data_selection import DataSelectionDialog
         from .match_groups import GroupPlan
+        from .reference_alignment import wafer_groups
 
-        dataset = self.alignment._dataset
-        reference, raw, _, _, metadata = self._aligned_inputs
-        raw = aligned_raw_analysis_frame(raw, metadata)
-        try:
-            plan = GroupPlan(raw, state={'data_selection': dataset.data_selection}, reference=reference)
-        except ValueError as error:
-            QMessageBox.warning(self, 'Cannot select analysis data', str(error))
+        page = self.alignment
+        sheet, widget = (page.raw, page.raw_wafers) if side == "raw" else (page.ref, page.ref_wafers)
+        if not sheet.source_rows:
             return
-        dialog = DataSelectionDialog(plan, self)
-        dialog.hide_excluded.setToolTip('Hide unchecked pairs in Wafer Alignment, Ref Data and Raw Data.')
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            dataset.data_selection = dialog.selection
-            self._publish_analysis_selection()
-            self.document.identity_timer.start()
-        dialog.deleteLater()
+        try:
+            frame, sources = sheet.selection_source()
+            locked = set()
+            if sheet.wafer_filter:
+                matches = widget.matching_keys(sheet.wafer_filter)
+                groups = wafer_groups(sheet.frame(), sheet.columns())
+                filtered = {sheet.source_rows[row] for key, rows in groups.items() if key not in matches for row in rows}
+                locked = {i for i, source in enumerate(sources) if source in filtered}
+            plan = GroupPlan(frame, state={"data_selection": sheet.data_selection}, wafer_excluded=locked)
+        except ValueError as error:
+            QMessageBox.warning(self, "Cannot select analysis data", str(error))
+            return
+        dialog = DataSelectionDialog(plan, self, source_label=side.title())
+        dialog.bind_history(sheet)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                sheet.data_selection = dialog.selection
+                self._publish_analysis_selection()
+                self.document.identity_timer.start()
+        finally:
+            dialog.deleteLater()
 
     def change_analysis_rows(self, rows, checked):
         from .match_groups import missing_excluded_records, participation_ids, row_ids
 
-        raw = self._aligned_raw
-        if raw is None:
+        if self._aligned_raw is None:
             return set()
-        dataset = self.alignment._dataset
-        state = dataset.data_selection or {}
-        excluded = set(state.get('excluded', ()))
-        ids = participation_ids(raw, state)
-        changed = {row for row in rows if 0 <= row < len(ids) and (ids[row] in excluded) == checked}
+        pairs = ordered_source_pairs(self.alignment.results)
+        changed = {i for i in rows if 0 <= i < len(pairs) and (i in self._selected_pair_rows) != checked}
         if not changed:
             return changed
-        changes = {ids[row] for row in changed}
-        excluded = excluded - changes if checked else excluded | changes
-        records = [{'key': key, 'id': identifier} for key, identifier in zip(row_ids(raw), ids)]
-        dataset.data_selection = {**state, 'records': records + missing_excluded_records(state, records),
-                                  'excluded': sorted(excluded)}
+        # Chart exclusions belong to Raw. Restoring a pair enables both source points.
+        for side, sheet in enumerate((self.alignment.raw, self.alignment.ref)):
+            state = sheet.data_selection or {}
+            excluded = set(state.get("excluded", ()))
+            if (not checked and side == 1) or (checked and not excluded):
+                continue
+            frame, sources = sheet.selection_source()
+            ids = participation_ids(frame, state)
+            targets = {pairs[i][side] for i in changed}
+            changes = {key for key, source in zip(ids, sources) if source in targets}
+            from .data_selection import record_chart_checks
+            record_chart_checks(sheet, ids, changes & excluded if checked else (), () if checked else changes - excluded)
+            excluded = excluded - changes if checked else excluded | changes
+            records = [{"key": key, "id": identifier} for key, identifier in zip(row_ids(frame), ids)]
+            sheet.data_selection = {**state, "records": records + missing_excluded_records(state, records),
+                                    "excluded": sorted(excluded)}
         self._publish_analysis_selection()
         self.document.identity_timer.start()
         return changed

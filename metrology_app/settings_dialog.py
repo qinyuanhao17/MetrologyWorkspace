@@ -2,7 +2,7 @@
 
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-    QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QLabel, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .appearance import COLOR_MAP_OPTIONS
@@ -83,6 +83,16 @@ class SettingsDialog(QDialog):
             "This does not save the original file. A longer interval can lose more recent edits after a crash."
         )
         form.addRow("Recovery interval", self.recovery_interval)
+        self.keep_recovery = QCheckBox("Keep recovery files for")
+        self.recovery_days = QSpinBox()
+        self.recovery_days.setRange(1, 365)
+        self.recovery_days.setSuffix(" days")
+        self.recovery_days.setAccessibleName("Recovery retention in days")
+        self.keep_recovery.toggled.connect(self.recovery_days.setEnabled)
+        for control in (self.keep_recovery, self.recovery_days):
+            control.setToolTip("Delete expired recovery drafts when settings are saved, at startup and daily. "
+                               "Uncheck to keep drafts indefinitely. Saved workspaces are unaffected.")
+        form.addRow(self.keep_recovery, self.recovery_days)
 
         self.point_values = QCheckBox("Show point values by default")
         self.point_decimals = QDoubleSpinBox()
@@ -126,6 +136,9 @@ class SettingsDialog(QDialog):
         self.opacity.setCurrentIndex(max(0, self.opacity.findData(int(settings.get("opacity", 100)))))
         self.min_rsq.setValue(float(settings.get("min_rsq", 0.50)))
         self.recovery_interval.setValue(settings.get("recovery_interval_seconds", 120))
+        self.keep_recovery.setChecked(settings.get("recovery_retention_enabled", False))
+        self.recovery_days.setEnabled(self.keep_recovery.isChecked())
+        self.recovery_days.setValue(settings.get("recovery_retention_days", 7))
         self.point_values.setChecked(bool(settings.get("point_values", True)))
         self.point_decimals.setValue(settings.get("point_value_decimals", 2))
         self.measurement_points.setChecked(bool(settings.get("measurement_points", True)))
@@ -152,6 +165,8 @@ class SettingsDialog(QDialog):
             "opacity": int(self.opacity.currentData()),
             "min_rsq": round(self.min_rsq.value(), 2),
             "recovery_interval_seconds": int(self.recovery_interval.value()),
+            "recovery_retention_enabled": self.keep_recovery.isChecked(),
+            "recovery_retention_days": self.recovery_days.value(),
             "point_values": self.point_values.isChecked(),
             "point_value_decimals": int(self.point_decimals.value()),
             "measurement_points": self.measurement_points.isChecked(),
@@ -175,8 +190,9 @@ class SettingsDialog(QDialog):
             return
         from .plot_page import PlotPage
         PlotPage.sync_point_precision(int(self.point_decimals.value()))
-        from .workspace_document import apply_recovery_settings
+        from .workspace_document import apply_recovery_settings, clean_expired_recovery
         apply_recovery_settings()
+        clean_expired_recovery()
         self.accept()
 
 

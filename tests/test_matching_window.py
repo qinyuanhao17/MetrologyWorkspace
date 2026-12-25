@@ -437,6 +437,38 @@ class MatchingWindowTests(unittest.TestCase):
         self.assertGreater(fraction, 0)
         self.assertEqual([bar.value() for bar in bars[1:]], [round(fraction * bar.maximum()) for bar in bars[1:]])
 
+    def test_ctrl_wheel_keeps_unequal_tables_on_the_same_row(self):
+        window = self.window
+        window.set_reference_frame(pd.DataFrame({"Reference": range(30)}))
+        window.set_raw_frame(pd.DataFrame({"Wafer ID": ["W"] * 240, "CD": range(240)}))
+        window.resize(1200, 800)
+        window.show()
+        APP.processEvents()
+        left, right = window.reference_view, window.raw_view
+        short, long = left.verticalScrollBar(), right.verticalScrollBar()
+        self.assertLess(short.maximum(), long.maximum())
+
+        def wheel(view, delta):
+            viewport = view.viewport()
+            point = viewport.rect().center()
+            APP.sendEvent(viewport, QWheelEvent(QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                Qt.ScrollPhase.NoScrollPhase, False))
+
+        wheel(right, -120)
+        self.assertGreater(short.value(), 0)
+        self.assertEqual(short.value(), long.value())
+        wheel(left, -120)
+        self.assertEqual(short.value(), long.value())
+        short.setValue(short.maximum())
+        long.setValue(short.maximum())
+        wheel(left, -120)
+        self.assertGreater(long.value(), short.maximum())
+        previous = long.value()
+        wheel(left, 120)
+        self.assertLess(long.value(), previous)
+        self.assertEqual(short.value(), min(short.maximum(), long.value()))
+
     def test_linked_correlation_trend_names_each_group_once_without_wafer_metadata(self):
         window = self.window
         count = 120

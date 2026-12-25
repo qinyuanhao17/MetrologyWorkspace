@@ -6,16 +6,19 @@ No window, widget or Qt model crosses this seam.
 """
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import re
+import sqlite3
 from threading import Lock
 import time
 import uuid
 
-from .workspace_store import WorkspaceSnapshot, file_revision, load_workspace, save_workspace
+from .workspace_store import EXTENSIONS, FORMAT_VERSION, WorkspaceSnapshot, file_revision, load_workspace, save_workspace
 
 
 # ponytail: one disk writer for all documents; rotate latest requests at the
@@ -24,6 +27,53 @@ _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="metrology-recove
 _PENDING = set()
 _PENDING_LOCK = Lock()
 _SCALARS = frozenset((str, int, float, bool, type(None)))
+
+
+def expire_drafts(directory, days, protected):
+    """Check just the SQLite metadata, never deserialize measurement frames."""
+    cutoff = time.time() - days * 86400
+    try:
+        paths = list(directory.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        logging.getLogger(__name__).warning("Cannot list recovery drafts: %s", error)
+        return
+    for path in paths:
+        if (path in protected or path.name.startswith(".")
+                or path.suffix.lower() not in (*EXTENSIONS.values(), ".wkb")
+                or not re.fullmatch(r"(?:.+ - \d{8}-\d{6} - )?[0-9a-f]{32}", path.stem)):
+            continue
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_mtime >= cutoff:
+                continue
+            # Use the same exclusive lock as a normal save or recovery publish.
+            lock = path.with_name(path.name + ".lock")
+            try:
+                with lock.open("xb"):
+                    pass
+            except FileExistsError:
+                continue
+            try:
+                before = path.stat()
+                if before.st_mtime >= cutoff:
+                    continue
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                             timeout=0)) as db:
+                    manifest = db.execute("SELECT format_version, workspace_type FROM workspace_manifest").fetchall()
+                    if (len(manifest) != 1 or manifest[0][0] != FORMAT_VERSION
+                            or manifest[0][1] not in EXTENSIONS
+                            or not db.execute("SELECT 1 FROM workspace_state WHERE scope='recovery' "
+                                              "AND state_version IN (1, 2)").fetchone()):
+                        continue
+                after = path.stat()
+                if (os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns
+                        and before.st_size == after.st_size):
+                    path.unlink()
+            finally:
+                lock.unlink(missing_ok=True)
+        except (OSError, sqlite3.Error) as error:
+            logging.getLogger(__name__).warning("Skipped recovery draft %s: %s", path.name, error)
 
 
 def copy_state(value):

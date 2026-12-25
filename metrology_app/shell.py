@@ -138,6 +138,11 @@ class MainWindow(QMainWindow):
         self._append_log("INFO", "Runtime", f"Platform {platform.platform()}")
         self._append_log("INFO", "Runtime", f"Working directory: {Path.cwd()}")
         self.setAcceptDrops(True)
+        from .workspace_document import clean_expired_recovery
+        self.recovery_cleanup = QTimer(self, interval=24 * 60 * 60 * 1000)
+        self.recovery_cleanup.timeout.connect(clean_expired_recovery)
+        self.recovery_cleanup.start()
+        clean_expired_recovery()
 
     @property
     def loaded_component_ids(self):
@@ -296,6 +301,7 @@ class MainWindow(QMainWindow):
         ))
         self.activity = QListWidget(objectName="activityLog")
         self.activity.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.activity.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         self.activity.itemDoubleClicked.connect(self._open_activity)
         layout.addWidget(self.activity, 1)
         return panel

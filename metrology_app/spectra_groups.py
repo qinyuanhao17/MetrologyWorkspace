@@ -73,7 +73,7 @@ def copied_groups(raw, flags, state, spectra):
         identity = _identity(source)
         if tuple(identity) in lookup:
             mark, flag = lookup[tuple(identity)]
-            records[source.key] = {'identity':identity, 'mark':mark, 'flag':flag}
+            records[source.key] = {'identity':identity, 'mark':mark, 'flag':flag, 'flag_applied':True}
     definition['mark_rows'] = {}
     definition.pop('flags',None)
     return {'enabled':True,'definition':definition,'records':records}, {
@@ -168,7 +168,7 @@ class SpectraGroupOptions:
             self.owner.record_edit(title, lambda:apply(before,previous_flags), lambda:apply(saved,next_flags))
 
     def applied_test_flags(self):
-        """Only a local Apply establishes a refresh value, not a Mark or WKB copy."""
+        """Local Apply and matched WKB copies establish a refresh value."""
         records = self.saved['records']
         return {s.key: int(record['flag'] or 0) for s in self.owner.catalog.spectra
                 if (record := records.get(s.key)) and record.get('flag_applied') is True

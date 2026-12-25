@@ -141,14 +141,29 @@ def coordinate_row_order(frame, columns, basis="field", primary="x", ascending=(
             for row in numeric.iloc[list(rows)].sort_values(sort_columns, ascending=list(ascending), kind="stable").index]
 
 
-def _field_positions(frame, columns, rows):
+def _field_coordinates(frame, columns, rows):
     x, y = columns.field_x, columns.field_y
     if not x or not y or x == y or x not in frame or y not in frame:
+        return None
+    return frame[[x, y]].iloc[list(rows)].apply(pd.to_numeric, errors="coerce")
+
+
+def _field_positions(coordinates, rows):
+    if coordinates is None:
         return {}
-    coordinates = frame[[x, y]].iloc[list(rows)].apply(pd.to_numeric, errors="coerce")
-    values = coordinates.to_numpy(float)
+    values = coordinates.to_numpy(float, na_value=np.nan)
     unique = np.isfinite(values).all(axis=1) & ~coordinates.duplicated(keep=False).to_numpy()
     return {tuple(pair): row for pair, row, valid in zip(values, rows, unique) if valid}
+
+
+def _field_xy_order(coordinates, rows):
+    """Rank a complete wafer by numeric Field X then Field Y, keeping exact ties stable."""
+    if coordinates is None:
+        return None
+    xy = coordinates.to_numpy(float, na_value=np.nan)
+    if not np.isfinite(xy).all():
+        return None
+    return [rows[i] for i in np.lexsort((xy[:, 1], xy[:, 0]))]
 
 
 def linked_row_order(target, anchor, target_columns, anchor_columns, links, *, anchor_order=None):
@@ -170,12 +185,20 @@ def linked_row_order(target, anchor, target_columns, anchor_columns, links, *, a
             continue
         target_key = by_anchor[anchor_key]
         target_rows = target_groups[target_key]
-        target_fields = _field_positions(target, target_columns, target_rows)
-        anchor_fields = _field_positions(anchor, anchor_columns, anchor_rows)
+        target_coords = _field_coordinates(target, target_columns, target_rows)
+        target_fields = _field_positions(target_coords, target_rows)
+        anchor_coords = _field_coordinates(anchor, anchor_columns, anchor_rows)
+        anchor_fields = _field_positions(anchor_coords, anchor_rows)
         matched = {row: target_fields[field] for field, row in anchor_fields.items() if field in target_fields}
-        # Preserve current positional pairs when equal-length wafers cannot all match uniquely.
         if len(target_rows) == len(anchor_rows) and len(matched) < len(target_rows):
-            matched = dict(zip(anchor_rows, target_rows))
+            # Rank the whole wafer on both sides. Project the pairs into
+            # anchor_order below without changing either source table.
+            target_xy = _field_xy_order(target_coords, target_rows)
+            anchor_xy = _field_xy_order(anchor_coords, anchor_rows)
+            if target_xy is not None and anchor_xy is not None:
+                matched = dict(zip(anchor_xy, target_xy))
+            else:
+                matched = dict(zip(anchor_rows, target_rows))
         at_anchor.update({row: [target_row] for row, target_row in matched.items()})
         matched_rows = set(matched.values())
         last = max(anchor_rows, key=position.__getitem__)
@@ -215,8 +238,8 @@ def paired_wafer_rows(ref, raw, ref_columns, raw_columns, links, *, notes=None):
             mismatch = f"{pair_label}: Ref {len(rr)} rows, Raw {len(dr)} rows."
             if notes is None:
                 raise ValueError(f"{mismatch} Counts must match.")
-            ref_fields = _field_positions(ref, ref_columns, rr)
-            raw_fields = _field_positions(raw, raw_columns, dr)
+            ref_fields = _field_positions(_field_coordinates(ref, ref_columns, rr), rr)
+            raw_fields = _field_positions(_field_coordinates(raw, raw_columns, dr), dr)
             pairs = [(ref_fields[field], row) for field, row in raw_fields.items() if field in ref_fields]
             if not pairs:
                 notes.append(f"{mismatch} No unique matching Field X/Y points.")
@@ -273,28 +296,35 @@ def ordered_source_pairs(results):
     )
 
 
-def aligned_reference_data(ref, raw, raw_columns, results, ref_source_rows, raw_source_rows):
-    """Build both paired tables and a full-length, Raw-indexed Ref clipboard table."""
+def alignment_metadata(raw, raw_columns):
+    names = {compact(column): column for column in raw}
+    unit = raw_columns.unit
+    axes = tuple(f'{axis}({unit})' if unit else f'Absolute {axis}' for axis in ('X', 'Y'))
+    metadata = {
+        'Wafer ID': raw_columns.wafer, 'Lot ID': raw_columns.lot or names.get('lotno'),
+        'Tool SN': names.get('toolsn', names.get('toolserialnumber', names.get('toolid'))),
+        'PAD Name': raw_columns.pad,
+        'Die Seq': die_sequence_column(raw.columns),
+        'FIELD X': raw_columns.field_x, 'FIELD Y': raw_columns.field_y,
+        axes[0]: raw_columns.x, axes[1]: raw_columns.y,
+    }
+    return axes, metadata
+
+
+def aligned_reference_data(ref, raw, raw_columns, results, ref_source_rows, raw_source_rows, *, filtered=False):
+    """Build both paired tables and a Raw-indexed Ref clipboard table."""
     ref_positions = {source: index for index, source in enumerate(ref_source_rows)}
     raw_positions = {source: index for index, source in enumerate(raw_source_rows)}
     pairs = ordered_source_pairs(results)
     source_rows = [raw for raw, _ in pairs]
     raw_values = raw.iloc[[raw_positions[raw] for raw in source_rows]].reset_index(drop=True)
     ref_values = ref.iloc[[ref_positions[ref] for _, ref in pairs]].reset_index(drop=True)
-    names = {compact(column): column for column in raw}
-    unit = raw_columns.unit
-    axes = tuple(f'{axis}({unit})' if unit else f'Absolute {axis}' for axis in ('X', 'Y'))
-    metadata = {
-        'Wafer ID': raw_columns.wafer, 'Lot ID': raw_columns.lot or names.get('lotno'),
-        'Tool SN': names.get('toolsn', names.get('toolserialnumber')),
-        'PAD Name': raw_columns.pad,
-        'Die Seq': die_sequence_column(raw.columns),
-        'FIELD X': raw_columns.field_x, 'FIELD Y': raw_columns.field_y,
-        axes[0]: raw_columns.x, axes[1]: raw_columns.y,
-    }
+    axes, metadata = alignment_metadata(raw, raw_columns)
     prefix = _raw_metadata_frame(raw_values, metadata)
     aligned = _reference_with_raw_metadata(ref_values, prefix)
-    clipboard = aligned.set_axis(source_rows).reindex(sorted(raw_source_rows), fill_value='')
+    clipboard = aligned.set_axis(source_rows)
+    if not filtered:
+        clipboard = clipboard.reindex(sorted(raw_source_rows), fill_value='')
     return aligned, raw_values, clipboard, axes, metadata
 
 

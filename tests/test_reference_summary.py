@@ -584,6 +584,21 @@ class ReferenceSummaryTests(unittest.TestCase):
             pivot = next(report.result.output_dir.glob('*.xlsx'))
             self.assertEqual(window.alignment.output_picker.currentData(), str(pivot))
 
+    def test_kla_instrument_fields_survive_merge_and_new_heads(self):
+        from metrology_app.reference_metadata import source_metadata
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kla.csv"
+            for header in ("TOOL ID,0032,\nMACHINE TYPE,LD1,",
+                           ",ToolID:,,0032,\nMachine Type = LD1,"):
+                path.write_text(header + "\nHead,TEST ID:,1\nSite #,CD\n1,23.4\n"
+                                "Head,TEST ID:,2\nSite #,CD\n1,24.4\n", encoding="utf-8-sig")
+                fields = source_metadata("KLA", path)
+                records = parse_file(path, "KLA").records
+                self.assertEqual(len(records), 2)
+                for label, value in (("TOOL ID", "0032"), ("MACHINE TYPE", "LD1")):
+                    self.assertEqual(fields[label], [value])
+                    self.assertEqual([r["data"][label] for r in records], [value, value])
+
     def test_sectioned_vendor_html_keeps_original_instrument_fields_and_selected_kla_test(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

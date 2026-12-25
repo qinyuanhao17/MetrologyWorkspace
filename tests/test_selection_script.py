@@ -133,6 +133,36 @@ class SelectionScriptTests(unittest.TestCase):
         self.assertEqual(dialog.model.headers, ["Use", "Wafer ID", "Relative Column", "Relative Row",
                                                 "CD", "Order / TestFlag"])
 
+    def test_applied_history_is_scoped_by_source_and_includes_hide_rows(self):
+        from PyQt6.QtWidgets import QWidget
+        from metrology_app.data_selection import record_chart_checks
+
+        owner = QWidget()
+        self.addCleanup(owner.deleteLater)
+        frame = pd.DataFrame({"Wafer ID": ["W1", "W2"], "Die Seq": [1, 2]})
+        first = FrameSelectionDialog(frame, parent=owner)
+        keys = first.model.ids
+        first.model.change_checks(keys[:1], False)
+        first.hide_excluded.click()
+        first.accept()
+        first.deleteLater()
+        record_chart_checks(owner, keys, (), keys[1:])
+        ref = FrameSelectionDialog(frame, parent=owner, history_slot="ref")
+        self.assertFalse(ref.undo_button.isEnabled())
+        raw = FrameSelectionDialog(frame, keys, owner, hide_excluded=True)
+        raw.undo_button.click()
+        self.assertEqual(raw.model.checked, {keys[1]})
+        raw.undo_button.click()
+        self.assertFalse(raw.hide_excluded.isChecked())
+        raw.accept()
+        reopened = FrameSelectionDialog(frame, raw.excluded, owner)
+        reopened.redo_button.click()
+        self.assertTrue(reopened.hide_excluded.isChecked())
+        reopened.redo_button.click()
+        self.assertFalse(reopened.model.checked)
+        replaced = FrameSelectionDialog(frame.assign(**{"Wafer ID": ["W3", "W4"]}), parent=owner)
+        self.assertFalse(replaced.undo_button.isEnabled())
+
     def test_data_selection_undo_redo_uses_source_ids_and_one_batch_per_click(self):
         dialog = FrameSelectionDialog(pd.DataFrame({"Die Seq": ["3", "1", "2"]}), set())
         self.addCleanup(dialog.deleteLater)

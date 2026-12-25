@@ -34,6 +34,7 @@ class AlignmentSheet(QFrame):
         self._loading = False
         self.source_rows = []
         self.wafer_filter = {}
+        self.data_selection = None
         self._wafer_rows = None
         self._excluded_rows = set()
         self._projection = None
@@ -73,6 +74,15 @@ class AlignmentSheet(QFrame):
 
     def frame(self):
         return self.model.document_frame()
+
+    def selection_source(self):
+        from .reference_alignment import alignment_metadata, aligned_raw_analysis_frame
+
+        frame = self.frame()
+        _, metadata = alignment_metadata(frame, self.columns())
+        order = sorted(range(len(frame)), key=self.source_rows.__getitem__)
+        original = frame.iloc[order].reset_index(drop=True)
+        return aligned_raw_analysis_frame(original, metadata), [self.source_rows[i] for i in order]
 
     def hide_source_rows(self, excluded):
         self._excluded_rows = excluded
@@ -311,7 +321,6 @@ class AlignmentDataset:
     links: dict = field(default_factory=dict)
     orders: tuple = ((), ())
     results: list = field(default_factory=list)
-    data_selection: dict | None = None
     scroll_link: LinkedVerticalScroll | None = None
 
 
@@ -369,7 +378,7 @@ class ReferenceAlignmentPage(QWidget):
         link_layout.addLayout(link_tools)
         lists = QGridLayout()
         self.ref_wafers, self.raw_wafers = WaferOrderList(), WaferOrderList()
-        self._wafer_scroll_link = LinkedVerticalScroll(self, (self.ref_wafers, self.raw_wafers))
+        self._wafer_scroll_link = LinkedVerticalScroll(self, (self.ref_wafers, self.raw_wafers), align_first_pair=True)
         self.canvas = LinkCanvas(self)
         lists.addWidget(self.canvas, 1, 1)
         for column, name, widget in ((0, "Ref", self.ref_wafers), (2, "Raw", self.raw_wafers)):
@@ -420,12 +429,14 @@ class ReferenceAlignmentPage(QWidget):
             pair.addWidget(combo, 1)
             self._sort_options.addLayout(pair)
         sort = QPushButton('Apply sort'); sort.clicked.connect(self.apply_sort); self._sort_actions.addWidget(sort)
+        pairing_hint = (" If Field X/Y cannot uniquely match all points on equal-length wafers, "
+                        "pair by ascending Field X then Field Y. Incomplete coordinates keep current pairs.")
         raw_order = QPushButton('Raw order')
-        raw_order.setToolTip('Restore the original Raw row order and move linked Ref rows into that order.')
+        raw_order.setToolTip('Restore the original Raw row order and move linked Ref rows into that order.' + pairing_hint)
         raw_order.clicked.connect(self.apply_raw_order)
         self._sort_actions.addWidget(raw_order)
         ref_order = QPushButton('Ref Order')
-        ref_order.setToolTip('Restore the original Ref row order and move linked Raw rows into that order.')
+        ref_order.setToolTip('Restore the original Ref row order and move linked Raw rows into that order.' + pairing_hint)
         ref_order.clicked.connect(self.apply_ref_order)
         self._sort_actions.addWidget(ref_order)
         recover = QPushButton('Recover order')
@@ -488,7 +499,7 @@ class ReferenceAlignmentPage(QWidget):
         raw.view.verticalHeader().sectionDoubleClicked.connect(
             lambda row: self._jump_parallel_row(raw.view, ref.view, row)
         )
-        dataset.scroll_link = LinkedVerticalScroll(self, (ref.view, raw.view))
+        dataset.scroll_link = LinkedVerticalScroll(self, (ref.view, raw.view), align_first_pair=True)
         for sheet in (ref, raw):
             sheet.changed.connect(lambda: self._dataset_changed(dataset))
         self.sheet_stack.addWidget(sheets)
@@ -750,9 +761,11 @@ class ReferenceAlignmentPage(QWidget):
         self._invalidate()
 
     def reference_data(self):
-        return aligned_reference_data(self.ref.frame(), self.raw.frame(),
-                                      self.raw.columns(), self.results,
-                                      self.ref.source_rows, self.raw.source_rows)
+        return aligned_reference_data(
+            self.ref.frame(), self.raw.frame(), self.raw.columns(), self.results,
+            self.ref.source_rows, self.raw.source_rows,
+            filtered=bool(self.ref.wafer_filter or self.raw.wafer_filter),
+        )
 
     def _rebuild_wafer_lists(self, previous):
         try:

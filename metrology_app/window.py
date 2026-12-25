@@ -1200,6 +1200,8 @@ class MainWindow(QMainWindow):
         changed = {row for row in rows if (keys[row] in excluded) == checked}
         if changed:
             changed_keys = {keys[row] for row in changed}
+            from .data_selection import record_chart_checks
+            record_chart_checks(self, keys, changed_keys if checked else (), () if checked else changed_keys)
             view = self._workbook_selection_view if (self._workbook_selection_applies and
                     hasattr(self, "_workbook_selection_view")) else self._local_view
             self._apply_local_data_selection(excluded - changed_keys if checked else excluded | changed_keys,

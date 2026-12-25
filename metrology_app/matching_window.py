@@ -1749,6 +1749,8 @@ class MatchingWindow(QMainWindow):
         records = [{"key": key, "id": identifier} for key, identifier in zip(keys, ids)]
         records += missing_excluded_records(previous, records)
         delta = {ids[row] for row in changed}
+        from .data_selection import record_chart_checks
+        record_chart_checks(self, ids, delta if checked else (), () if checked else delta)
         excluded = excluded - delta if checked else excluded | delta
         selection = {**(previous or {}), "records": records, "excluded": sorted(excluded)}
         for state in (self.group_controls.state, self.group_controls.state["applied"]):
@@ -2081,7 +2083,7 @@ class MatchingWindow(QMainWindow):
         self.raw_view.verticalHeader().sectionDoubleClicked.connect(
             lambda row: self._jump_parallel_row(self.raw_view, self.reference_view, row))
         from .widgets import LinkedVerticalScroll
-        self._input_scroll_link = LinkedVerticalScroll(self, (self.reference_view, self.raw_view, self.order_view))
+        self._input_scroll_link = LinkedVerticalScroll(self, (self.reference_view, self.raw_view, self.order_view), align_first_pair=True)
         return page
 
     @staticmethod
@@ -2906,14 +2908,17 @@ class MatchingWindow(QMainWindow):
         controls.set_sources(self.reference_frame, raw)
         self._refresh_match_wafer_choices(raw)
         plan = controls.plan
-        self._refresh_match_wafer_items(self._match_point_selected_rows())
+        selected = self._match_point_selected_rows()
+        self._refresh_match_wafer_items(selected)
         selection = controls.state.get("applied", controls.state).get("data_selection") or {}
         hide = bool(selection.get("hide_excluded"))
-        projected = plan is not None and len(plan.raw) > 0 and bool(hide or controls.state["filters"] or controls.state["sort"])
-        rows = plan.display_rows if projected else None
+        # An invalid Group draft must not disable an applied Data Selection.
+        projected = len(raw) > 0 and (hide or (plan is not None and bool(controls.state["filters"] or controls.state["sort"])))
+        rows = plan.display_rows if projected and plan is not None else None
         if projected and hide:
-            included = set(plan.included_rows) - self._match_wafer_excluded_rows(raw)
-            rows = tuple(row for row in rows if row in included)
+            included = set(selected) - self._match_wafer_excluded_rows(raw)
+            order = rows if rows is not None else range(len(raw))
+            rows = tuple(row for row in order if row in included)
         mode = self.result_mode.currentText().lower()
         for name, view, source in (("reference", self.reference_view, self.reference_model),
                                    (mode, self.raw_view, self.final_raw_model if mode == "final" else self.raw_model)):

@@ -38,6 +38,8 @@ DEFAULTS = {
     "opacity": 100,
     "min_rsq": 0.50,
     "recovery_interval_seconds": 120,
+    "recovery_retention_days": 7,
+    "recovery_retention_enabled": False,
     "shell_splitter_sizes": None,
     "recent_wkbs": [],
     "spectra_import_compression_threads": "auto",
@@ -70,6 +72,12 @@ def _normalize_recovery_interval(values):
     decimals = values.get("point_value_decimals")
     if type(decimals) is not int or not 0 <= decimals <= 10:
         values["point_value_decimals"] = DEFAULTS["point_value_decimals"]
+    days = values.get("recovery_retention_days")
+    if type(days) is not int or not 1 <= days <= 365:
+        values["recovery_retention_days"] = DEFAULTS["recovery_retention_days"]
+        values["recovery_retention_enabled"] = False
+    if values.get("recovery_retention_enabled") is not True:
+        values["recovery_retention_enabled"] = False
     value = values.get("recovery_interval_seconds")
     if type(value) is not int or not 30 <= value <= 1800:
         values["recovery_interval_seconds"] = DEFAULTS["recovery_interval_seconds"]

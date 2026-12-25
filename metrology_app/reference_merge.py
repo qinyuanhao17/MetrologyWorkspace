@@ -37,6 +37,7 @@ CHANNEL_FIELDS = {
     "PMISH": ("Recipe", "Metrology unit", "AzimuthAngle"),
     "KLA": ("TestID", "TestLabel"),
 }
+KLA_INSTRUMENT = {"toolid": "TOOL ID", "machinetype": "MACHINE TYPE"}
 IDENTITY_FIELDS = ("WaferID", "LotID", "ToolSN", "Recipe", "Slot")
 CANONICAL = {
     "waferid": "WaferID", "wafernumber": "WaferID",
@@ -64,6 +65,8 @@ def column_name(text: str, vendor: str) -> str:
     raw = str(text).strip().lstrip("\ufeff")
     if vendor == "KLA" and compact(raw) in SITE_ALIASES:
         return "Site #"
+    if vendor == "KLA" and compact(raw) in KLA_INSTRUMENT:
+        return KLA_INSTRUMENT[compact(raw)]
     # Preserve all actual measurement column names and their unit suffixes.
     return CANONICAL.get(compact(raw), raw)
 
@@ -92,6 +95,20 @@ def normalized_angle(text: str) -> str:
 def tokenize_csv(text: str, source_lines=None) -> list[tuple[int, list[str]]]:
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     return [((source_lines or {}).get(reader.line_num,reader.line_num), [cell.strip() for cell in record]) for record in reader]
+
+
+def kla_instrument_pairs(cells):
+    """Read KLA instrument labels with inline values or empty spacer cells."""
+    result = {}
+    for i, cell in enumerate(cells):
+        match = PAIR_PATTERN.match(cell)
+        name = KLA_INSTRUMENT.get(compact(match[1] if match else cell))
+        if not name:
+            continue
+        value = match[2] if match else next((v for v in cells[i + 1:] if v.strip()), "")
+        if value and compact(value.split(":")[0]) not in KLA_INSTRUMENT:
+            result[name] = value.strip()
+    return result
 
 
 def metadata_pairs(cells: list[str]) -> dict[str, str]:
@@ -340,10 +357,10 @@ def parse_sectioned(path: Path, vendor: str, cancelled=None) -> ParsedFile:
                     # Only stable identities can carry across an explicit new Head.
                     changed_identity = ((pending.get("WaferID") and inherited.get("WaferID") and pending["WaferID"] != inherited["WaferID"]) or
                                         (pending.get("LotID") and inherited.get("LotID") and pending["LotID"] != inherited["LotID"]))
-                    base = {k: v for k, v in inherited.items() if k in {"ToolSN"}} if changed_identity else dict(inherited)
+                    base = {k: v for k, v in inherited.items() if k == "ToolSN" or k in KLA_INSTRUMENT.values()} if changed_identity else dict(inherited)
                     active_meta = {**base, **pending}
                 # A repeated Site header without a new Head keeps active metadata.
-                inherited = {k: v for k, v in active_meta.items() if k in IDENTITY_FIELDS}
+                inherited = {k: v for k, v in active_meta.items() if k in IDENTITY_FIELDS or k in KLA_INSTRUMENT.values()}
             else:
                 # PMISH may repeat the title with no intervening Head.
                 if pending:
@@ -357,6 +374,8 @@ def parse_sectioned(path: Path, vendor: str, cancelled=None) -> ParsedFile:
             continue
         # Head lines may have variable count and may precede each Block.
         found = metadata_pairs(cells)
+        if vendor == "KLA":
+            found.update(kla_instrument_pairs(cells))
         if found:
             flush()
             # With a new KLA Head, channel values never silently persist.
