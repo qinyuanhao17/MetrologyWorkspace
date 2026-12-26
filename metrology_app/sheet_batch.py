@@ -19,6 +19,25 @@ from .table_version import pack_literals, unpack_literals
 
 
 @dataclass(frozen=True, slots=True)
+class PackedCells:
+    """Large irregular edits retain insertion order, including empty row markers."""
+    positions: bytes
+    values: bytes | tuple[str, ...]
+
+    @classmethod
+    def pack(cls, cells, positions=None):
+        if not all(map(str.__instancecheck__, cells.values())):
+            return cells
+        if positions is None:
+            positions = zlib.compress(np.asarray(tuple(cells), dtype=np.intp), level=1)
+        return cls(positions, pack_literals(tuple(cells.values())))
+
+    def unpack(self):
+        coords = np.frombuffer(zlib.decompress(self.positions), dtype=np.intp).reshape(-1, 2)
+        return dict(zip(map(tuple, coords.tolist()), unpack_literals(self.values)))
+
+
+@dataclass(frozen=True, slots=True)
 class ColumnDelta:
     column: int
     rows: range | tuple[int, ...]
@@ -89,6 +108,17 @@ class ColumnChanges(Mapping):
                 max(p.rows[-1] for p in self.parts), max(p.column for p in self.parts))
 
     def update_cells(self, cells):
+        # Undo may cross an untracked mutation and lose version ownership.
+        # The dictionary representation omits cleared cells entirely.
+        if any(not all(getattr(part, self.side)) for part in self.parts):
+            for part in self.parts:
+                for row, value in zip(part.rows, getattr(part, self.side)):
+                    key = row, part.column
+                    if value:
+                        cells[key] = value
+                    else:
+                        cells.pop(key, None)
+            return
         if self.parts and all(p.rows == self.parts[0].rows for p in self.parts):
             # Match the row-major cell dictionary's locality. Both the keys
             # and values are streamed by C iterators, not retained per cell.
@@ -106,6 +136,8 @@ class ColumnChanges(Mapping):
             return None
         updates = {}
         for part in self.parts:
+            if not all(part.before) or not all(part.after):
+                return None  # An external edit may have cleared the row anchor.
             if part.column >= len(document.columns) or part.rows[-1] > len(document):
                 return None
             rows = (np.arange(part.rows.start - 1, part.rows.stop - 1, dtype=np.intp)
@@ -118,7 +150,7 @@ class ColumnChanges(Mapping):
         return updates
 
 
-def prepare_column_paste(document, matrix, row, column):
+def prepare_column_paste(document, matrix, row, column, *, locked=()):
     """Return immutable deltas, or None when general paste semantics are needed."""
     if document is None or not matrix or not document.columns.is_unique:
         return None
@@ -134,9 +166,12 @@ def prepare_column_paste(document, matrix, row, column):
     if not matrix or row + len(matrix) - 1 > len(document):
         return None
     parts = []
+    anchored = False
     changed_rows = np.zeros(len(matrix), dtype=bool)
     for offset, values in enumerate(zip(*matrix)):
         target = column + offset
+        if document.columns[target] in locked:
+            continue
         previous = document.iloc[row - 1:row + len(matrix) - 1, target].to_numpy()
         incoming = np.asarray(values, dtype=object)
         positions = np.flatnonzero(previous != incoming)
@@ -151,9 +186,14 @@ def prepare_column_paste(document, matrix, row, column):
             source_rows = tuple(row + int(position) for position in positions)
             before, after = tuple(previous[positions]), tuple(incoming[positions])
         literals = (*before, *after)
-        if (not all(map(str.__instancecheck__, literals)) or not all(literals)
-                or any(map(str.isspace, literals))):
+        if not all(map(str.__instancecheck__, literals)) or any(map(str.isspace, literals)):
             return None
+        # An unchanged, populated first column proves the analysis row map
+        # cannot change when a measurement appears or disappears.
+        if not anchored and not all(literals):
+            anchored = document.iloc[:, 0].str.strip().ne('').all()
+            if not anchored:
+                return None
         changed_rows[positions] = True
         parts.append(ColumnDelta(target, source_rows, before, after))
     return tuple(parts), int(np.count_nonzero(changed_rows))

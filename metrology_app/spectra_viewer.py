@@ -119,15 +119,23 @@ LEGEND_METRICS = {
 
 
 class _ChannelSlider(QSlider):
-    levels = ("All", *CHANNEL_FIELDS)
+    levels = (("AOI", "AZI"), ("CH", "AOI", "AZI"), CHANNEL_FIELDS)
 
     def __init__(self):
         super().__init__(Qt.Orientation.Horizontal)
         self.setRange(0, len(self.levels) - 1)
+        self.custom = False
         self.setValue(self.maximum())
         self.setPageStep(1)
         self.setFixedSize(106, 28)
         self.setAccessibleName("Channel grouping level")
+
+    def set_fields(self, fields):
+        self.custom = fields not in self.levels
+        if not self.custom:
+            with QSignalBlocker(self):
+                self.setValue(self.levels.index(fields))
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -138,11 +146,12 @@ class _ChannelSlider(QSlider):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self.palette().midlight())
         painter.drawRoundedRect(0, 1, self.width(), 2 * y - 2, y - 1, y - 1)
-        painter.setBrush(QColor("#0986dc"))
-        painter.drawRoundedRect(1, 2, center + y - 2, 2 * y - 4, y - 2, y - 2)
+        if not self.custom:
+            painter.setBrush(QColor("#0986dc"))
+            painter.drawRoundedRect(1, 2, center + y - 2, 2 * y - 4, y - 2, y - 2)
         for i in range(self.maximum() + 1):
-            painter.setBrush(QColor("white") if i <= self.value() else self.palette().shadow())
-            r = 9 if i == self.value() else 2
+            painter.setBrush(QColor("white") if not self.custom and i <= self.value() else self.palette().shadow())
+            r = 9 if not self.custom and i == self.value() else 2
             painter.drawEllipse(y + round(i * step) - r, y - r, 2 * r, 2 * r)
         if self.hasFocus():
             painter.setPen(self.palette().highlight().color())
@@ -151,7 +160,11 @@ class _ChannelSlider(QSlider):
 
     def _move_to(self, event):
         x = event.position().x() - self.height() / 2
-        self.setValue(round(x * self.maximum() / (self.width() - self.height())))
+        level = max(0, min(self.maximum(), round(x * self.maximum() / (self.width() - self.height()))))
+        if self.custom and level == self.value():
+            self.valueChanged.emit(level)
+        else:
+            self.setValue(level)
         QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), self.toolTip(), self)
 
     def mousePressEvent(self, event):
@@ -555,7 +568,8 @@ class SpectraViewerWindow(QMainWindow):
             action.setAutoRepeat(False)
         self.addActions(self.plot_actions)
         self.analysis_actions["residual"].setEnabled(False)
-        self.analysis_actions["residual"].setToolTip("Measured − BSL at exactly matching wavelengths; no interpolation.")
+        self.analysis_actions["residual"].setToolTip(
+            "Measured − mean BSL for the selected Channel fields at each exact wavelength. No interpolation.")
         self.analysis_actions["average"].setToolTip("Mean of checked spectra per Wafer / Lot / PAD and channel at each exact wavelength.")
         self.analysis_actions["3sigma"].setToolTip("3 × sample SD (n−1) per Wafer/channel; at least two finite observations per exact wavelength.")
 
@@ -649,24 +663,10 @@ class SpectraViewerWindow(QMainWindow):
         self.spectra_info_button.setEnabled(False)
         self.spectra_info_button.clicked.connect(self.open_spectra_info)
         self.channel_slider = _ChannelSlider()
-        self.channel_button = QPushButton("Channel")
-        menu = SpectrumViewMenu(self.channel_button)
-        self.channel_button.setMenu(menu)
-        self.channel_actions = {}
-        for name in CHANNEL_FIELDS:
-            action = menu.addAction(name)
-            action.setCheckable(True)
-            action.triggered.connect(self._channel_fields_changed)
-            self.channel_actions[name] = action
-        menu.addSeparator()
-        self.family_action = menu.addAction("Merge instrument models (UVSE 3 / 4 \u2192 UVSE)")
-        self.family_action.setCheckable(True)
-        self.family_action.triggered.connect(self._channel_fields_changed)
-        self.split_color_action = menu.addAction("Separate by Color By value")
-        self.split_color_action.setCheckable(True)
-        self.split_color_action.triggered.connect(self._channel_fields_changed)
+        channel_label = QLabel("Channel Level")
+        channel_label.setBuddy(self.channel_slider)
         self._set_channel_fields(CHANNEL_FIELDS)
-        heading.addWidget(self.channel_button)
+        heading.addWidget(channel_label)
         heading.addWidget(self.channel_slider)
         self.channel_slider.valueChanged.connect(self._channel_level_changed)
         self.wavelength_start_edit, self.wavelength_stop_edit = (QLineEdit(), QLineEdit())
@@ -1054,10 +1054,9 @@ class SpectraViewerWindow(QMainWindow):
         self.plot_placeholder.setText(text)
         checked = len(self._checked_keys)
         hidden = len(spectra) - checked if self._data_selection_view.get("hide_excluded") else 0
-        level = self.channel_slider.value()
         count = self.catalog.channel_count
         grouped = ""
-        if level < self.channel_slider.maximum() or self.family_action.isChecked():
+        if self.channel_fields != CHANNEL_FIELDS or self.instrument_family:
             groups = {self._display_channel(channel.key) for source in spectra for channel in source.channels}
             grouped = f" ({len(groups)} display groups)"
         self.tree_summary.setText(
@@ -1389,15 +1388,9 @@ class SpectraViewerWindow(QMainWindow):
         self.group_options.mark_menu(menu)
         flags = menu.addMenu("Set Test Flag")
         flags.setEnabled(bool(self._selected_keys))
-        def set_selected_flag(value):
-            if tree_context:
-                self.set_test_flags({key: value for key in self._selected_keys})
-            else:
-                self._set_chart_flags(self._selected_keys, value)
-
         for value in self.test_flag_values:
             flags.addAction("0 (Fallback)" if value == 0 else str(value),
-                            lambda _=False, value=value: set_selected_flag(value))
+                            lambda _=False, value=value: self._set_chart_flags(self._selected_keys, value))
         unselected = {s.key for s in self.catalog.spectra
                       if (wafer is None or (s.identity.wafer,s.identity.lot,s.identity.pad) == wafer)
                       and (wafer is None or s.has_map_point)
@@ -1600,6 +1593,8 @@ class SpectraViewerWindow(QMainWindow):
         has_flags = "Test Flag" in data
         flags = data.pop("Test Flag").to_dict() if has_flags else {}
         old_flags = {key: self.test_flags.get(key, 0) for key in flags}
+        old_records = self.group_options.saved["records"]
+        new_records = self.group_options.flag_records_with(flags) if flags else old_records
         previous = self._imported_info
         updated = previous.copy()
         for name, values in data.items():
@@ -1608,17 +1603,17 @@ class SpectraViewerWindow(QMainWindow):
         visible = [names.difference(data.columns) if tab < 2 else names
                    for tab, names in enumerate(hidden)]
 
-        def apply(columns, changes, deleted):
+        def apply(columns, changes, deleted, records):
             self._imported_info = columns
             self.info_deleted_columns = deleted
             if changes:
-                self._apply_test_flags(changes)
+                self._apply_test_flags(changes, records)
             self._info_refresh_timer.stop()
             self._refresh_spectra_info()
 
         if flags or len(data.columns):
-            self.record_edit("Load Spectra Info", lambda: apply(previous, old_flags, hidden),
-                             lambda: apply(updated, flags, visible))
+            self.record_edit("Load Spectra Info", lambda: apply(previous, old_flags, hidden, old_records),
+                             lambda: apply(updated, flags, visible, new_records))
         return len(data), has_flags
 
     def spectra_group_rows(self):
@@ -1731,17 +1726,21 @@ class SpectraViewerWindow(QMainWindow):
         if any(type(value) is not int for value in updates.values()):
             raise ValueError("Test Flags must be integers.")
         valid = {source.key for source in self.catalog.spectra}
-        changes = {key: value for key, value in updates.items()
-                   if key in valid and value != self.test_flags.get(key, 0)}
-        if changes:
-            before = {key: self.test_flags.get(key, 0) for key in changes}
-            self.edit_history.push(_SpectraEdit("Set Test Flag",
-                lambda: self._apply_test_flags(before), lambda: self._apply_test_flags(changes)))
+        changes = {key: value for key, value in updates.items() if key in valid}
+        previous = {key: self.test_flags.get(key, 0) for key in changes}
+        before = self.group_options.saved["records"]
+        after = self.group_options.flag_records_with(changes)
+        if changes != previous or before != after:
+            self.record_edit("Set Test Flag", lambda: self._apply_test_flags(previous, before),
+                             lambda: self._apply_test_flags(changes, after))
         else:
             self._sync_map()
             self.stateChanged.emit()
 
-    def _apply_test_flags(self, updates, *, from_chart=False):
+    def _apply_test_flags(self, updates, records):
+        groups = self.group_options
+        changed_keys = {key for key in updates if groups.saved["records"].get(key) != records.get(key)}
+        groups.saved["records"] = records
         valid = {source.key for source in self.catalog.spectra}
         for key, value in updates.items():
             if key in valid:
@@ -1751,7 +1750,7 @@ class SpectraViewerWindow(QMainWindow):
                     self.test_flags[key] = value
                 else:
                     self.test_flags.pop(key, None)
-        self.group_options.flags_changed(chart_keys=updates if from_chart else ())
+        groups.flags_changed(changed_keys=changed_keys)
 
     def open_test_flags(self):
         from .spectra_info_ui import TestFlagDialog
@@ -1901,7 +1900,7 @@ class SpectraViewerWindow(QMainWindow):
         return changed
 
     def _set_chart_flags(self, keys, value):
-        self.group_options.apply_test_flags({key: int(value or 0) for key in keys}, from_chart=True)
+        self.set_test_flags({key: int(value or 0) for key in keys})
 
     def set_spectrum_checks(self, updates):
         from .data_selection import record_chart_checks
@@ -2162,28 +2161,16 @@ class SpectraViewerWindow(QMainWindow):
 
     def _set_channel_fields(self, fields, family=False, split=True):
         self.channel_fields = tuple(fields)
-        for name, action in self.channel_actions.items():
-            action.setChecked(name in fields)
-        self.family_action.setEnabled("Instrument" in fields)
-        self.family_action.setChecked(family)
-        self.split_color_action.setChecked(split)
-        with QSignalBlocker(self.channel_slider):
-            self.channel_slider.setValue(len(fields))
+        self.instrument_family = family
+        self.split_color = split
+        self.channel_slider.set_fields(self.channel_fields)
         description = " + ".join("Instrument family" if family and name == "Instrument" else name
                                  for name in fields) or "All channels"
         self.channel_slider.setAccessibleDescription(description)
         self.channel_slider.setToolTip("Channel grouping: " + description)
-        self.channel_button.setToolTip("Choose grouping fields: " + description)
-        self.channel_button.setAccessibleName("Channel grouping: " + description)
 
     def _channel_level_changed(self, level):
-        for name, action in self.channel_actions.items():
-            action.setChecked(name in CHANNEL_FIELDS[:level])
-        self._channel_fields_changed()
-
-    def _channel_fields_changed(self):
-        fields = tuple(name for name, action in self.channel_actions.items() if action.isChecked())
-        self._set_channel_fields(fields, self.family_action.isChecked(), self.split_color_action.isChecked())
+        self._set_channel_fields(self.channel_slider.levels[level])
         self._plot_revision += 1
         self._refresh_placeholder()
         self._refresh_plots()
@@ -2232,7 +2219,7 @@ class SpectraViewerWindow(QMainWindow):
         return frozenset(self.test_flags.items()) if self.color_mode == 'testflag' else None
 
     def _display_channel(self, key):
-        return key.grouped(self.channel_fields, self.family_action.isChecked())
+        return key.grouped(self.channel_fields, self.instrument_family)
 
     def _color_key(self, spectrum, channel):
         if self._color_key_revision != self._plot_revision:
@@ -2254,7 +2241,7 @@ class SpectraViewerWindow(QMainWindow):
         if mode == "folder":
             value = self._folder_key(spectrum)
         display = self._display_channel(channel.key)
-        if not self.split_color_action.isChecked():
+        if not self.split_color:
             key = WaferChannelKey("", display)
         elif value is not None:
             key = WaferChannelKey("", display, category=mode, category_value=value)
@@ -2296,7 +2283,9 @@ class SpectraViewerWindow(QMainWindow):
                     cache_key = spectrum.key, id(channel), metric
                     if cache_key not in self._residual_cache:
                         try:
-                            self._residual_cache[cache_key] = residual_series(channel, baseline.channels, metric)
+                            self._residual_cache[cache_key] = residual_series(
+                                channel, baseline.channels, metric, fields=self.channel_fields,
+                                family=self.instrument_family)
                         except ValueError as error:
                             self._residual_cache[cache_key] = str(error)
                     result = self._residual_cache[cache_key]
@@ -2378,7 +2367,7 @@ class SpectraViewerWindow(QMainWindow):
             legend.blockSignals(False)
         for index, key in enumerate(channel_keys):
             item = legend.item(index)
-            label = self.group_options.legend_label(key) if self.split_color_action.isChecked() else key.channel.legend_label
+            label = self.group_options.legend_label(key) if self.split_color else key.channel.legend_label
             display = label
             if key.category == "folder":
                 folder = PureWindowsPath(key.category_value)
@@ -3056,8 +3045,7 @@ class SpectraViewerWindow(QMainWindow):
         self.map_window.check_selected_requested.connect(self.check_selected_spectra)
         self.map_window.uncheck_selected_requested.connect(self.uncheck_selected_spectra)
         self.map_window.checks_changed.connect(self.set_spectrum_checks)
-        self.map_window.test_flags_changed.connect(
-            lambda updates: self.group_options.apply_test_flags(updates, from_chart=True))
+        self.map_window.test_flags_changed.connect(self.set_test_flags)
         self.map_window.destroyed.connect(self._map_window_destroyed)
         self._sync_map()
         self.map_window.show_selection()

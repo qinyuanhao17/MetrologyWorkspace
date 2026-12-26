@@ -168,22 +168,28 @@ class SpectraViewerTreeTests(unittest.TestCase):
         w = self.window
         w.apply_load_result(LoadResult((replace(source, channels=channels),), ()), replace=True)
         w.check_all_spectra()
-        w.channel_actions["CH"].trigger()
+        legacy = w.workspace_snapshot()
+        legacy.states["ui"].update(channel_fields=["Instrument", "AOI", "AZI"], channel_level=3)
+        w.restore_workspace(legacy)
         self.assertEqual(w.legends["Mueller"].count(), 5)
-        w.family_action.trigger()
+        legacy.states["ui"]["instrument_family"] = True
+        w.restore_workspace(legacy)
         self.assertEqual(w.legends["Mueller"].count(), 4)
         self.assertIn("UVSE · AOI 65° · AZI 45°",
                       [key.channel.legend_label for key in w._segments_for("N")])
         w.set_channel_visible(channels[0].key, False)
         self.assertTrue(w.channel_hidden(channels[1].key))
         self.assertFalse(w.channel_hidden(channels[2].key))
-        w.channel_actions["AZI"].trigger()
+        legacy.states["ui"].update(channel_fields=["Instrument", "AOI"], channel_level=2)
+        w.restore_workspace(legacy)
         self.assertEqual(w.legends["Mueller"].count(), 3)
         snapshot = w.workspace_snapshot()
-        w.channel_slider.setValue(4)
+        slider = w.channel_slider
+        QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() - 5, slider.height() // 2))
+        self.assertEqual(w.legends["Mueller"].count(), 5)
         w.restore_workspace(snapshot)
         self.assertEqual(w.channel_fields, ("Instrument", "AOI"))
-        self.assertTrue(w.family_action.isChecked())
+        self.assertTrue(w.workspace_snapshot().states["ui"]["instrument_family"])
         self.assertEqual(w.legends["Mueller"].count(), 3)
 
     def test_channel_only_legend_keeps_wafers_separate_for_average(self):
@@ -191,7 +197,9 @@ class SpectraViewerTreeTests(unittest.TestCase):
         w.apply_load_result(LoadResult((make_spectrum(1), make_spectrum(2, wafer="W2")), ()), replace=True)
         w.check_all_spectra()
         self.assertEqual(w.legends["Mueller"].count(), 2)
-        w.split_color_action.trigger()
+        legacy = w.workspace_snapshot()
+        legacy.states["ui"]["split_color"] = False
+        w.restore_workspace(legacy)
         self.assertEqual(w.legends["Mueller"].count(), 1)
         self.assertNotIn("W1", w.legends["Mueller"].item(0).text())
         w.set_analysis_mode("average")
@@ -200,30 +208,37 @@ class SpectraViewerTreeTests(unittest.TestCase):
     def test_channel_slider_groups_display_but_preserves_physical_averages(self):
         source = make_spectrum(1)
         base = source.channels[0]
-        variants = [{"instrument": "Other"}, {"channel_id": 2}, {"angle_1_deg": 70.0},
+        variants = [{"instrument": "Other"}, {"channel_id": 12}, {"angle_1_deg": 70.0},
                     {"angle_3_deg": 90.0}]
         channels = (base, *(replace(base, metadata={**base.metadata, **update}) for update in variants))
         window = self.window
         window.apply_load_result(LoadResult((replace(source, channels=channels),), ()), replace=True)
         window.check_all_spectra()
         slider = window.channel_slider
-        self.assertEqual(slider.value(), 4)
-        for level in range(5):
+        self.assertTrue(any(label.text() == "Channel Level" and label.buddy() is slider
+                            for label in window.findChildren(QLabel)))
+        self.assertFalse(any(button.text() == "Channel" for button in window.findChildren(QPushButton)))
+        self.assertEqual(slider.value(), 2)
+        for level, count in enumerate((3, 4, 5)):
             slider.setValue(level)
-            self.assertEqual(window.legends["Mueller"].count(), level + 1)
+            self.assertEqual(window.legends["Mueller"].count(), count)
+            labels = [key.channel.legend_label for key in window._segments_for("N")]
+            self.assertEqual(any("CH12" in label for label in labels), level >= 1)
+            self.assertEqual(any("Other" in label for label in labels), level == 2)
             self.assertEqual(sum(map(len, window._segments_for("N").values())), 5)
         QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(6, slider.height() // 2))
         self.assertEqual(slider.value(), 0)
         window.set_channel_visible(base.key, False)
-        self.assertTrue(all(window.channel_hidden(channel.key) for channel in channels))
+        self.assertEqual([window.channel_hidden(channel.key) for channel in channels],
+                         [True, True, True, False, False])
         window.set_channel_visible(base.key, True)
         window.set_analysis_mode("average")
-        self.assertEqual(list(map(len, window._segments_for("N").values())), [5])
+        self.assertEqual(sorted(map(len, window._segments_for("N").values())), [1, 1, 3])
         snapshot = window.workspace_snapshot()
-        slider.setValue(4)
+        slider.setValue(2)
         window.restore_workspace(snapshot)
         self.assertEqual(slider.value(), 0)
-        self.assertEqual(window.legends["Mueller"].count(), 1)
+        self.assertEqual(window.legends["Mueller"].count(), 3)
 
     def test_spectra_chart_check_history_survives_apply_and_cancel(self):
         window = self.window
@@ -1514,6 +1529,33 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.delete_selected_tree()
         self.assertIsNone(self.window.baseline_spectrum)
         self.assertEqual(self.window.baseline_label.text(), "BSL: —")
+
+    def test_residual_follows_channel_slider_without_reselecting_baseline(self):
+        baseline, source = self.spectra
+        def channel(head, number, value, azi=45):
+            base = source.channels[0]
+            data = base.numeric.copy()
+            data[:, 5] = value
+            return replace(base, numeric=data, metadata={**base.metadata, "instrument": head,
+                                                        "channel_id": number, "angle_3_deg": azi})
+
+        baseline = replace(baseline, channels=(channel("UVSE_II", 1, .1), channel("UVSE_II", 2, .3)))
+        source = replace(source, channels=(channel("UVSE_III", 1, .6), channel("UVSE_III", 3, .8),
+                                           channel("UVSE_III", 1, .9, azi=0)))
+        w = self.window
+        w.apply_load_result(LoadResult((baseline, source), ()), replace=True)
+        w.check_all_spectra()
+        w.set_baseline(baseline.key)
+        panel = w.plot_panels["S"]
+        self.assertEqual(panel.groups, [])
+        w.channel_slider.setValue(1)
+        self.assertEqual(len(panel.groups), 1)
+        np.testing.assert_allclose(panel.groups[0].segments[0].y, [.5] * 3)
+        w.channel_slider.setValue(0)
+        self.assertEqual(len(panel.groups), 1)
+        np.testing.assert_allclose([s.y for s in panel.groups[0].segments], [[.4] * 3, [.6] * 3])
+        w.channel_slider.setValue(2)
+        self.assertEqual(panel.groups, [])
 
     def test_baseline_mode_subtracts_exact_wavelengths_and_syncs_floating_plot(self):
         baseline, source = self.spectra

@@ -70,56 +70,202 @@ def wafer_groups(frame, columns):
               for name in (columns.wafer, columns.lot, columns.pad)]
     for row, key in enumerate(zip(*values)):
         if not key[0]:
-            raise ValueError(f"Source row {row + 2} has no Wafer ID.")
+            message = f"Source row {row + 2} has no Wafer ID in '{columns.wafer}'."
+            alternatives = [str(c) for c in frame if c != columns.wafer and compact(c) == compact(columns.wafer)]
+            if alternatives:
+                message += (" Other Wafer ID columns: " + ", ".join(alternatives)
+                            + ". Check the selected column or summarize each source format separately.")
+            raise ValueError(message)
         groups.setdefault(key, []).append(row)
     return {key: tuple(rows) for key, rows in groups.items()}
 
 
 _LINK_HEADER = [f"{side} {name}" for side in ("Ref", "Raw")
                 for name in ("Wafer ID", "Lot ID", "PAD / Slot")]
+_CSV_HEADER = ["Ref Filter", *_LINK_HEADER[:3], "Raw Filter", *_LINK_HEADER[3:], "Link"]
 
 
-def export_wafer_links(path, refs, raws, links):
-    """One row per pair, with an empty side for each unpaired wafer."""
+def export_wafer_links(path, refs, raws, links, *, ref_hidden=(), raw_hidden=()):
+    """Write every wafer once, suppressing filtered links only in the exported file."""
+    from tempfile import NamedTemporaryFile
+
     blank = ("", "", "")
+    ref_keys, raw_keys = set(refs), set(raws)
     matched = set(links.values())
-    with open(filesystem_path(Path(path).resolve()), "w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(_LINK_HEADER)
-        for ref in refs:
-            writer.writerow(ref + links.get(ref, blank))
-        for raw in raws:
-            if raw not in matched:
-                writer.writerow(blank + raw)
+    if len(ref_keys) != len(refs) or len(raw_keys) != len(raws) or len(matched) != len(links):
+        raise ValueError("Each wafer can appear only once per side. Check for duplicate links.")
+    if not ref_keys.issuperset(links) or not matched.issubset(raw_keys):
+        raise ValueError("A link refers to a missing wafer. Check the alignment before exporting.")
+    unmatched = raw_keys - matched
+    target = filesystem_path(Path(path).resolve())
+    stream = NamedTemporaryFile("w", dir=target.parent, encoding="utf-8-sig", newline="", delete=False)
+    try:
+        with stream:
+            writer = csv.writer(stream)
+            writer.writerow(_CSV_HEADER)
+            for ref in refs:
+                # Show identical unlinked keys together, without inventing a pair by position.
+                raw = links.get(ref)
+                if raw is None and ref in unmatched:
+                    raw = ref
+                    unmatched.remove(raw)
+                linked = ref in links and ref not in ref_hidden and raw not in raw_hidden
+                raw_filter = "" if raw is None else (-1 if raw in raw_hidden else 0)
+                writer.writerow((-1 if ref in ref_hidden else 0, *ref, raw_filter, *(raw or blank), int(linked)))
+            for raw in raws:
+                if raw in unmatched:
+                    writer.writerow(("", *blank, -1 if raw in raw_hidden else 0, *raw, 0))
+        os.replace(stream.name, target)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
 
 
-def import_wafer_links(path, refs, raws):
-    """Validate the entire file before replacing any live links."""
+def _alignment_rows(path):
+    if path.suffix.lower() == ".csv":
+        with open(filesystem_path(path.resolve()), encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            try:
+                yield from reader
+            except csv.Error as error:
+                raise ValueError(f"Row {reader.line_num}: {error}") from error
+        return
+
+    from contextlib import closing
+    from zipfile import BadZipFile
+    from openpyxl import load_workbook
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    try:
+        with closing(load_workbook(filesystem_path(path.resolve()), read_only=True)) as book:
+            if "All wafers" not in book.sheetnames:
+                raise ValueError("Missing worksheet: All wafers.")
+            for row in book["All wafers"].values:
+                yield ["" if value is None else str(value) for value in row]
+    except (BadZipFile, InvalidFileException, KeyError) as error:
+        raise ValueError("Cannot read the wafer alignment workbook.") from error
+
+
+@dataclass(frozen=True)
+class WaferLinkImport:
+    links: dict
+    ref_count: int
+    raw_count: int
+    skipped: int
+    ref_hidden: set
+    raw_hidden: set
+    protected_rows: tuple[int, ...]
+
+
+def _protected_rows(current, covered):
+    """Keep a whole chain of existing links if one endpoint is missing from the import."""
+    # Each existing link connects its Ref and Raw CSV rows. None marks an absent or skipped side.
+    neighbors = {}
+    for ref, raw in current.items():
+        left, right = covered[0].get(ref), covered[1].get(raw)
+        if left != right:
+            neighbors.setdefault(left, []).append(right)
+            neighbors.setdefault(right, []).append(left)
+    pending = [None]
+    protected = set()
+    while pending:
+        node = pending.pop()
+        for row in neighbors.get(node, ()):
+            if row is not None and row not in protected:
+                protected.add(row)
+                pending.append(row)
+    return tuple(sorted(protected))
+
+
+def plan_wafer_import(path, refs, raws, *, current=None, ref_hidden=(), raw_hidden=(), allow_partial=True):
+    """Stage both links and filters. Legacy six-column files leave filters alone."""
     available = (set(refs), set(raws))
+    hidden = (set(ref_hidden), set(raw_hidden))
     seen = (set(), set())
-    links = {}
-    with open(filesystem_path(Path(path).resolve()), encoding="utf-8-sig", newline="") as stream:
-        reader = csv.reader(stream, strict=True)
-        if next(reader, None) != _LINK_HEADER:
-            raise ValueError("Expected columns: " + ", ".join(_LINK_HEADER))
-        for row in reader:
-            if not row or not any(value.strip() for value in row):
+    covered = ({}, {})
+    skipped = 0
+    candidates = {}
+    conflicts = []
+    rows = _alignment_rows(Path(path))
+    header = next(rows, None)
+    has_flags = header is not None and sorted(header) == sorted(_CSV_HEADER)
+    if not has_flags and header != _LINK_HEADER:
+        raise ValueError("Expected columns: " + ", ".join(_CSV_HEADER))
+    # Normalize by header so the earlier nine-column order imports identically.
+    fields = _LINK_HEADER + (["Link", "Ref Filter", "Raw Filter"] if has_flags else [])
+    indices = [header.index(field) for field in fields]
+    for number, row in enumerate(rows, 2):
+        if not any(value.strip() for value in row):
+            continue
+        if len(row) != len(header):
+            raise ValueError(f"Row {number}: expected {len(header)} fields.")
+        values = tuple(row[i].strip() for i in indices)
+        ref, raw = values[:3], values[3:6]
+        if has_flags:
+            if values[6] not in ("0", "1"):
+                raise ValueError(f"Row {number}: Link must be 0 or 1.")
+            if not any(ref + raw):
+                raise ValueError(f"Row {number}: missing both wafers.")
+            if values[6] == "1" and not (ref[0] and raw[0]):
+                raise ValueError(f"Row {number}: Link 1 requires both Ref and Raw wafers.")
+        for index, (side, key) in enumerate((("Ref", ref), ("Raw", raw))):
+            if not any(key):
+                if has_flags and values[7 + index]:
+                    raise ValueError(f"Row {number}: leave {side} Filter blank without a {side} wafer.")
                 continue
-            if len(row) != 6:
-                raise ValueError(f"CSV row {reader.line_num}: expected six fields.")
-            values = tuple(value.strip() for value in row)
-            ref, raw = values[:3], values[3:]
-            for index, (side, key) in enumerate((("Ref", ref), ("Raw", raw))):
-                if not any(key):
-                    continue
-                if key not in available[index] or key in seen[index]:
-                    raise ValueError(f"CSV row {reader.line_num}: unknown or duplicate {side} wafer {key}.")
-                seen[index].add(key)
-            if ref[0] and raw[0]:
-                links[ref] = raw
+            if not key[0]:
+                raise ValueError(f"Row {number}: missing {side} Wafer ID.")
+            if has_flags and values[7 + index] not in ("0", "-1"):
+                raise ValueError(f"Row {number}: {side} Filter must be 0 (visible) or -1 (hidden).")
+            if key in seen[index]:
+                raise ValueError(f"Row {number}: duplicate {side} wafer {key}.")
+            seen[index].add(key)
+        if has_flags and values[6] == "1" and "-1" in values[7:]:
+            conflicts.append(str(number))
+            continue
+        # A missing partner must never turn the known side into an unlink request.
+        if (ref[0] and ref not in available[0]) or (raw[0] and raw not in available[1]):
+            if not allow_partial:
+                raise ValueError(f"Row {number}: unknown wafer in {ref} / {raw}.")
+            skipped += 1
+            continue
+        for index, key in enumerate((ref, raw)):
+            if key[0]:
+                covered[index][key] = number
+        linked = values[6] == "1" if has_flags else bool(ref[0] and raw[0])
+        candidates[number] = ref, raw, linked, values[7:]
+    if conflicts:
+        label = "Row" if len(conflicts) == 1 else "Rows"
+        raise ValueError(f"{label} {', '.join(conflicts)}: Link must be 0 when Ref Filter or Raw Filter is -1.")
     if not any(seen):
-        raise ValueError("No wafers in alignment CSV.")
-    return links
+        raise ValueError("No wafers in the alignment file.")
+    if not candidates:
+        raise ValueError(f"No matching alignment rows. Skipped {skipped} rows. Check Wafer ID, Lot ID and PAD / Slot.")
+
+    current = current or {}
+    protected = _protected_rows(current, covered)
+    if protected and (not allow_partial or len(protected) == len(candidates)):
+        raise ValueError("Cannot change a link whose partner is missing from the import. "
+                         "Include both existing partners. Check rows " + ", ".join(map(str, protected)) + ".")
+    for number in protected:
+        ref, raw, _, _ = candidates.pop(number)
+        covered[0].pop(ref, None)
+        covered[1].pop(raw, None)
+
+    links = {ref: raw for ref, raw in current.items() if ref not in covered[0]}
+    for ref, raw, linked, filters in candidates.values():
+        if linked:
+            links[ref] = raw
+        for key, state, excluded in zip((ref, raw), filters, hidden):
+            if state == "-1":
+                excluded.add(key)
+            elif state == "0":
+                excluded.discard(key)
+    return WaferLinkImport(links, len(seen[0]), len(seen[1]), skipped, *hidden, protected)
+
+
+def import_wafer_links(path, refs, raws, *, current=None):
+    """Non-interactive imports require a match for every supplied wafer."""
+    return plan_wafer_import(path, refs, raws, current=current, allow_partial=False).links
 
 
 def wafer_row_order(frame, columns, keys):

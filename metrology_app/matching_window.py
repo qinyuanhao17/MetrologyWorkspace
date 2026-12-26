@@ -2591,8 +2591,9 @@ class MatchingWindow(QMainWindow):
         change_bounds = model.changed_cell_bounds
         data_only = (change_bounds[0] > 0 if change_bounds is not None
                      else changed is not None and all(row > 0 for row, _ in changed))
+        # A whole table paste is not a rename, even when only one column differs.
         if (name != "reference" and frame is self._active_raw_frame()
-                and changed and not data_only and not error
+                and changed and not data_only and not error and not model.full_table_paste
                 and len(previous_raw.columns) == len(frame.columns)):
             # Input frames omit empty spreadsheet columns. Find edited names
             # first, then use their position in the compact analysis frame.
@@ -4067,6 +4068,8 @@ class MatchingWindow(QMainWindow):
         else:
             reference, scoped_raw = self._child_correlation_frames(workspace, book=book)
             if hasattr(workspace, "workbook_reference_frame"):
+                if copy_reference:
+                    workspace.restore_ref_fill_columns(saved["ui"])
                 reference = (workspace.workbook_reference_frame(reference, scoped_raw)
                              if copy_reference else pd.DataFrame())
                 if book is None:
@@ -4957,7 +4960,7 @@ class MatchingWindow(QMainWindow):
         if checked:
             raw = self._active_raw_frame()
             try:
-                reference = workspace.workbook_reference_frame(self.reference_frame, raw)
+                reference = workspace.workbook_reference_frame(self.reference_frame, raw, ask=True)
             except ValueError as error:
                 workspace.set_copy_reference_from_wkb(False)
                 QMessageBox.warning(workspace, "Cannot copy Ref from WKB", str(error))
@@ -6186,7 +6189,8 @@ class MatchingWindow(QMainWindow):
                 points.setData(raw[valid], reference[valid])
             else:
                 points = match_plot.plot(raw[valid], reference[valid], pen=None, symbol="o", symbolSize=5,
-                                         symbolBrush=CORRELATION_POINT_COLOR, symbolPen=None)
+                                         symbolBrush=CORRELATION_POINT_COLOR, symbolPen=None,
+                                         broadcast_uniform_symbols=True)
             attach_point_hover(points, np.asarray(dies_all, dtype=object)[indices][valid])
             match_plot.set_point_rows(points.scatter, chart_rows[valid])
             if valid.any() and np.isfinite(fit_card.slope) and np.isfinite(fit_card.intercept):
@@ -6225,6 +6229,7 @@ class MatchingWindow(QMainWindow):
             bias_plot.plot(
                 row,
                 bias,
+                broadcast_uniform_symbols=True,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
                 cache_solid=len(row) >= 10000,
@@ -6251,6 +6256,7 @@ class MatchingWindow(QMainWindow):
             bias_percent_plot.plot(
                 row,
                 bias_percent,
+                broadcast_uniform_symbols=True,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
                 cache_solid=len(row) >= 10000,
@@ -6464,7 +6470,8 @@ class MatchingWindow(QMainWindow):
             legend.setLabelTextColor("#30343b")
             for name, values, color in zip(labels, (raw_values, reference), ("#5b9bd5", "#ed7d31")):
                 curve = trend_plot.plot(row, values, pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
-                    symbol="o", symbolSize=TREND_MARKER_SIZE, symbolBrush=color, symbolPen=None, name=escape(name))
+                    broadcast_uniform_symbols=True, symbol="o", symbolSize=TREND_MARKER_SIZE,
+                    symbolBrush=color, symbolPen=None, name=escape(name))
                 curve.opts["name"] = name
         trend_plot._match_trend_curves = tuple(trend_plot.listDataItems())
         for curve in trend_plot.listDataItems():

@@ -372,15 +372,19 @@ def colour_limits(scene):
 def qt_path(vertices, codes):
     """Translate Matplotlib/ContourPy paths without resampling the geometry."""
     result = QPainterPath()
-    for points, code in Path(vertices, codes).iter_segments(curves=True, simplify=False):
+    # Keep Matplotlib's segment cleanup. Consume the control points together
+    # so a quadratic or cubic glyph doesn't allocate temporary NumPy arrays.
+    path = Path(vertices, codes).cleaned(remove_nans=True, curves=True, simplify=False)
+    segments = iter(zip(path.vertices.tolist(), path.codes.tolist()))
+    for points, code in segments:
         if code == Path.MOVETO:
             result.moveTo(*points)
         elif code == Path.LINETO:
             result.lineTo(*points)
         elif code == Path.CURVE3:
-            result.quadTo(*points)
+            result.quadTo(*points, *next(segments)[0])
         elif code == Path.CURVE4:
-            result.cubicTo(*points)
+            result.cubicTo(*points, *next(segments)[0], *next(segments)[0])
         elif code == Path.CLOSEPOLY:
             result.closeSubpath()
     return result
@@ -427,6 +431,17 @@ class WaferImage(pg.ImageItem):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         super().paint(painter, *args)
         painter.restore()
+
+
+@lru_cache(maxsize=32)
+def _bar_colours(samples, opacity):
+    stops = []
+    colours = np.frombuffer(samples, dtype=np.float64).reshape(-1, 4)
+    for value, rgba in zip(np.linspace(0, 1, len(colours)), colours):
+        colour = QColor.fromRgbF(*rgba)
+        colour.setAlphaF(opacity)
+        stops.append((float(value), colour))
+    return tuple(stops)
 
 
 class WaferPanel(pg.GraphicsObject):
@@ -480,16 +495,14 @@ class WaferPanel(pg.GraphicsObject):
         palette = "coolwarm" if options.difference else options.cmap
         self.cmap = display_colormap(palette, *(options.cmap_range or (None, None)))
         data = self.source["surface"][3].data
-        self.rgba = self.cmap(Normalize(self.low, self.high)(np.ma.masked_invalid(data)), bytes=True)
-        # Qt's top row is Y-max; the numerical grid and export stay origin=lower.
-        self.image.setImage(np.ascontiguousarray(self.rgba[::-1]), autoLevels=False)
+        rgba = self.cmap(Normalize(self.low, self.high)(np.ma.masked_invalid(data)), bytes=True)
+        # Keep one contiguous Qt buffer with a reversed view for origin=lower.
+        pixels = np.ascontiguousarray(rgba[::-1])
+        self.image.setImage(pixels, autoLevels=False)
+        self.rgba = pixels[::-1]
         self.image.setOpacity(float(options.opacity))
-        colours = self.cmap(np.linspace(0, 1, 256))
-        self.bar_colours = []
-        for value, rgba in zip(np.linspace(0, 1, 256), colours):
-            colour = QColor.fromRgbF(*rgba)
-            colour.setAlphaF(options.opacity)
-            self.bar_colours.append((float(value), colour))
+        colours = np.asarray(self.cmap(np.linspace(0, 1, 256)), dtype=np.float64)
+        self.bar_colours = _bar_colours(colours.tobytes(), options.opacity)
         if not self.bar_rect.isEmpty():
             self._prepare_bar()
         self.contours = None  # Re-colour iso-lines, retaining the original surface.

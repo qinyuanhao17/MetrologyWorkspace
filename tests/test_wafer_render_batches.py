@@ -54,6 +54,20 @@ class WaferRenderBatchTests(unittest.TestCase):
             QTest.qWait(2)
         APP.processEvents()
 
+    def test_palette_updates_keep_one_pixel_buffer_and_bound_slider_history(self):
+        from metrology_app.plot import _DISPLAY_CMAPS, display_colormap
+        page = self.page()
+        first, second = page.map_grid.panels
+        original = first.rgba.copy()
+        self.assertTrue(np.shares_memory(first.image.image, first.rgba))
+        self.assertIs(first.bar_colours, second.bar_colours)
+        for step in range(150):
+            display_colormap('turbo', step / 1000, .88)
+        self.assertLessEqual(len(_DISPLAY_CMAPS), 64)
+        first.update_palette()
+        np.testing.assert_array_equal(first.rgba, original)
+        self.assertTrue(np.shares_memory(first.image.image, first.rgba))
+
     def test_large_page_yields_between_batches_and_publishes_one_complete_grid(self):
         frame, selection = map_fixture(2, 5)
         old = prepare_array(frame, dict(selection, wafers=['W0'], metrics=['P0', 'P1']),

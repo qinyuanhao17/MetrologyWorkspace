@@ -11,7 +11,6 @@ import re
 import uuid
 import weakref
 
-import pandas as pd
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox,
                             QComboBox, QDoubleSpinBox, QFileDialog, QMessageBox, QSpinBox)

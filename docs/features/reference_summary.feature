@@ -100,6 +100,46 @@ Feature: Summarize multi-vendor reference exports
       And reopening the workspace retains the filters
       And clearing the filters restores the pairs without relinking
 
+    # Automation: ReferenceAlignmentTests.test_alignment_csv_restores_filters_and_unlinks_hidden_wafers
+    # Automation: ReferenceAlignmentTests.test_filter_sort_link_and_csv_round_trip_preserve_source_rows
+    # Automation: ReferenceAlignmentTests.test_csv_one_sided_wafers_and_invalid_flags
+    # Automation: ReferenceAlignmentTests.test_filter_only_import_changes_only_known_rows_and_supports_an_empty_side
+    Scenario: Exchange wafer links and independent Ref and Raw filters in one CSV
+      When the engineer exports the current wafer alignment
+      Then Ref Filter precedes Ref Wafer ID, Raw Filter precedes Raw Wafer ID and Link is last
+      And each wafer appears once on its own side with its original identifiers
+      And identical unlinked wafers share a row with Link 0
+      And a missing side has blank identifiers and a blank filter
+      And a filtered side has filter -1 and forces Link 0 without changing the open alignment
+      And importing restores the filters and links only rows with Link 1
+      And clearing the filters after import leaves the unlinked rows unlinked
+
+    # Automation: ReferenceAlignmentTests.test_invalid_link_filter_rows_warn_without_changing_alignment
+    Scenario: Reject a link to a filtered wafer
+      When the CSV contains Link 1 with either filter set to -1
+      Then the warning identifies the conflicting rows and nothing is applied
+
+    # Automation: ReferenceAlignmentTests.test_alignment_xlsx_and_legacy_csv_validate_unpaired_and_unknown_wafers
+    Scenario: Import older wafer alignments
+      When the engineer imports a six-column CSV or the All wafers sheet of an older workbook
+      Then rows with both identities are paired and current filters are preserved
+
+    # Automation: ReferenceAlignmentTests.test_import_previous_nine_column_csv_and_report_malformed_row
+    # Automation: ReferenceAlignmentTests.test_invalid_export_keeps_previous_csv
+    Scenario: Preserve existing files and recognize the earlier CSV column order
+      Then the previous nine columns are recognized by name
+      And malformed CSV quoting identifies the affected row
+      And duplicate or missing link endpoints cannot overwrite an existing export
+
+    # Automation: ReferenceAlignmentTests.test_partial_csv_keeps_missing_partners_and_skips_dependent_rows
+    # Automation: ReferenceAlignmentTests.test_partial_alignment_import_skips_whole_unknown_pairs_and_preserves_unrelated_links
+    Scenario: Import an alignment covering a different set of wafers
+      When a file contains a pair with an unknown partner
+      Then the entire pair is skipped and unaffected links are preserved
+      And rows that would break a link to an omitted partner are skipped together
+      And the engineer reviews the Ref and Raw counts and proposed changes before applying them
+      And cancelling or finding no matching rows leaves the alignment unchanged
+
     Scenario: Align Ref wafer blocks while Raw order is fixed
       Given Summary output has loaded into Ref and Raw Data has been pasted
       And wafers are identified by selected Wafer, Lot and PAD or Slot columns

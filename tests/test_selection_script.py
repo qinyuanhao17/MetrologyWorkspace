@@ -443,6 +443,11 @@ class SelectionScriptTests(unittest.TestCase):
             paste_case(owner, "CD", 6)
             children = (owner.open_stage_workspace("preview"), owner.open_correlation_workspace(),
                         owner.open_dynamic_workspace("preview"))
+            correlation = children[1]
+            with patch("metrology_app.correlation_window.RefColumnsDialog.exec", return_value=1):
+                correlation.copy_reference_from_wkb_action.setChecked(True)
+            reference = correlation.reference_model.document_frame().copy()
+            self.assertEqual(len(reference), 6)
             children[-1].set_table(owner.raw_frame.copy(), "Independent Dynamic measurements")
             view = {"filters": [[{"column": "Reference / CD Reference", "minimum": 11}],
                                 [{"column": "Raw Data / Wafer ID", "query": "CD"}]],
@@ -458,7 +463,6 @@ class SelectionScriptTests(unittest.TestCase):
                 with self.subTest(workspace=child.workspace_type):
                     before = child.model.frame().copy()
                     action = next(a for a in child.data_menu.actions() if a.text() == "Copy WKB Selection")
-                    from unittest.mock import patch
                     with patch("metrology_app.window.QMessageBox.warning") as warning:
                         action.trigger()
                     self.assertFalse(warning.called, str(warning.call_args))
@@ -467,6 +471,12 @@ class SelectionScriptTests(unittest.TestCase):
                                      f"{child.model.frame().to_dict('list')} / {child._local_selection_excluded} / {child._workbook_selection_applies}")
                     self.assertFalse(child._workbook_selection_applies)
                     self.assertTrue(child.full_data_action.isChecked())
+                    if child is correlation:
+                        for sheet in (child.raw_sheet, child.reference_sheet):
+                            model = sheet.model()
+                            self.assertEqual(model.rowCount(), 5)  # Header and four participating rows.
+                            self.assertEqual([model.source_row(i) for i in range(1, 5)], [1, 3, 4, 6])
+                        pd.testing.assert_frame_equal(child.reference_model.document_frame(), reference)
                     for name, value in view.items():
                         self.assertEqual(child._local_view[name], value)
                     errors = []
@@ -484,6 +494,12 @@ class SelectionScriptTests(unittest.TestCase):
                     child.data_selection_action.trigger()
                     self.assertEqual(errors, [])
             self.assertEqual(owner.group_controls.state["data_selection"], selection)
+            for state in (owner.group_controls.state, owner.group_controls.state["applied"]):
+                state["data_selection"]["hide_excluded"] = False
+            correlation.copy_wkb_selection_action.trigger()
+            self.assertIs(correlation.reference_sheet.model(), correlation.reference_model)
+            self.assertIs(correlation.raw_sheet.model(), correlation.raw_model)
+            self.assertEqual(correlation.participating_positions(correlation.raw_model.frame()), {0, 2, 3, 5})
         finally:
             owner.close()
             owner.deleteLater()

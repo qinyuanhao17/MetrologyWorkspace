@@ -293,6 +293,11 @@ class WorkbookPerformanceTests(unittest.TestCase):
                 for plot in (native, batched):
                     plot.setRange(xRange=limits[:2], yRange=limits[2:], padding=0)
                 app.processEvents()
+                # Tick labels can change axis width during paint. Apply both pending
+                # layouts before grabbing either image so they use the same zoom geometry.
+                for plot in (native, batched):
+                    plot.getPlotItem().layout.activate()
+                self.assertEqual(native.getViewBox().geometry(), batched.getViewBox().geometry())
                 self.assertEqual(native.grab().toImage(), batched.grab().toImage(),
                                  'Batched wafer edges changed rendered positions or dash styles')
         finally:

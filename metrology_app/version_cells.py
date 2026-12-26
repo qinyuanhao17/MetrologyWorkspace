@@ -56,10 +56,14 @@ class TrackedCells(dict):
 class VersionCells(MutableMapping):
     """Immutable reads; the first direct write drops version ownership."""
 
+    @staticmethod
+    def supports(version):
+        return version.dense or (bool(version.headers) and all(version.headers) and all(version.columns[0]))
+
     def __init__(self, version, *, changed):
         self._size = (version.row_count + 1) * len(version.headers)
         if not version.dense:
-            if not version.headers or not all(version.headers) or not all(version.columns[0]):
+            if not self.supports(version):
                 raise ValueError('A complete header and first column must establish the extent')
             self._size -= sum(column.count('') for column in version.columns)
         self.version = version

@@ -174,44 +174,43 @@ class SpectraGroupOptions:
                 if (record := records.get(s.key)) and record.get('flag_applied') is True
                 and record['identity'] == _identity(s)}
 
-    def apply_test_flags(self, updates, *, from_chart=False):
-        """Change only the applied flags of matching report rows, preserving Group drafts."""
+    def flag_records_with(self, updates):
+        """Prepare local Group records without changing marks or the parent Workbook."""
         before = self.saved['records']
         after = before.copy()
-        previous = {}
         fallback = self.saved['definition']['mark_values'][0]['id']
         for source in self.owner.catalog.spectra:
             if source.key not in updates:
                 continue
-            if from_chart:
-                previous[source.key] = self.owner.test_flags.get(source.key, 0)
             identity = _identity(source)
             record = before.get(source.key, {})
             if record.get('identity') != identity:
                 record = {'identity': identity, 'mark': fallback}
             after[source.key] = {**record, 'flag': str(updates[source.key]), 'flag_applied': True}
+        return after
 
-        def apply(records, flags):
+    def apply_test_flags(self, updates):
+        """Reconcile a previously saved report with the viewer's applied Group."""
+        before = self.saved['records']
+        after = self.flag_records_with(updates)
+
+        def apply(records):
             self.saved['records'] = records
-            if not from_chart:
-                self.flags_changed()
-                return
-            self.owner._apply_test_flags(flags, from_chart=True)
+            self.flags_changed()
 
-        if before != after or any(updates[key] != value for key, value in previous.items()):
-            title = 'Set Test Flag' if from_chart else 'Apply TestFlag to Group'
-            self.owner.record_edit(title, lambda: apply(before, previous), lambda: apply(after, updates))
+        if before != after:
+            self.owner.record_edit('Apply TestFlag to Group', lambda: apply(before), lambda: apply(after))
 
     def group_flags(self):
         return {**self.owner.test_flags, **self.applied_test_flags()}
 
-    def flags_changed(self, *, chart_keys=()):
+    def flags_changed(self, *, changed_keys=()):
         self._cache = None
         if self.dialog is not None:
             flags = self.group_flags()
-            if chart_keys and self.dialog.isVisible() and self.controls.pending:
+            if changed_keys and self.dialog.isVisible() and self.controls.pending:
                 self.controls.set_test_flag_assignments({
-                    i: flags.get(s.key, 0) for i, s in enumerate(self._detail_spectra) if s.key in chart_keys
+                    i: flags.get(s.key, 0) for i, s in enumerate(self._detail_spectra) if s.key in changed_keys
                 })
             elif not self.dialog.isVisible() or self.controls.order_model.undo.isClean():
                 self.controls.restore(self.controls.state, pd.DataFrame({'TestFlag': [

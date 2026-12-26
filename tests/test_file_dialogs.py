@@ -3,37 +3,40 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from PyQt6.QtCore import QTimer, Qt
-from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit
+from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
-
-APP = QApplication.instance() or QApplication([])
+from metrology_app.file_dialogs import choose_save_file
 
 
 class SaveFileDialogTests(unittest.TestCase):
-    def test_typing_a_folder_name_saves_a_sibling_file(self):
-        from metrology_app.file_dialogs import choose_save_file
+    def setUp(self):
+        guard = patch.object(QFileDialog, "exec", side_effect=AssertionError("Use native save picker"))
+        guard.start()
+        self.addCleanup(guard.stop)
 
-        cases = (("Wafer Results", ".mwkb"), ("Wafer Results.v2", ".xlsx"))
-        for name, suffix in cases:
-            with self.subTest(name=name, suffix=suffix), tempfile.TemporaryDirectory() as folder:
-                directory = Path(folder)
-                (directory / name).mkdir()
+    def test_native_save_preserves_sibling_filename_and_suffix(self):
+        for name, suffix in (("Wafer Results", ".mwkb"), ("Wafer Results.v2", ".xlsx")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                stem = Path(folder) / name
+                stem.mkdir()
+                target = str(stem) + suffix
+                pattern = f"Report (*{suffix})"
+                with patch.object(QFileDialog, "getSaveFileName", return_value=(str(stem), pattern)) as save:
+                    path = choose_save_file(None, "Save Report", target, pattern, suffix=suffix)
+                save.assert_called_once_with(None, "Save Report", target, pattern)
+                self.assertEqual(path, target)
 
-                def enter_name():
-                    dialog = APP.activeModalWidget()
-                    field = dialog.findChild(QLineEdit, "fileNameEdit")
-                    field.setFocus()
-                    field.selectAll()
-                    QTest.keyClicks(field, name)
-                    buttons = dialog.findChild(QDialogButtonBox)
-                    buttons.button(QDialogButtonBox.StandardButton.Save).click()
-                    if dialog.isVisible():
-                        dialog.reject()
+    def test_added_extension_requires_overwrite_confirmation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "report.xlsx"
+            target.touch()
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target.with_suffix("")), "")), \
+                    patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm:
+                self.assertEqual(choose_save_file(None, "Save", target, "*.xlsx", suffix="xlsx"), "")
+                confirm.assert_called_once()
 
-                QTimer.singleShot(0, enter_name)
-                path = choose_save_file(None, "Save Report", str(directory / f"report{suffix}"),
-                                        f"Report (*{suffix})", suffix=suffix)
-                self.assertEqual(Path(path), directory / f"{name}{suffix}")
+    def test_cancel_native_save(self):
+        with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")):
+            self.assertEqual(choose_save_file(None, "Save", "file.xlsx", "*.xlsx", suffix="xlsx"), "")

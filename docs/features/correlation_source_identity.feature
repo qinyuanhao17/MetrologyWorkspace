@@ -2,6 +2,18 @@ Feature: Recognize editable Reference and Raw identities without replacing data
   Wafer grouping controls choose which measurements to plot.
   They do not rewrite either editable source table.
 
+  # Automation: CorrelationSourceIdentityTests.test_linked_ref_preserves_supplied_columns_and_asks_only_for_missing_fields
+  # Automation: CorrelationSourceIdentityTests.test_linked_ref_value_only_choice_survives_reopen
+  # Automation: CorrelationSourceIdentityTests.test_linked_ref_skips_prompt_for_complete_or_unequal_sources
+  Scenario: Choose missing identity columns when copying Ref from WKB
+    Given the Workbook Ref and Raw tables have the same number of rows
+    When the engineer enables Copy Ref from WKB
+    Then the viewer offers only missing Wafer ID, Lot ID, PAD Name and Die Seq columns available in Raw
+    And accepting inserts those columns before the original Ref columns by row position without replacing existing Ref fields
+    And declining keeps the original Ref columns and values for display and analysis
+    And refreshing or reopening preserves the choice without asking again
+    And no prompt appears when there is nothing to add or the row counts differ
+
   # Automation: WorkbookCopyDataTests.test_parent_cut_keeps_linked_correlation_until_raw_is_replaced
   # Automation: LinkedCorrelationValueTests.test_parent_cut_preserves_selection_then_large_replacement_resumes_link
   Scenario: Retain linked Correlation while Workbook Raw Data is temporarily empty

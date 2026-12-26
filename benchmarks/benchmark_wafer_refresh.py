@@ -66,6 +66,7 @@ def main():
     from PyQt6.QtWidgets import QApplication, QMessageBox, QGraphicsScene
     from benchmarks.benchmark_memory_storage import fixture, settle
     from benchmarks.benchmark_correlation_restore import memory_info
+    from metrology_app.linked_refresh import with_workbook_bias
     from metrology_app import wafer_graphics as graphics, plot_page as maps_module
     from metrology_app import matching_window as matching_module, correlation_page, sequence_page
     from metrology_app.matching import ParameterMapping
@@ -371,7 +372,9 @@ def main():
                                                     ('rapid_vzy',lambda:(paste(),undo(),redo()),changed)):
                         sample = measure(name,action,[parent,cor,wafer],map_count,cycle)
                         pd.testing.assert_frame_equal(parent.raw_model.document_frame(),expected)
-                        pd.testing.assert_frame_equal(cor.raw_model.document_frame(),expected)
+                        linked = with_workbook_bias(parent.current_workbook(), expected)
+                        assert len(linked.columns) == len(expected.columns) + 2 * args.mapped_parameters
+                        pd.testing.assert_frame_equal(cor.raw_model.document_frame(), linked)
                         sample['map_data_sha256'] = validate_map(mp,map_count)
                         sample['grid_stats'] = dict(getattr(mp.map_grid, 'render_stats', {}))
                         assert len(cp.all_fits) == args.parameters*(args.parameters-1)//2

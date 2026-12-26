@@ -185,7 +185,7 @@ class LiteralTableVersion:
 
 @dataclass(frozen=True, slots=True)
 class PackedTableVersion:
-    """A dense replacement retained for Undo, including its frozen metadata."""
+    """A rectangular replacement retained for Undo, including its frozen metadata."""
     headers: tuple[str, ...]
     columns: tuple[bytes | tuple[str, ...], ...]
     _attributes: object = field(repr=False)

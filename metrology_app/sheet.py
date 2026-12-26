@@ -24,7 +24,7 @@ from .settings import get_settings
 from .metadata_locks import ColumnLockDelegate, is_metadata_column
 from .table_clipboard import ClipboardRangeOutline, copy_selection, selection_bounds
 from .table_selection import RangeSelectionHeader, RangeSelectionTableView
-from .sheet_batch import ColumnChanges, PackedColumnDelta, prepare_column_paste
+from .sheet_batch import ColumnChanges, PackedCells, PackedColumnDelta, prepare_column_paste
 from .table_version import LiteralTableVersion, LiteralFrameSource, PackedTableVersion
 from .version_cells import TrackedCells, VersionCells
 
@@ -169,14 +169,13 @@ class PasteReport:
 
 
 class CellEdit(QUndoCommand):
-    def __init__(self, model, changes, *, document_rows=None, before=None):
+    def __init__(self, model, changes, *, document_rows=None, before=None, full_paste=False):
         super().__init__("Edit cells")
+        self.full_paste = full_paste
         self.model = model
         self._before_cells = ({cell: model.cells.get(cell, "") for cell in changes}
                               if before is None else before)
         self._after_cells = changes
-        self.before = MappingProxyType(self._before_cells)
-        self.after = MappingProxyType(changes)
         self.before_mode = self._value_mode(self.before)
         self.after_mode = self._value_mode(self.after)
         self.before_rows = model._document_rows
@@ -189,6 +188,27 @@ class CellEdit(QUndoCommand):
                                  max((r for (r, _), value in self.before.items() if value), default=0))
 
     @staticmethod
+    def _values(cells):
+        return cells.unpack() if isinstance(cells, PackedCells) else cells
+
+    @property
+    def before(self):
+        return MappingProxyType(self._values(self._before_cells))
+
+    @property
+    def after(self):
+        return MappingProxyType(self._values(self._after_cells))
+
+    def _compact(self, successor):
+        if isinstance(self._before_cells, PackedCells):
+            return
+        # CellEdit captures the original and replacement in the same order.
+        before = PackedCells.pack(self._before_cells)
+        if isinstance(before, PackedCells):
+            self._before_cells = before
+            self._after_cells = PackedCells.pack(self._after_cells, before.positions)
+
+    @staticmethod
     def _value_mode(changes):
         # Immutable command values: C-level update/clear are exact only for
         # uniformly populated/blank edits. Mixed edits keep the ordinary loop.
@@ -197,16 +217,16 @@ class CellEdit(QUndoCommand):
     def redo(self):
         self.model._document_rows = self.after_rows
         if type(self.model).apply is SheetModel.apply:
-            self.model._apply_changes(self._after_cells, bounds=self.bounds, document_rows=self.after_rows,
-                                      value_mode=self.after_mode)
+            self.model._apply_changes(self._values(self._after_cells), bounds=self.bounds, document_rows=self.after_rows,
+                                      value_mode=self.after_mode, full_paste=self.full_paste)
         else:
             self.model.apply(self.after)
 
     def undo(self):
         self.model._document_rows = self.before_rows
         if type(self.model).apply is SheetModel.apply:
-            self.model._apply_changes(self._before_cells, bounds=self.bounds, document_rows=self.before_extent,
-                                      value_mode=self.before_mode)
+            self.model._apply_changes(self._values(self._before_cells), bounds=self.bounds, document_rows=self.before_extent,
+                                      value_mode=self.before_mode, full_paste=self.full_paste)
         else:
             self.model.apply(self.before)
 
@@ -294,23 +314,10 @@ class TableReplace(QUndoCommand):
         version = model.literal_version if type(model) is SheetModel else None
         self.before = ((self._version_cells(version), model.height, model.width)
                        if version is not None else model.snapshot())
-        self.after = self._matrix_state(matrix)
+        self.after = model._replacement_state(matrix)
 
     def _version_cells(self, version):
         return VersionCells(version, changed=self.model._direct_cells_changed)
-
-    def _matrix_state(self, matrix):
-        if (type(self.model) is SheetModel and isinstance(matrix, (list, tuple)) and matrix
-                and all(isinstance(row, (list, tuple)) and len(row) == len(matrix[0]) for row in matrix)):
-            try:
-                version = LiteralTableVersion(tuple(matrix[0]), tuple(zip(*matrix[1:])))
-            except (TypeError, ValueError):
-                pass
-            else:
-                if version.dense:
-                    return (self._version_cells(version), max(100, len(matrix) + 20),
-                            max(26, len(version.headers) + 3))
-        return self.model.state_from_matrix(matrix)
 
     def has_changes(self):
         old, new = self.before[0], self.after[0]
@@ -324,6 +331,8 @@ class TableReplace(QUndoCommand):
         cells, height, width = state
         if isinstance(cells, VersionCells) and len(cells) >= 8192:
             return PackedTableVersion.pack(cells.version), height, width
+        if type(cells) is dict and len(cells) >= 2048:
+            return PackedCells.pack(cells), height, width
         return state
 
     def _compact(self, successor):
@@ -339,6 +348,8 @@ class TableReplace(QUndoCommand):
         if isinstance(cells, (VersionCells, PackedTableVersion)):
             version = cells.unpack() if isinstance(cells, PackedTableVersion) else cells.version
             self.model._restore_owned(self._version_cells(version), height, width, version.row_count)
+        elif isinstance(cells, PackedCells):
+            self.model.restore((cells.unpack(), height, width))
         else:
             self.model.restore(state)
 
@@ -366,6 +377,7 @@ class SheetModel(QAbstractTableModel):
         self._selection_extent = None
         self._selection_bounds = None
         self._frame_change = None
+        self.full_table_paste = False
         self._prepared_load = False
         self.paste_report = None
         self.clipboard_locks = frozenset()
@@ -505,10 +517,10 @@ class SheetModel(QAbstractTableModel):
                 or right < len(version.headers) - 1):
             return False
         before = version.to_cells()
-        self.undo.push(CellEdit(self, dict.fromkeys(before, ""), before=before))
+        self._push_batch(CellEdit(self, dict.fromkeys(before, ""), before=before))
         return True
 
-    def edit(self, changes, *, document_rows=None):
+    def edit(self, changes, *, document_rows=None, full_paste=False):
         """Apply one undoable edit and return read-only original values.
 
         Paste feedback reuses the Undo capture; callers cannot modify it.
@@ -526,9 +538,9 @@ class SheetModel(QAbstractTableModel):
                 before[key], edited[key] = original, value
         changes = edited
         if changes:
-            command = CellEdit(self, changes, document_rows=document_rows, before=before)
-            before = MappingProxyType(command.before)
-            self.undo.push(command)
+            command = CellEdit(self, changes, document_rows=document_rows, before=before, full_paste=full_paste)
+            before = command.before
+            self._push_batch(command)
             return before
         return MappingProxyType({})
 
@@ -541,24 +553,34 @@ class SheetModel(QAbstractTableModel):
                        if self.cells.get((0, key[1]), "") not in self.clipboard_locks}
         rows = self._document_rows
         headers = {column: self.cells.get((0, column), "") for column in {c for _, c in changes}}
-        before = self.edit(changes)
         if bounds is None and changes:
             bounds = (min(r for r, _ in changes), min(c for _, c in changes),
                       max(r for r, _ in changes), max(c for _, c in changes))
+        # Unchanged cells disappear from the undo delta, so record coverage now.
+        full_paste = (bounds is not None and bounds[:2] == (0, 0) and bounds[2] > 0
+                      and bounds[2] >= rows and bounds[3] + 1 >= self._cell_extent()[1]
+                      and not self.clipboard_locks)
+        before = self.edit(changes, full_paste=full_paste)
         self._report_paste(before, rows, headers, bounds)
 
     def _push_batch(self, command):
+        if isinstance(command, CellEdit) and len(command._after_cells) < 2048:
+            self.undo.push(command)
+            return
         # Keep the latest batch ready for immediate use. Compact the previous
         # one of the same kind even if individual edits intervened.
         for index in range(self.undo.index() - 1, -1, -1):
             previous = self.undo.command(index)
             if type(previous) is type(command):
+                if (isinstance(previous, CellEdit) and isinstance(previous._after_cells, dict)
+                        and len(previous._after_cells) < 2048):
+                    continue
                 previous._compact(command)
                 break
         self.undo.push(command)
 
     def _paste_value_matrix(self, matrix, row, column):
-        if type(self) is not SheetModel or self.clipboard_locks:
+        if type(self) is not SheetModel:
             return False
         document = self._frames.get('document')
         if document is None and isinstance(self.cells, VersionCells) and self.cells.version is not None:
@@ -567,7 +589,7 @@ class SheetModel(QAbstractTableModel):
         if (document is None or len(document) != self._document_rows
                 or self._extent != (self._document_rows + 1, len(document.columns))):
             return False
-        prepared = prepare_column_paste(document, matrix, row, column)
+        prepared = prepare_column_paste(document, matrix, row, column, locked=self.clipboard_locks)
         if prepared is None:
             return False
         parts, data_rows = prepared
@@ -582,16 +604,17 @@ class SheetModel(QAbstractTableModel):
                 headers = {p.column: str(document.columns[p.column]) for p in parts}
                 self._report_paste(command.before, self._document_rows, headers, bounds)
                 return True
-            changes = ColumnChanges(parts, 'pairs', data_rows)
-            columns = tuple((p.column, str(document.columns[p.column]), len(p.rows)) for p in parts)
-        else:
-            changes, columns = MappingProxyType({}), ()
-        self.paste_report = PasteReport(changes, columns, bounds=bounds)
-        self.paste_report_changed.emit()
+        self._report_columns(document.columns, parts, data_rows, bounds)
         return True
 
+    def _report_columns(self, headers, parts, data_rows, bounds):
+        changes = ColumnChanges(parts, 'pairs', data_rows) if parts else MappingProxyType({})
+        columns = tuple((p.column, str(headers[p.column]), len(p.rows)) for p in parts)
+        self.paste_report = PasteReport(changes, columns, bounds=bounds)
+        self.paste_report_changed.emit()
+
     def _column_version(self):
-        """Adopt only tracked, normalized dense source cells, without changing data."""
+        """Adopt tracked source cells with a proven extent, without changing data."""
         if isinstance(self.cells, VersionCells):
             return self.cells.version
         document = self._frames.get('document')
@@ -599,13 +622,14 @@ class SheetModel(QAbstractTableModel):
             return None
         try:
             version = LiteralTableVersion.from_frame(document)
-        except (TypeError, ValueError):
+            owned = VersionCells(version, changed=self._direct_cells_changed)
+        except (TypeError, ValueError, RecursionError):
             return None
-        if (not version.dense or self._document_rows != version.row_count
+        if (self._document_rows != version.row_count
                 or self._extent != (version.row_count + 1, len(version.headers))
-                or len(self.cells) != (version.row_count + 1) * len(version.headers)):
+                or len(self.cells) != len(owned)):
             return None
-        self.cells = VersionCells(version, changed=self._direct_cells_changed)
+        self.cells = owned
         return version
 
     def _direct_cells_changed(self):
@@ -621,12 +645,30 @@ class SheetModel(QAbstractTableModel):
             self.paste_report = None
             self.paste_report_changed.emit()
 
-    def _replacement_paste_before(self, state):
+    def _replacement_state(self, matrix):
+        if (type(self) is SheetModel and isinstance(matrix, (list, tuple)) and matrix
+                and all(isinstance(row, (list, tuple)) and len(row) == len(matrix[0]) for row in matrix)):
+            try:
+                version = LiteralTableVersion(tuple(matrix[0]), tuple(zip(*matrix[1:])))
+            except (TypeError, ValueError):
+                pass
+            else:
+                if VersionCells.supports(version):
+                    return (VersionCells(version, changed=self._direct_cells_changed), max(100, len(matrix) + 20),
+                            max(26, len(version.headers) + 3))
+        return self.state_from_matrix(matrix)
+
+    def _replacement_paste_before(self, state, matrix):
         cells, _, _ = state
         old = self.literal_version
         new = cells.version if isinstance(cells, VersionCells) else None
         if (old is not None and new is not None and old.row_count == new.row_count
                 and len(old.headers) == len(new.headers)):
+            if old.headers == new.headers and len(cells) >= 8192:
+                prepared = prepare_column_paste(self._document_view(), matrix, 0, 0)
+                if prepared is not None:
+                    parts, data_rows = prepared
+                    return ColumnChanges(parts, 'before', data_rows), old.row_count, old.headers
             before = {(0, column): name for column, (name, replacement) in
                       enumerate(zip(old.headers, new.headers)) if name != replacement}
             for column, (previous, replacement) in enumerate(zip(old.columns, new.columns)):
@@ -640,6 +682,16 @@ class SheetModel(QAbstractTableModel):
                           if value and key not in cells)
         headers = {column: self.cells.get((0, column), "") for _, column in before}
         return before, self._document_rows, headers
+
+    def _report_replacement(self, original, state, matrix):
+        before, rows, headers = original
+        bounds = self._matrix_bounds(matrix)
+        if (isinstance(before, ColumnChanges) and self.literal_version is not None
+                and self.literal_version is state[0].version):
+            self._report_columns(headers, before.parts, before.data_row_count, bounds)
+        else:
+            # Structural changes and reentrant observers require the final cell values.
+            self._report_paste(before, rows, headers, bounds)
 
     def _report_paste(self, before, rows, headers, bounds=None):
         changes = {key: (value, self.cells.get(key, "")) for key, value in before.items()
@@ -664,15 +716,16 @@ class SheetModel(QAbstractTableModel):
         self._apply_changes(changes)
 
     def _apply_changes(self, changes, *, bounds=None, document_rows=None, value_mode=None,
-                       prepared_frames=None, table_version=None):
-        previous = self._frame_change
+                       prepared_frames=None, table_version=None, full_paste=False):
+        previous = self._frame_change, self.full_table_paste
+        self.full_table_paste = full_paste
         self._frame_change = changes
         try:
             self._apply_cells(changes, bounds=bounds, document_rows=document_rows,
                               value_mode=value_mode, prepared_frames=prepared_frames,
                               table_version=table_version)
         finally:
-            self._frame_change = previous
+            self._frame_change, self.full_table_paste = previous
 
     @property
     def changed_cells(self):
@@ -952,9 +1005,11 @@ class SheetModel(QAbstractTableModel):
                 cells = dict(zip(product(range(len(matrix)), range(columns)), chain.from_iterable(matrix)))
         if cells is not None:
             state = cells, max(100, len(matrix) + 20), max(26, columns + 3)
+        elif report_paste:
+            state = self._replacement_state(matrix)
         else:
             state = self.state_from_matrix(matrix)
-        before = self._replacement_paste_before(state) if report_paste else None
+        before = self._replacement_paste_before(state, matrix) if report_paste else None
         if type(self).restore is SheetModel.restore:
             # The loader alone owns this new dictionary and knows its final
             # row marker. Undo snapshots/public restore must remain detached;
@@ -987,18 +1042,18 @@ class SheetModel(QAbstractTableModel):
         finally:
             self._prepared_load = False
         if before is not None:
-            self._report_paste(*before, self._matrix_bounds(matrix))
+            self._report_replacement(before, state, matrix)
 
     def replace_matrix(self, matrix, *, report_paste=False):
         """Replace the table as one user-visible, undoable operation."""
         if report_paste:
             matrix = self._merge_clipboard_matrix(matrix)
         command = TableReplace(self, matrix)
-        before = self._replacement_paste_before(command.after) if report_paste else None
+        before = self._replacement_paste_before(command.after, matrix) if report_paste else None
         if command.has_changes():
             self._push_batch(command)
         if before is not None:
-            self._report_paste(*before, self._matrix_bounds(matrix))
+            self._report_replacement(before, command.after, matrix)
 
     @staticmethod
     def _matrix_bounds(matrix):
@@ -1207,7 +1262,7 @@ class SheetModel(QAbstractTableModel):
     def _literal_source(self, frame=None):
         """Prove a request shares this current version's readonly document region."""
         version = self.literal_version
-        if version is None or not version.dense:
+        if version is None:
             return None
         try:
             source = LiteralFrameSource(version, self._document_view())
@@ -1752,7 +1807,7 @@ def _readonly_frame(frame):
 
 def prepare_sheet_version(frame, version, *, source=None):
     """Reuse a proved immutable source, while keeping mutable GUI frames owned."""
-    if not isinstance(version, LiteralTableVersion) or not version.dense:
+    if not isinstance(version, LiteralTableVersion) or not VersionCells.supports(version):
         return None
     proved = isinstance(source, LiteralFrameSource) and source.matches(frame, version)
     if not proved and not version.matches_frame(frame):

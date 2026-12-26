@@ -239,6 +239,188 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertIs(page.ref.view.model(), page.ref.model)
         self.assertEqual(page.ref.source_rows, [2, 3, 4, 5])
 
+    def test_import_previous_nine_column_csv_and_report_malformed_row(self):
+        from metrology_app.reference_alignment import plan_wafer_import
+
+        a, b = ("01", "", ""), ("02", "", "")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.csv"
+            text = ("Ref Wafer ID,Ref Lot ID,Ref PAD / Slot,Raw Wafer ID,Raw Lot ID,Raw PAD / Slot,"
+                    "Link,Ref Filter,Raw Filter\n01,,,02,,,0,-1,0\n02,,,01,,,1,0,0\n")
+            path.write_text(text, encoding="utf-8-sig")
+            plan = plan_wafer_import(path, [a, b], [a, b])
+            self.assertEqual((plan.links, plan.ref_hidden, plan.raw_hidden), ({b: a}, {a}, set()))
+            path.write_text(text + '"03,,', encoding="utf-8-sig")
+            with self.assertRaisesRegex(ValueError, "Row 4"):
+                plan_wafer_import(path, [a, b], [a, b])
+
+    def test_partial_csv_keeps_missing_partners_and_skips_dependent_rows(self):
+        from metrology_app.reference_alignment import export_wafer_links, plan_wafer_import
+
+        a, b, c, d, x, y, z, w = [(name, "", "") for name in "ABCD1234"]
+        current = {a: x, b: y, c: z}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "partial.csv"
+            # Missing x protects A, then y protects B, including its filter.
+            export_wafer_links(path, [a, b, c, d], [y, z, w], {a: y, b: z, d: w}, ref_hidden={b})
+            plan = plan_wafer_import(path, [a, b, c, d], [x, y, z, w], current=current, raw_hidden={y})
+            self.assertEqual(plan.links, {**current, d: w})
+            self.assertEqual((plan.ref_hidden, plan.raw_hidden), (set(), {y}))
+            self.assertEqual(plan.protected_rows, (2, 3, 4))
+            export_wafer_links(path, [a], [y], {a: y})
+            with self.assertRaisesRegex(ValueError, "partner"):
+                plan_wafer_import(path, [a, b, c, d], [x, y, z, w], current=current)
+            # A complete swap of two known pairs is allowed.
+            export_wafer_links(path, [a, b], [x, y], {a: y, b: x})
+            plan = plan_wafer_import(path, [a, b, c, d], [x, y, z, w], current=current)
+            self.assertEqual(plan.links, {a: y, b: x, c: z})
+
+    def test_mixed_id_headers_report_the_selected_column_and_do_not_merge_sources(self):
+        frame = pd.DataFrame({"WaferID": ["A", "", ""], "Wafer_ID": ["", "B", ""]})
+        columns = infer_alignment_columns(frame, "NOVA")
+        with self.assertRaisesRegex(ValueError, "Wafer_ID.*WaferID"):
+            wafer_groups(frame, columns)
+        with self.assertRaisesRegex(ValueError, "WaferID.*Wafer_ID"):
+            wafer_groups(frame, replace(columns, wafer="WaferID"))
+
+    def test_invalid_export_keeps_previous_csv(self):
+        from metrology_app.reference_alignment import export_wafer_links
+
+        a, b, x, y = [(name, "", "") for name in "AB12"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alignment.csv"
+            path.write_bytes(b"previous")
+            for links in ({a: x, b: x}, {a: y}, {y: x}):
+                with self.subTest(links=links), self.assertRaises(ValueError):
+                    export_wafer_links(path, [a, b], [x], links)
+                self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_alignment_csv_restores_filters_and_unlinks_hidden_wafers(self):
+        import csv
+        from unittest.mock import patch
+        from metrology_app import reference_alignment_ui as ui
+
+        page = ui.ReferenceAlignmentPage(ui.CoordinateTrendPage())
+        self.addCleanup(page.close)
+        for sheet in (page.ref, page.raw):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": ["01", "02", "03"], "Lot ID": ["L"] * 3}))
+        page.link_aligned()
+        page.ref_wafers.setCurrentRow(0)
+        page.unlink_selected()
+        self.filter_wafers(page.ref_wafers, "02")
+        self.filter_wafers(page.raw_wafers, "01")
+        expected = page.links.copy()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alignment.csv"
+            with patch.object(ui, "choose_save_file", return_value=str(path)):
+                page.export_csv()
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                header, *rows = csv.reader(stream)
+            self.assertEqual(header, ["Ref Filter", "Ref Wafer ID", "Ref Lot ID", "Ref PAD / Slot",
+                                      "Raw Filter", "Raw Wafer ID", "Raw Lot ID", "Raw PAD / Slot", "Link"])
+            self.assertEqual([(r[1], r[5], r[8], r[0], r[4]) for r in rows], [
+                ("01", "01", "0", "-1", "0"), ("02", "02", "0", "0", "-1"),
+                ("03", "03", "0", "-1", "-1")])
+            self.assertEqual(page.links, expected)
+            for widget in (page.ref_wafers, page.raw_wafers):
+                self.filter_wafers(widget)
+            page.link_aligned()
+            with patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                    patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.No) as confirm:
+                page.import_links()
+                self.assertIn("remove 3", confirm.call_args.args[2])
+                self.assertEqual(len(page.links), 3)
+                self.assertEqual(len(page.ref_wafers.visible_keys()), 3)
+                confirm.return_value = ui.QMessageBox.StandardButton.Yes
+                page.import_links()
+            self.assertEqual(page.links, {})
+            self.assertEqual(page.ref_wafers.visible_keys(), [("02", "L", "")])
+            self.assertEqual(page.raw_wafers.visible_keys(), [("01", "L", "")])
+            for widget in (page.ref_wafers, page.raw_wafers):
+                self.filter_wafers(widget)
+            self.assertEqual(page.links, {})
+
+    def test_csv_one_sided_wafers_and_invalid_flags(self):
+        import csv
+        from metrology_app.reference_alignment import export_wafer_links, plan_wafer_import
+        a, b, c = (("001", "L", "A"), ("001", "L", "B"), ("002", "L", "A"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alignment.csv"
+            export_wafer_links(path, [a, b], [c], {}, ref_hidden={a}, raw_hidden={c})
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                header, *rows = csv.reader(stream)
+            self.assertEqual([[r[8], r[0], r[4]] for r in rows], [["0", "-1", ""], ["0", "0", ""], ["0", "", "-1"]])
+            plan = plan_wafer_import(path, [a, b], [c])
+            self.assertEqual((plan.links, plan.ref_hidden, plan.raw_hidden), ({}, {a}, {c}))
+            for flags in (["1", "0", ""], ["0", "0", "-1"], ["2", "0", ""], ["0", "1", ""], ["0", "", ""]):
+                with self.subTest(flags=flags):
+                    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+                        row = rows[0].copy()
+                        row[8], row[0], row[4] = flags
+                        csv.writer(stream).writerows([header, row])
+                    with self.assertRaisesRegex(ValueError, "Row 2"):
+                        plan_wafer_import(path, [a, b], [c])
+
+    def test_filter_only_import_changes_only_known_rows_and_supports_an_empty_side(self):
+        from unittest.mock import patch
+        from metrology_app import reference_alignment_ui as ui
+
+        page = ui.ReferenceAlignmentPage(ui.CoordinateTrendPage())
+        self.addCleanup(page.close)
+        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["A", "B", "C"]}))
+        a, b, c = page.ref_wafers.keys()
+        self.filter_wafers(page.ref_wafers, "A")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "partial.csv"
+            with patch.object(ui, "choose_save_file", return_value=str(path)):
+                page.export_csv()
+            self.assertEqual(len(path.read_text(encoding="utf-8-sig").splitlines()), 4)
+            ui.export_wafer_links(path, [a, b], [], {}, ref_hidden={a})
+            with patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                    patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.No) as ask:
+                page.import_links()
+                ask.assert_called_once()
+                self.assertEqual(page.ref_wafers.visible_keys(), [a])
+                ask.return_value = ui.QMessageBox.StandardButton.Yes
+                page.import_links()
+                self.assertEqual(page.ref_wafers.visible_keys(), [b])
+                self.assertFalse(page.links)
+
+    def test_invalid_link_filter_rows_warn_without_changing_alignment(self):
+        import csv
+        from unittest.mock import patch
+        from metrology_app import reference_alignment_ui as ui
+
+        page = ui.ReferenceAlignmentPage(ui.CoordinateTrendPage())
+        self.addCleanup(page.close)
+        for sheet in (page.ref, page.raw):
+            sheet.set_frame(pd.DataFrame({"Wafer ID": ["01", "02", "03", "04"]}))
+        page.link_aligned()
+        self.filter_wafers(page.ref_wafers, "01")
+        original = page.links.copy()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alignment.csv"
+            with patch.object(ui, "choose_save_file", return_value=str(path)):
+                page.export_csv()
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                header, *rows = csv.reader(stream)
+            with path.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                writer.writerow(["-1", *rows[0][1:8], "0"])
+                for row, flags in zip(rows[1:], [("-1", "0"), ("0", "-1"), ("-1", "-1")]):
+                    writer.writerow([flags[0], *row[1:4], flags[1], *row[5:8], "1"])
+            with patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                    patch.object(ui.QMessageBox, "warning") as warn, patch.object(ui.QMessageBox, "question") as ask:
+                page.import_links()
+                ask.assert_not_called()
+                warn.assert_called_once()
+                self.assertIn("3, 4, 5", warn.call_args.args[2])
+                self.assertIn("Link must be 0", warn.call_args.args[2])
+            self.assertEqual(page.links, original)
+            self.assertEqual(page.ref_wafers.visible_keys(), [("01", "", "")])
+            self.assertEqual(len(page.raw_wafers.visible_keys()), 4)
+
     def test_filter_sort_link_and_csv_round_trip_preserve_source_rows(self):
         from unittest.mock import patch
         from PyQt6.QtWidgets import QApplication, QFileDialog
@@ -252,16 +434,16 @@ class ReferenceAlignmentTests(unittest.TestCase):
         ref, raw = page.ref_wafers, page.raw_wafers
         refs, raws = ref.keys(), raw.keys()
         page.set_link(refs[2], raws[2])
-        page.link_filter.setCurrentText("Unlinked")
+        self.filter_wafers(ref, "01")
+        self.filter_wafers(raw, "p,1")
         ref.sort_by.setCurrentIndex(1)
         self.assertEqual(ref.visible_keys(), [refs[1], refs[0]])
         page.link_aligned()
         expected = {refs[1]: raws[0], refs[0]: raws[1], refs[2]: raws[2]}
         self.assertEqual(page.links, expected)
-        self.assertEqual(ref.visible_keys(), [])
+        self.assertEqual(ref.visible_keys(), [refs[1], refs[0]])
         self.assertEqual(page.ref.source_rows, [2, 3, 4])
         self.assertEqual(ref.keys(), refs)
-        page.link_filter.setCurrentText("Linked")
         self.filter_wafers(ref, "r10")
         self.filter_wafers(raw, "p,1")
         self.assertEqual(ref.visible_keys(), [refs[0]])
@@ -270,30 +452,110 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(page.links, expected)
         self.assertIn("hidden partner", page.status.text())
         with tempfile.TemporaryDirectory() as directory:
+            import csv
             path = Path(directory) / "links.csv"
             with patch.object(ui, "choose_save_file", return_value=str(path)):
                 page.export_csv()
-            page.clear_links()
-            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
-                page.import_csv()
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                header, *rows = csv.reader(stream)
+            self.assertEqual([(r[1], r[5], r[8], r[0], r[4]) for r in rows], [
+                ("R2", "D2", "0", "-1", "0"), ("R3", "D3", "0", "-1", "-1"),
+                ("R10", "D10", "1", "0", "0")])
+            self.assertEqual(page.links, expected)
+            self.filter_wafers(ref)
+            self.filter_wafers(raw)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                    patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.Yes) as confirm:
+                page.import_links()
+                confirm.assert_called_once()
+                expected = {refs[0]: raws[1]}
                 self.assertEqual(page.links, expected)
-                with path.open("a", encoding="utf8") as stream:
-                    stream.write("R2,01,,D3,,P2\\n")
-                page.import_csv()
-                self.assertIn("duplicate", page.status.text())
-                self.assertEqual(page.links, expected)
+                self.assertEqual(ref.visible_keys(), [refs[0]])
+                self.assertEqual(raw.visible_keys(), raws[:2])
+                self.assertEqual(page.ref.source_rows, [2, 3, 4])
+            # A smaller file changes only the covered wafer filters.
+            with path.open("w", encoding="utf-8-sig", newline="") as stream:
+                csv.writer(stream).writerows([header, [*rows[2][:4], "-1", *rows[2][5:8], "0"]])
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                    patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.Yes) as confirm:
+                page.import_links()
+                confirm.assert_called_once()
+                self.assertEqual(raw.visible_keys(), [raws[0]])
+                self.assertFalse(page.links)
+                with path.open("a", encoding="utf-8", newline="") as stream:
+                    csv.writer(stream).writerow(rows[2])
+                with patch.object(ui.QMessageBox, "warning") as warning:
+                    page.import_links()
+                    self.assertIn("duplicate", warning.call_args.args[2])
+                self.assertFalse(page.links)
+                self.assertEqual(raw.visible_keys(), [raws[0]])
 
-    def test_alignment_csv_validates_unpaired_and_unknown_wafers(self):
-        from metrology_app.reference_alignment import export_wafer_links, import_wafer_links
+    def test_partial_alignment_import_skips_whole_unknown_pairs_and_preserves_unrelated_links(self):
+        from unittest.mock import patch
+        from metrology_app import reference_alignment_ui as ui
+
+        page = ui.ReferenceAlignmentPage(ui.CoordinateTrendPage())
+        self.addCleanup(page.close)
+        page.ref.set_frame(pd.DataFrame({"Wafer ID": ["A", "B", "C"]}))
+        page.raw.set_frame(pd.DataFrame({"Wafer ID": ["1", "2", "3"]}))
+        a, b, c = page.ref_wafers.keys()
+        one, two, three = page.raw_wafers.keys()
+        page.set_link(b, two)
+        page.set_link(c, three)
+        other = ("unknown", "", "")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(ui.QFileDialog, "getOpenFileName", return_value=(folder + "/pairs.csv", "")), \
+                patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.No) as ask:
+            path = Path(folder) / "pairs.csv"
+            ui.export_wafer_links(path, [a, b], [one, other], {a: one, b: other})
+            page.import_links()
+            ask.assert_called_once()
+            self.assertIn("Ref", ask.call_args.args[2])
+            self.assertIn("Raw", ask.call_args.args[2])
+            self.assertEqual(page.links, {b: two, c: three})
+            ask.return_value = ui.QMessageBox.StandardButton.Yes
+            page.import_links()
+            self.assertEqual(page.links, {a: one, b: two, c: three})
+            self.assertIn("Skipped 1", page.status.text())
+            ui.export_wafer_links(path, [a], [other], {a: other})
+            with patch.object(ui.QMessageBox, "warning"):
+                page.import_links()
+            self.assertIn("No matching", page.status.text())
+            self.assertEqual(page.links, {a: one, b: two, c: three})
+            for extra in ([], [other]):
+                with self.subTest(extra=extra):
+                    page.clear_links()
+                    incoming = dict(zip([a, b, c] + extra, [one, two, other] + ([three] if extra else [])))
+                    ui.export_wafer_links(path, list(incoming), list(incoming.values()), incoming)
+                    ask.reset_mock()
+                    page.import_links()
+                    ask.assert_called_once()
+                    self.assertEqual(page.links, {a: one, b: two})
+
+    def test_alignment_xlsx_and_legacy_csv_validate_unpaired_and_unknown_wafers(self):
+        from metrology_app.reference_alignment import import_wafer_links, plan_wafer_import
 
         refs = [("001", "A", ""), ("001", "B", "")]
         raws = [("D", "", "01"), ("D", "", "02")]
         links = {refs[1]: raws[0]}
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "pairs.csv"
-            export_wafer_links(path, refs, raws, links)
-            self.assertEqual(len(path.read_text("utf-8-sig").splitlines()), 4)
-            self.assertEqual(import_wafer_links(path, refs, raws), links)
+            path = Path(directory) / "pairs.xlsx"
+            from openpyxl import Workbook
+            book = Workbook()
+            book.active.title = "All wafers"
+            book.active.append(["Ref Wafer ID", "Ref Lot ID", "Ref PAD / Slot",
+                                "Raw Wafer ID", "Raw Lot ID", "Raw PAD / Slot"])
+            book.active.append(refs[1] + raws[0])
+            book.active.append(refs[0] + ("", "", ""))
+            book.active.append(("", "", "") + raws[1])
+            book.save(path)
+            plan = plan_wafer_import(path, refs, raws, ref_hidden={refs[0]}, raw_hidden={raws[1]})
+            self.assertEqual((plan.links, plan.ref_hidden, plan.raw_hidden), (links, {refs[0]}, {raws[1]}))
+            path = Path(directory) / "legacy.csv"
+            path.write_text("Ref Wafer ID,Ref Lot ID,Ref PAD / Slot,Raw Wafer ID,Raw Lot ID,Raw PAD / Slot\n"
+                            "001,B,,D,,01\n001,A,,,,\n,,,D,,02\n", encoding="utf-8-sig")
+            plan = plan_wafer_import(path, refs, raws, ref_hidden={refs[0]}, raw_hidden={raws[1]})
+            self.assertEqual((plan.links, plan.ref_hidden, plan.raw_hidden), (links, {refs[0]}, {raws[1]}))
             with self.assertRaisesRegex(ValueError, "unknown"):
                 import_wafer_links(path, refs, raws[:1])
 

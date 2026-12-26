@@ -26,6 +26,13 @@ Feature: Share source participation between analysis windows
 
   Rule: A selection script carries the complete selection draft
 
+    # Automation: SelectionScriptTests.test_all_workbook_child_types_copy_the_complete_script_as_independent_selection
+    Scenario: Copy hidden rows into paired Correlation and Trend tables
+      Given both Ref and Raw are linked to the same Workbook records
+      When the engineer chooses Copy WKB Selection with excluded rows hidden
+      Then Ref and Raw show the same participating rows in source order
+      And copying again with hiding disabled reveals all rows without changing participation
+
     Scenario: Transfer a selection to another ordering of the same sources
       Given source records have checked and unchecked participation
       And the selection has filter rows with AND and OR conditions

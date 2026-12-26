@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .sme_spectra import SpectrumChannel
+from .sme_spectra import CHANNEL_FIELDS, SpectrumChannel
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,22 +19,26 @@ def _unique_wavelengths(x):
         raise ValueError("Repeated wavelengths are ambiguous; this channel was excluded.")
 
 
-def residual_series(channel: SpectrumChannel, baselines, metric: str) -> SpectralSeries:
+def residual_series(channel: SpectrumChannel, baselines, metric: str, *,
+                    fields=CHANNEL_FIELDS, family=False) -> SpectralSeries:
     """Measured minus BSL at exactly equal wavelengths; never interpolate or wrap phase."""
     values = channel.series(metric)
-    candidates = [c for c in baselines if c.key == channel.key and c.series(metric) is not None]
-    if not candidates and channel.key.aoi_deg is not None and channel.key.azi_deg is not None:
-        candidates = [c for c in baselines
-                      if (c.key.aoi_deg, c.key.azi_deg) == (channel.key.aoi_deg, channel.key.azi_deg)
-                      and c.series(metric) is not None]
-    if values is None or len(candidates) != 1:
-        raise ValueError("BSL needs one matching channel/metric (exact AOI/AZI); none or multiple found.")
-    baseline = candidates[0]
-    _unique_wavelengths(baseline.wavelength)
-    finite = np.isfinite(baseline.wavelength)
-    order = np.argsort(baseline.wavelength[finite])
-    bx = baseline.wavelength[finite][order]
-    by = baseline.series(metric)[finite][order]
+    key = channel.key.grouped(fields, family)
+    candidates = [c for c in baselines if c.key.grouped(fields, family) == key and c.series(metric) is not None]
+    if values is None or not candidates:
+        raise ValueError(f"No matching channel/metric in BSL for {key.legend_label}.")
+    if len(candidates) > 1:
+        if len({c.key for c in candidates}) != len(candidates):
+            raise ValueError(f"BSL contains multiple copies of the same channel for {key.legend_label}.")
+        baseline = average_series(SpectralSeries(c.wavelength, c.series(metric)) for c in candidates)
+        bx, by = baseline.wavelength, baseline.values
+    else:
+        baseline = candidates[0]
+        _unique_wavelengths(baseline.wavelength)
+        finite = np.isfinite(baseline.wavelength)
+        order = np.argsort(baseline.wavelength[finite])
+        bx = baseline.wavelength[finite][order]
+        by = baseline.series(metric)[finite][order]
     result = np.full(len(values), np.nan)
     if len(bx):
         index = np.searchsorted(bx, channel.wavelength)

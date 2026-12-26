@@ -21,7 +21,7 @@ from .file_dialogs import choose_folders, choose_save_file
 from .reference_alignment import (AlignmentColumns, infer_alignment_columns, wafer_groups, wafer_label,
     wafer_row_order, coordinate_row_order, coordinate_bias, load_alignment_output,
     scan_alignment_outputs, aligned_reference_data, linked_row_order,
-    export_wafer_links, import_wafer_links)
+    export_wafer_links, plan_wafer_import)
 
 
 class AlignmentSheet(QFrame):
@@ -242,9 +242,9 @@ class WaferOrderList(QListWidget):
             if key and key == selected:
                 self.setCurrentItem(item)
 
-    def filter_rows(self, linked, status, fixed, sheet):
+    def filter_rows(self, fixed, sheet):
         matches = self.matching_keys(sheet.wafer_filter) if sheet.wafer_filter else None
-        filtered = bool(matches is not None or status)
+        filtered = matches is not None
         text = self.filter_button.accessibleName()
         if matches is not None:
             text += " (active)"
@@ -253,9 +253,7 @@ class WaferOrderList(QListWidget):
         for row in range(self.count()):
             item = self.item(row)
             key = item.data(Qt.ItemDataRole.UserRole)
-            hide = filtered and (not key or (matches is not None and key not in matches)
-                                 or (status == 1 and key not in linked)
-                                 or (status == 2 and key in linked))
+            hide = filtered and (not key or key not in matches)
             item.setHidden(hide)
             if hide:
                 item.setSelected(False)
@@ -267,9 +265,12 @@ class WaferOrderList(QListWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop if locked
                              else QAbstractItemView.DragDropMode.InternalMove)
 
-    def visible_keys(self):
+    def display_keys(self, *, include_hidden=False):
         return [self.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.count())
-                if not self.item(i).isHidden()]
+                if include_hidden or not self.item(i).isHidden()]
+
+    def visible_keys(self):
+        return self.display_keys()
 
     def _moved(self, parent, start, end, destination, row):
         index = row - (end - start + 1) if row > start else row
@@ -363,12 +364,13 @@ class ReferenceAlignmentPage(QWidget):
         heading = QHBoxLayout()
         heading.addWidget(help_title_label('Wafer alignment','Drag whole Ref wafer groups; select one Ref and one Raw wafer to link them one-to-one.'))
         heading.addStretch()
-        self.link_filter = ScrollSafeComboBox()
-        self.link_filter.addItems(["All wafers", "Linked", "Unlinked"])
-        heading.addWidget(self.link_filter)
-        for label, callback in (("Import CSV", self.import_csv), ("Export CSV", self.export_csv)):
+        for label, callback in (("Import CSV", self.import_links), ("Export CSV", self.export_csv)):
             button = QPushButton(label)
             button.clicked.connect(callback)
+            if callback == self.import_links:
+                button.setToolTip("Import links and filters from CSV. Legacy CSV and XLSX files update links only.")
+            else:
+                button.setToolTip("Export all wafers. Filter -1 hides a wafer and requires Link 0.")
             heading.addWidget(button)
         link_layout.addLayout(heading)
         link_tools = QHBoxLayout()
@@ -400,7 +402,6 @@ class ReferenceAlignmentPage(QWidget):
             lists.setColumnStretch(column, 1)
             widget.sort_by.currentIndexChanged.connect(widget.display_order)
             widget.sort_by.currentIndexChanged.connect(self._filter_lists)
-        self.link_filter.currentIndexChanged.connect(self._filter_lists)
         link_layout.addLayout(lists)
         vertical.addWidget(link_panel)
         vertical.setSizes([420,300])
@@ -699,13 +700,12 @@ class ReferenceAlignmentPage(QWidget):
             dialog.deleteLater()
 
     def _filter_lists(self):
-        status = self.link_filter.currentIndex()
-        for widget, sheet, linked, fixed in (
-                (self.ref_wafers, self.ref, self.links, False),
-                (self.raw_wafers, self.raw, set(self.links.values()), self.raw_fixed.isChecked())):
-            widget.filter_rows(linked, status, fixed, sheet)
+        for widget, sheet, fixed in (
+                (self.ref_wafers, self.ref, False),
+                (self.raw_wafers, self.raw, self.raw_fixed.isChecked())):
+            widget.filter_rows(fixed, sheet)
             sorted_view = widget.sort_by.currentIndex() != 0
-            projected = sorted_view or status or sheet.wafer_filter
+            projected = sorted_view or sheet.wafer_filter
             try:
                 sheet.show_wafers(widget.visible_keys() if projected else None, sorted_view)
             except ValueError:
@@ -713,40 +713,75 @@ class ReferenceAlignmentPage(QWidget):
                 sheet.show_wafers(None, False)
         self.canvas.update()
 
-    def _csv_groups(self):
+    def _alignment_groups(self):
         groups = [wafer_groups(sheet.frame(), sheet.columns()) for sheet in (self.ref, self.raw)]
-        if not all(groups):
-            raise ValueError("Load both Ref and Raw wafers first.")
+        if not any(groups):
+            raise ValueError("Load Ref or Raw wafers first.")
         return groups
 
     def export_csv(self):
-        path = choose_save_file(self, "Export wafer alignment", "Wafer alignment.csv",
-                                "CSV (*.csv)", suffix="csv")
-        if path:
-            try:
-                export_wafer_links(path, *self._csv_groups(), self.links)
-                self._set_status(f"Exported {len(self.links)} pairs · {path}")
-            except (OSError, ValueError, csv.Error) as error:
-                self._set_status(str(error))
+        try:
+            ref_groups, raw_groups = self._alignment_groups()
+            refs = [key for key in self.ref_wafers.display_keys(include_hidden=True) if key in ref_groups]
+            raws = [key for key in self.raw_wafers.display_keys(include_hidden=True) if key in raw_groups]
+            ref_hidden = ref_groups.keys() - self.ref_wafers.visible_keys()
+            raw_hidden = raw_groups.keys() - self.raw_wafers.visible_keys()
+            path = choose_save_file(self, "Export wafer alignment", "Wafer alignment.csv",
+                                    "CSV (*.csv)", suffix="csv")
+            if path:
+                export_wafer_links(path, refs, raws, self.links, ref_hidden=ref_hidden, raw_hidden=raw_hidden)
+                self._set_status(f"Exported {len(refs)} Ref and {len(raws)} Raw wafers · {path}")
+        except (OSError, ValueError, csv.Error) as error:
+            self._set_status(str(error))
 
-    def import_csv(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import wafer alignment", "", "CSV (*.csv)")
+    def import_links(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import wafer alignment", "", "Wafer alignment (*.csv *.xlsx)")
         if not path:
             return
         try:
-            links = import_wafer_links(path, *self._csv_groups())
+            refs, raws = self._alignment_groups()
+            ref_hidden = refs.keys() - self.ref_wafers.visible_keys()
+            raw_hidden = raws.keys() - self.raw_wafers.visible_keys()
+            plan = plan_wafer_import(path, refs, raws, current=self.links,
+                                     ref_hidden=ref_hidden, raw_hidden=raw_hidden)
         except (OSError, ValueError, csv.Error) as error:
             self._set_status(str(error))
+            QMessageBox.warning(self, "Invalid Wafer Alignment", f"{error}\n\nNo changes have been applied.")
             return
-        if links != self.links:
-            if self.links and QMessageBox.question(
-                    self, "Import wafer alignment",
-                    f"Replace {len(self.links)} current pairs with {len(links)} pairs from CSV?",
-                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        removed = len(self.links.items() - plan.links.items())
+        added = len(plan.links.items() - self.links.items())
+        skipped = plan.skipped + len(plan.protected_rows)
+        partial = skipped or plan.ref_count != len(refs) or plan.raw_count != len(raws)
+        summary = (f"Ref     {plan.ref_count:,} in file / {len(refs):,} in alignment\n"
+                   f"Raw    {plan.raw_count:,} in file / {len(raws):,} in alignment\n"
+                   f"Skipped {plan.skipped:,} rows with unknown wafers.")
+        if plan.protected_rows:
+            numbers = ", ".join(map(str, plan.protected_rows))
+            summary += f"\nSkipped rows {numbers} to keep existing links with missing partners."
+        filters_changed = ref_hidden != plan.ref_hidden or raw_hidden != plan.raw_hidden
+        if partial or removed:
+            action = f"Add {added:,} links and remove {removed:,}." if added or removed else "No links will change."
+            message = (f"{summary}\n\n{action}\n"
+                       f"Filtered after import: {len(plan.ref_hidden):,} Ref and {len(plan.raw_hidden):,} Raw.\n"
+                       "Links outside the matched rows will be kept.\n\nApply this alignment?")
+            if QMessageBox.question(self, "Import wafer alignment", message,
+                                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                self._set_status("Import cancelled. No changes applied.")
                 return
-            self._dataset.links = links
+
+        for sheet, groups, before, after in ((self.ref, refs, ref_hidden, plan.ref_hidden),
+                                             (self.raw, raws, raw_hidden, plan.raw_hidden)):
+            if before != after:
+                sheet.wafer_filter = {"values": [wafer_label(k) for k in groups if k not in after]} if after else {}
+        if removed or added:
+            self._dataset.links = plan.links
             self._invalidate()
-        self._set_status(f"Imported {len(links)} pairs · {path}")
+        elif filters_changed:
+            self._filter_lists()
+            self._show_filtered_results()
+            self.alignment_changed.emit()
+        self._set_status(f"Added {added:,} · Removed {removed:,} · Skipped {skipped:,} rows · "
+                         f"{len(plan.links):,} pairs total", f"{summary}\n{path}")
 
     def _invalidate(self):
         self._filter_lists()
@@ -820,7 +855,7 @@ class ReferenceAlignmentPage(QWidget):
         if not pairs:
             self._set_status("No visible wafer pairs to link.")
             return
-        if self.link_filter.currentIndex() or self.ref.wafer_filter or self.raw.wafer_filter:
+        if self.ref.wafer_filter or self.raw.wafer_filter:
             visible_refs, visible_raws = set(refs), set(raws)
             remaining = {a: b for a, b in self.links.items() if a not in visible_refs or b not in visible_raws}
             if remaining.keys() & pairs.keys() or set(remaining.values()) & set(pairs.values()):

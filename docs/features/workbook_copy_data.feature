@@ -2,6 +2,17 @@ Feature: Choose analysis input without stale sources
   Engineers can remove or replace an analysis's input
   without changing the owning Workbook's original measurements.
 
+  # Automation: SheetBatchTransactionTests.test_sparse_and_locked_pastes_archive_every_step_without_losing_blanks
+  # Automation: SheetBatchTransactionTests.test_sparse_replacement_archives_old_versions_and_reports_cleared_cells
+  # Automation: SheetBatchTransactionTests.test_toolbar_load_preserves_locks_and_reports_actual_reentrant_edits
+  Scenario: Repeated measurement pastes keep blanks and exact history
+    Given Raw Data has protected wafer identifiers and measurement columns
+    When an engineer pastes successive tables with missing and newly populated measurements
+    Then protected identifiers keep their original values
+    And paste details show the exact original and final measurement text
+    And each grid edit can be undone and redone in order
+    And loading from the Paste toolbar starts a fresh edit history
+
   # Automation: WorkbookCopyDataTests.test_tem_map_with_copy_checked_follows_repeated_workbook_raw_edits
   # Automation: NamedAnalysisWindowTests.test_named_tem_map_copy_follows_workbook_raw_values
   # Automation: NamedAnalysisWindowTests.test_named_nova_and_kla_maps_follow_workbook_values_after_copy

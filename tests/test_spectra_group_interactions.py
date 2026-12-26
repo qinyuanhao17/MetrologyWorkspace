@@ -683,7 +683,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(options.labels()[sources[0].key]['mark'], 'POR')
         self.assertEqual(options.labels()[sources[1].key]['mark'], 'POR')
 
-    def test_group_details_keep_applied_flags_when_info_changes(self):
+    def test_group_details_follow_info_changes_and_undo(self):
         viewer, sources = self.viewer()
         options = viewer.group_options
         viewer.set_test_flags({sources[0].key: 1})
@@ -696,7 +696,7 @@ class SpectraGroupInteractionTests(unittest.TestCase):
         self.assertEqual(viewer.test_flags, {sources[0].key: 1, sources[1].key: -1})
         viewer.set_test_flags({sources[0].key: -1})
         self.assertEqual(viewer.test_flags[sources[0].key], -1)
-        self.assertEqual(model.data(model.index(0, 4)), '1')
+        self.assertEqual(model.data(model.index(0, 4)), '-1')
         viewer.undo_action.trigger()
         self.assertEqual(viewer.test_flags[sources[0].key], 1)
         self.assertEqual(model.data(model.index(0, 4)), '1')

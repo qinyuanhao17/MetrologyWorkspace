@@ -29,6 +29,17 @@ class MatchingValueRefreshTests(unittest.TestCase):
         window.run_analysis()
         return window
 
+    def test_uniform_workbook_points_reuse_one_style_on_value_refresh(self):
+        group = self.window.plot_groups['CD']
+        self.window._draw_parameter_group('CD', group, refresh='values')
+        for name in ('match', 'trend', 'bias', 'bias-percent'):
+            with self.subTest(plot=name):
+                points = group['plots'][name].listDataItems()[0]
+                styles = points.scatter._style(['symbol', 'size', 'pen', 'brush'])
+                self.assertEqual(list(map(len, styles)), [1] * 4)
+                np.testing.assert_array_equal(points.scatter.getData()[0], points.xData)
+                np.testing.assert_array_equal(points.scatter.getData()[1], points.yData)
+
     def compare(self, expected):
         for parameter, group in self.window.plot_groups.items():
             other = expected.plot_groups[parameter]

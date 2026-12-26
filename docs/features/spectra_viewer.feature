@@ -742,21 +742,32 @@ Feature: Review spectral measurements by wafer
       When the engineer opens a .spec with unsupported settings
       Then an error is reported before replacing the current spectra
 
-  Rule: Channel grouping controls display only
+  Rule: Channel grouping controls legends and baseline matching
+
+    # SpectraViewerTreeTests.test_residual_follows_channel_slider_without_reselecting_baseline
+    # SpectraAnalysisTests.test_grouped_baseline_averages_distinct_channels_at_each_exact_wavelength
+    Scenario: Change matching fields while viewing residuals
+      Given a baseline file with several channels at the same AOI and AZI
+      When the engineer groups by angles alone
+      Then each measured curve subtracts the mean of valid baseline values at each exact wavelength for those angles
+      And adding CH restricts the baseline to the same channel number across instruments
+      And adding Instrument also requires the same instrument without selecting a new baseline
 
     # SpectraViewerTreeTests.test_custom_channel_fields_merge_models_and_channel_ids_independently
     # SpectraViewerTreeTests.test_channel_only_legend_keeps_wafers_separate_for_average
-    Scenario: Choose channel fields independently
-      When the engineer disables CH and merges instrument models in the Channel menu
+    Scenario: Restore custom channel fields from older files
+      When the engineer reopens a file with CH disabled and instrument models merged
       Then UVSE 3 and UVSE 4 with the same AOI and AZI share one channel
       And ignoring the Color By value merges legend entries while preserving per-wafer averages
       And reopening the file restores the selected fields
 
     # SpectraViewerTreeTests.test_channel_slider_groups_display_but_preserves_physical_averages
     Scenario: Adjust the channel grouping beside the wavelength range
-      When the engineer moves the Channel slider from All through Instrument, CH, AOI and AZI
-      Then each level adds the next channel identifier to the legend and channel menu
-      And the original channel measurements remain separate for calculations
+      When the engineer moves the slider beside the Channel Level label from left to right
+      Then the left position groups channels by the AOI and AZI pair
+      And the middle position also separates channel numbers within each angle pair
+      And the right position also separates instruments identified in the source data
+      And wafer averages and three-sigma calculations still use separate physical channels
       And the saved workspace restores the grouping level
 
   Rule: Spectra Info follows the current source values
@@ -773,15 +784,22 @@ Feature: Review spectral measurements by wafer
     Scenario: Copy applied Group flags from the workbook
       When the engineer copies WKB Groups
       Then matched spectra have applied Group flags including zero
-      And Spectra Info can restore those values after an edit
+      And Undo restores those values after a local edit
 
-    Scenario: Synchronize Test Flags with the viewer's own applied Groups
-      Given the engineer applied Test Flags in Spectra Viewer Group settings
-      And later edited the report and started a new Group draft
+    # Automation: SpectraInfoWorkflowTests.test_sync_only_applied_viewer_group_flags_with_undo_redo
+    # Automation: SpectraGroupInteractionTests.test_chart_flags_apply_to_viewer_group_and_undo_together
+    Scenario: Apply Test Flag edits to the current viewer's Groups
+      When the engineer sets a flag from the tree, Data menu, report, plot or Die Map
+      Then the report and the viewer's applied Group flags change together, including resets to zero
+      And one Undo or Redo updates both without changing the parent Workbook or unrelated Group drafts
+
+    # Automation: SpectraInfoWorkflowTests.test_legacy_unapplied_flags_can_still_be_reconciled
+    Scenario: Reconcile existing differences in an older report
+      Given saved report flags differ from the viewer's applied Group flags
       Then a yellow warning counts visible Test Flags that differ from applied Group flags
       When the engineer clicks Copy TestFlag from Group in Spectra Info
       Then matching spectra use the last locally applied flags, including zero
-      When the engineer clicks Apply TestFlag to Group after editing the report
+      When the engineer instead clicks Apply TestFlag to Group
       Then the displayed spectra update the applied flags and the warning clears
       And the pending draft and parent workbook are unchanged
       And Undo and Redo reverse and repeat either transfer
@@ -848,7 +866,7 @@ Feature: Review spectral measurements by wafer
       Given the With Test Flag report is in Raw Data order
       When the engineer pastes an integer column starting at one Test Flag cell
       Then the pasted cells stay selected and one Undo reverses the whole edit
-      And the yellow warning tracks differences and new flags awaiting their first Group application
+      And the applied Group flags follow the paste without a mismatch warning
       And copying, cutting, clearing and redoing edits preserve the other columns
       And invalid pastes leave all flags unchanged
 

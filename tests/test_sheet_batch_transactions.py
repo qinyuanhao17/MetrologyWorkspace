@@ -38,6 +38,112 @@ class SheetBatchTransactionTests(unittest.TestCase):
         pd.testing.assert_frame_equal(self.model.document_frame(), expected)
         pd.testing.assert_frame_equal(self.model.frame(), expected)
 
+    def test_sparse_and_locked_pastes_archive_every_step_without_losing_blanks(self):
+        frames = [self.original]
+        self.model.set_clipboard_locks({'Wafer ID', 'Die Seq'})
+        for step in range(4):
+            frame = self.edited.copy()
+            frame.iat[4, 6] = ('', '0001.0000', '', '1.00e-8')[step]
+            frame.iat[5, 7] = ''
+            frame.iat[12, 2] = str(step)
+            incoming = frame.copy()
+            incoming['Wafer ID'] = 'ignored'
+            self.paste(incoming)
+            self.assert_frame(frame)
+            self.assertNotIn((6, 7), self.model.cells)
+            self.assertNotIn((1, 0), self.model.paste_report.changes)
+            self.assertEqual(self.model.paste_report.changes[(5, 6)],
+                             (frames[-1].iat[4, 6], frame.iat[4, 6]))
+            frames.append(frame)
+        self.assertIsNotNone(self.model.literal_version)
+        for frame in reversed(frames[:-1]):
+            self.model.undo.undo()
+            self.assert_frame(frame)
+        for frame in frames[1:]:
+            self.model.undo.redo()
+            self.assert_frame(frame)
+
+    def test_linked_sparse_table_keeps_the_complete_row_map(self):
+        from metrology_app.sheet import prepare_sheet_version
+        from metrology_app.table_version import LiteralTableVersion
+        frame = self.edited.copy()
+        frame.iat[3, 2] = ''
+        frame.iloc[-1, 1:] = ''
+        version = LiteralTableVersion.from_frame(frame)
+        prepared = prepare_sheet_version(frame, version)
+        self.assertIsNotNone(prepared)
+        self.model._load_prepared_frame(prepared)
+        self.assert_frame(frame)
+        self.assertNotIn((4, 2), self.model.cells)
+        self.assertEqual(self.model.document_shape(), frame.shape)
+        frame.iat[-1, 0] = ''
+        self.assertIsNone(prepare_sheet_version(frame, LiteralTableVersion.from_frame(frame)))
+
+    def test_toolbar_load_preserves_locks_and_reports_actual_reentrant_edits(self):
+        from metrology_app.sheet_batch import ColumnChanges
+        self.model.set_clipboard_locks({'Wafer ID'})
+        incoming = self.edited.copy()
+        incoming['Wafer ID'] = 'ignored'
+        incoming.iat[3, 6] = ''
+        self.model.load(incoming, report_paste=True)
+        self.assertIsNotNone(self.model.literal_version)
+        self.assertIsInstance(self.model.paste_report.changes, ColumnChanges)
+        self.assertEqual(self.model.paste_report.changes[(4, 6)], (self.original.iat[3, 6], ''))
+        self.assertEqual(self.model.document_frame().iat[0, 0], 'W001')
+        self.assertEqual(self.model.undo.count(), 0)
+        nested = []
+        def observe():
+            if not nested:
+                nested.append(True)
+                self.model.apply({(4, 6): '0.00100'})
+        self.model.changed.connect(observe)
+        self.model.load(self.original, report_paste=True)
+        self.assertEqual(self.model.paste_report.changes[(4, 6)], ('', '0.00100'))
+        self.assertEqual(self.model.undo.count(), 0)
+
+    def test_sparse_replacement_archives_old_versions_and_reports_cleared_cells(self):
+        from metrology_app.sheet_batch import ColumnChanges
+        from metrology_app.table_version import PackedTableVersion
+        frames = [self.original]
+        for step in range(3):
+            frame = self.edited.copy()
+            frame.iat[step, 6] = ''
+            self.model.replace_matrix([list(frame.columns), *frame.values.tolist()], report_paste=True)
+            self.assert_frame(frame)
+            self.assertIsInstance(self.model.paste_report.changes, ColumnChanges)
+            self.assertEqual(self.model.paste_report.changes[(step + 1, 6)],
+                             (frames[-1].iat[step, 6], ''))
+            frames.append(frame)
+        self.assertIsInstance(self.model.undo.command(0).after[0], PackedTableVersion)
+        for frame in reversed(frames[:-1]):
+            self.model.undo.undo()
+            self.assert_frame(frame)
+        for frame in frames[1:]:
+            self.model.undo.redo()
+            self.assert_frame(frame)
+
+    def test_large_identity_edits_keep_receipts_and_archive_non_rectangular_history(self):
+        changes = {(r, c): f'{r}.{c}\x00\u00b5' if c == 0 else f'{r}.{c}'
+                   for r in range(1, 181) for c in range(52) if r != c}
+        original = self.model.snapshot()
+        receipt = self.model.edit(changes)
+        first = self.model.snapshot()
+        self.model.edit({(5, 5): 'small'})
+        self.model.edit(dict.fromkeys(changes, ''))
+        command = self.model.undo.command(0)
+        self.assertNotIsInstance(command._after_cells, dict)
+        self.assertEqual(command.before, receipt)
+        self.assertEqual(command.after, changes)
+        with self.assertRaises(TypeError):
+            command.before[(1, 0)] = 'bad'
+        self.model.undo.undo()
+        self.model.undo.undo()
+        self.assertEqual(self.model.snapshot(), first)
+        self.model.undo.undo()
+        self.assertEqual(self.model.snapshot(), original)
+        self.model.undo.redo()
+        self.assertEqual(self.model.snapshot(), first)
+
     def test_dense_paste_undo_redo_literals_snapshots_and_receipt(self):
         self.original.attrs['source'] = {'row_order': ['original']}
         self.model.load(self.original)

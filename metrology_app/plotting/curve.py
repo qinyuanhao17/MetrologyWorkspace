@@ -3,9 +3,7 @@
 Only detached arrays and QPainterPath/QPen values reach the workers. Qt widgets,
 scene items, source arrays, axis labels and export painting stay with Qt's owner.
 """
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-import multiprocessing
 from time import monotonic
 from weakref import finalize, ref
 
@@ -15,9 +13,11 @@ from PyQt6.QtCore import QByteArray, QDataStream, QEvent, QIODevice, QObject, Qt
 from PyQt6.QtGui import QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import QGraphicsPixmapItem
 
+from ..curve_workers import ScreenRenderer
 
-_RENDERER = None
-_SOLID_RENDERER = None
+
+_RENDERER = ScreenRenderer(1)
+_SOLID_RENDERER = ScreenRenderer(2)
 
 
 def _cancel_pending(holder):
@@ -348,16 +348,7 @@ class _CurveRasterizer(QObject):
         segments = path if isinstance(path, tuple) else None
         colored_segments = path if isinstance(path, list) else None
         stream << (QPainterPath() if segments is not None or colored_segments is not None else path) << pen << local
-        global _RENDERER, _SOLID_RENDERER
-        if self._solid:
-            if _SOLID_RENDERER is None:
-                _SOLID_RENDERER = ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context('spawn'))
-            renderer = _SOLID_RENDERER
-        else:
-            if _RENDERER is None:
-                # QPainter retains the GIL in this runtime; isolate raster work.
-                _RENDERER = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
-            renderer = _RENDERER
+        renderer = _SOLID_RENDERER if self._solid else _RENDERER
         try:
             self._future = renderer.submit(_render_path, bytes(payload), rect.width(), rect.height(), antialias,
                                            segments, colored_segments, self._screen_error, request_opacity)
@@ -460,7 +451,8 @@ def _broadcast_uniform_styles(scatter):
         item = owner()
         data = item.data if data is None else data
         if (isinstance(opts, (list, tuple)) and tuple(opts) == ('symbol', 'size', 'pen', 'brush')
-                and scale is None and not item.opts['hoverable'] and len(data)
+                and scale is None and len(data)
+                and (not item.opts['hoverable'] or not data['hovered'].any())
                 and all(name in data.dtype.names for name in opts)
                 and all(np.all(data[name] == (-1 if name == 'size' else None)) for name in opts)):
             return tuple((item.opts[name],) for name in opts)

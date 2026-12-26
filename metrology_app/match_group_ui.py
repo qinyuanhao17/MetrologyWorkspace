@@ -326,8 +326,9 @@ class OrderModel(SheetModel):
         flags = super().flags(index)
         return flags & ~Qt.ItemFlag.ItemIsEditable if index.column() else flags
 
-    def edit(self, changes):
-        return super().edit({key: value for key, value in changes.items() if key[1] == 0})
+    def edit(self, changes, *, full_paste=False):
+        return super().edit({key: value for key, value in changes.items() if key[1] == 0},
+                            full_paste=full_paste)
 
     def flags_frame(self, count=0):
         # Order has only paired rows (or explicitly entered flags), not the

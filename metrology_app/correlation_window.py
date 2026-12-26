@@ -82,13 +82,34 @@ def _aligned_reference_frame(reference, raw):
     return aligned
 
 
-def _reference_with_default_identity(reference, raw):
-    """Seed a value-only import once, never replace supplied identity fields."""
-    if (reference.empty or not reference.columns.is_unique or len(reference) != len(raw)
-            or any(_first_column(reference, aliases) is not None
-                   for _target, aliases in IDENTITY_COLUMNS)):
-        return reference
-    return _aligned_reference_frame(reference, raw)
+class RefColumnsDialog(QDialog):
+    def __init__(self, parent, columns, rows):
+        super().__init__(parent)
+        self.setWindowTitle("Copy Ref from WKB")
+        self.setMinimumWidth(470)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        layout.addWidget(QLabel("Add missing columns to Ref?", objectName="brand"))
+        layout.addWidget(QLabel("Insert the following fields from Raw Data at the start of Ref."))
+        layout.addWidget(QLabel(", ".join(columns)))
+        note = QLabel(f"Ref and Raw Data both have {rows:,} rows.\n"
+                      "Values are copied by position. Check that the row order matches.",
+                      objectName="muted")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addSpacing(4)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        add = QPushButton("Yes")
+        add.clicked.connect(self.accept)
+        buttons.addWidget(add)
+        keep = QPushButton("No")
+        keep.setDefault(True)
+        keep.setFocus()
+        keep.clicked.connect(self.reject)
+        buttons.addWidget(keep)
+        layout.addLayout(buttons)
 
 
 class CorrelationWindow(DataWorkspaceWindow):
@@ -97,6 +118,8 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def __init__(self):
         self._copy_reference_from_wkb = False
+        self._ref_fill_columns = ()
+        self._ref_die_from_raw = False
         self._workbook_wafer_check = None
         self._workbook_reference_rows = ()
         self._workbook_sources = ()
@@ -284,15 +307,33 @@ class CorrelationWindow(DataWorkspaceWindow):
         else:
             owner.set_child_reference_copy(self, checked)
 
-    def workbook_reference_frame(self, reference, raw):
+    def workbook_reference_frame(self, reference, raw, *, ask=False):
         # A paired Ref copy uses Raw identities. Check the original source
         # identities before projecting them onto the matching row positions.
         self._workbook_wafer_check = compare_wafer_inputs(reference, raw)
+        missing = {}
         if not reference.empty and len(reference) == len(raw):
             self._workbook_reference_rows = participation_source_keys(raw)
-            reference = _aligned_reference_frame(reference, raw)
+            for target, aliases in IDENTITY_COLUMNS:
+                source = _first_column(raw, aliases)
+                if source is not None and _first_column(reference, aliases) is None:
+                    missing[target] = source
         else:
             self._workbook_reference_rows = ()
+        if ask:
+            self._ref_fill_columns = ()
+            if missing:
+                dialog = RefColumnsDialog(self, missing, len(reference))
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    self._ref_fill_columns = tuple(missing)
+                dialog.deleteLater()
+        reference = reference.reset_index(drop=True).copy()
+        self._ref_die_from_raw = False
+        for target, source in reversed(missing.items()):
+            if target in self._ref_fill_columns:
+                reference.insert(0, target, raw[source].to_numpy(copy=True))
+                if target == "Die Seq":
+                    self._ref_die_from_raw = True
         if self.reference_model.clipboard_locks and not reference.empty:
             reference = self.reference_model.merge_clipboard_frame(reference)
         return reference
@@ -490,6 +531,7 @@ class CorrelationWindow(DataWorkspaceWindow):
     def workspace_snapshot(self, *, include_drafts=False, readonly=False):
         snapshot = super().workspace_snapshot(include_drafts=include_drafts, readonly=readonly)
         snapshot.states["ui"]["copy_reference_from_wkb"] = self._copy_reference_from_wkb
+        snapshot.states["ui"]["ref_fill_columns"] = list(self._ref_fill_columns)
         selection = snapshot.states["data_selection"]
         if self._reference_excluded:
             selection["reference_excluded"] = sorted(self._reference_excluded)
@@ -504,6 +546,8 @@ class CorrelationWindow(DataWorkspaceWindow):
 
     def restore_workspace(self, snapshot):
         ui = snapshot.states.get("ui", {})
+        if isinstance(ui, dict):
+            self.restore_ref_fill_columns(ui)
         self.set_copy_reference_from_wkb(isinstance(ui, dict) and ui.get("copy_reference_from_wkb") is True)
         selection = snapshot.states.get("data_selection", {})
         if not isinstance(selection, dict):
@@ -518,11 +562,20 @@ class CorrelationWindow(DataWorkspaceWindow):
         self._reference_selection_view = deepcopy(view)
         super().restore_workspace(snapshot)
 
-    def _reference_follows_raw_die(self):
+    def restore_ref_fill_columns(self, ui):
+        saved = ui.get("ref_fill_columns")
+        # Older linked workbooks automatically borrowed all missing identity fields.
+        self._ref_fill_columns = tuple(name for name, _ in IDENTITY_COLUMNS
+                                       if saved is None or isinstance(saved, list) and name in saved)
+
+    def _paired_workbook_rows(self):
         return bool(
             self._copy_reference_from_wkb and self._copy_from_wkb
             and self._workbook_reference_rows and not self._independent_reference_rows()
         )
+
+    def _reference_follows_raw_die(self):
+        return self._ref_die_from_raw and self._paired_workbook_rows()
 
     def _sync_reference_die_picker(self):
         picker = self.reference_die_picker
@@ -557,6 +610,9 @@ class CorrelationWindow(DataWorkspaceWindow):
         return super()._table_selection_hidden(name)
 
     def _table_participating_positions(self, name, frame):
+        # Paired copies share Raw row positions, including a one-time local WKB selection.
+        if name == "reference" and self._paired_workbook_rows():
+            return super()._table_participating_positions(name, frame)
         if name == "reference" and self._copy_reference_from_wkb and (
                 self._workbook_reference_rows and len(frame) == len(self._workbook_reference_rows)):
             excluded = getattr(self, "_participation_excluded", set()) if self._workbook_selection_applies else set()
@@ -1126,10 +1182,19 @@ class CorrelationWindow(DataWorkspaceWindow):
                 query not in item.text(0).lower() or (numeric_only and not numeric)
             )
 
+    def _reference_with_default_identity(self, reference, raw):
+        """Only manual value-only imports may infer identity outside the WKB copy dialog."""
+        if (self._copy_reference_from_wkb or reference.empty or not reference.columns.is_unique
+                or len(reference) != len(raw)
+                or any(_first_column(reference, aliases) is not None
+                       for _target, aliases in IDENTITY_COLUMNS)):
+            return reference
+        return _aligned_reference_frame(reference, raw)
+
     def _populate_reference_choices(self):
         """Recognize Ref Data without borrowing Raw Data's selector widgets."""
         try:
-            frame = _reference_with_default_identity(
+            frame = self._reference_with_default_identity(
                 self.reference_model.frame(), _available_source_frame(self.raw_model))
         except ValueError:
             self.reference_measurements = []
@@ -1263,7 +1328,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         if report_paste:
             frame = self.reference_model.merge_clipboard_frame(frame)
         if not self.raw_model.duplicate_header_count() and not self._restoring_source_tables:
-            frame = _reference_with_default_identity(frame, self.raw_model.frame())
+            frame = self._reference_with_default_identity(frame, self.raw_model.frame())
         self._reset_reference_selection = True
         self.reference_model.load(frame.reset_index(drop=True), report_paste=report_paste)
         if report_paste and len(frame.columns):
@@ -1308,7 +1373,7 @@ class CorrelationWindow(DataWorkspaceWindow):
                 and not self.reference_model.frame().empty
                 and len(self.reference_model.frame()) == len(frame)):
             reference = self.reference_model.frame()
-            seeded = _reference_with_default_identity(reference, frame)
+            seeded = self._reference_with_default_identity(reference, frame)
             if not seeded.equals(reference):
                 self.reference_model.load(seeded)
                 self._reset_reference_selection = True
@@ -1559,7 +1624,7 @@ class CorrelationWindow(DataWorkspaceWindow):
         # A value-only Ref may become row-aligned after ordinary grid edits.
         # Derive its default identity from the current Raw for analysis only;
         # recognizing must not reload the literal table or clear its Undo.
-        reference = _reference_with_default_identity(ref_input, raw_analysis)
+        reference = self._reference_with_default_identity(ref_input, raw_analysis)
         # Recognition and selector changes are read-only. Reloading this model
         # here used to overwrite edited identities and clear the undo history.
         if self.reference_model.literal_version is None:

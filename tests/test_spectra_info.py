@@ -216,8 +216,37 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         viewer.info_columns_configured = True
         info = viewer.open_spectra_info()
         info.tabs.setCurrentIndex(1)
-        viewer.set_test_flags({sources[0].key: 1})
+        viewer.select_spectrum_keys({sources[0].key})
+        menu = viewer.build_tree_menu()
+        flags = next(a.menu() for a in menu.actions() if a.text() == "Set Test Flag")
+        next(a for a in flags.actions() if a.text() == "1").trigger()
         self.assertEqual(info.table_frame()["Test Flag"].tolist(), [0, 1])
+        groups = viewer.group_options
+        self.assertEqual(groups.applied_test_flags(), {sources[0].key: 1})
+        self.assertTrue(info.flag_warning.isHidden())
+        self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].tolist(), ["1", "0"])
+        info.undo_button.click()
+        self.assertEqual(groups.applied_test_flags(), {})
+        self.assertEqual(viewer.test_flags, {})
+        info.redo_button.click()
+        self.assertEqual(groups.applied_test_flags(), viewer.test_flags)
+        self.assertEqual(info.table_frame()["Test Flag"].tolist(), [0, 1])
+        viewer.set_test_flags({sources[0].key: 0})
+        self.assertEqual(groups.applied_test_flags(), {sources[0].key: 0})
+        self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].tolist(), ["1", "0"])
+
+    def test_legacy_unapplied_flags_can_still_be_reconciled(self):
+        raw, sources = SpectraInfoTests().sources()
+        viewer = SpectraViewerWindow()
+        viewer.document.force_close = True
+        self.addCleanup(viewer.close)
+        viewer.set_spectra_info_source(lambda: (raw, pd.DataFrame({"Depth": ["8", "9"]})))
+        viewer.apply_load_result(LoadResult(sources, ()), replace=True)
+        viewer.check_all_spectra()
+        viewer.info_columns_configured = True
+        viewer.test_flags = {sources[0].key: 1}
+        info = viewer.open_spectra_info()
+        info.tabs.setCurrentIndex(1)
         self.assertFalse(info.from_group_button.isEnabled())
         self.assertIn("1 without an applied Group value", info.flag_warning.text())
         self.assertIn("No applied Group values", info.from_group_button.toolTip())
@@ -227,7 +256,8 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         model = groups.details_model
         self.assertTrue(model.setData(model.index(1, 4), "-1"))
         groups.controls.apply_button.click()
-        viewer.set_test_flags({source.key: 1 for source in sources})
+        viewer.test_flags = {source.key: 1 for source in sources}
+        info.refresh()
         self.assertEqual(info.table_frame()["Test Flag"].tolist(), [1, 1])
         self.assertFalse(info.flag_warning.isHidden())
         self.assertIn("2", info.flag_warning.text())
@@ -258,7 +288,6 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
         self.assertFalse(info.flag_warning.isHidden())
         info.redo_button.click()
         self.assertEqual(groups.applied_test_flags()[sources[1].key], 1)
-        self.assertEqual(owner.group_controls.flags_frame()["TestFlag"].tolist(), ["1", "0"])
 
     def test_load_spectra_info_matches_shuffled_csv_and_preserves_flags_when_absent(self):
         raw, sources = SpectraInfoTests().sources()
@@ -288,11 +317,14 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             self.assertEqual(info.table_frame()["Depth"].tolist(), ["22.400", "21.300"])
             self.assertEqual(info.table_frame()["Extra"].tolist(), ["003", "NA"])
             self.assertEqual(viewer.test_flags, {sources[0].key: 7, sources[1].key: -1})
+            self.assertEqual(viewer.group_options.applied_test_flags(), viewer.test_flags)
             viewer.edit_history.undo()
             self.assertEqual(viewer.test_flags, {})
+            self.assertEqual(viewer.group_options.applied_test_flags(), {})
             self.assertEqual(info.table_frame()["Depth"].tolist(), ["8.100", "9.200"])
             self.assertNotIn("Extra", info.table_frame())
             viewer.edit_history.redo()
+            self.assertEqual(viewer.group_options.applied_test_flags(), viewer.test_flags)
             rows["Depth"] = ["31.300", "32.400"]
             rows.drop(columns="Test Flag").to_csv(path, index=False)
             info.load_csv(path)
@@ -713,6 +745,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
                 patch("metrology_app.spectra_info_ui.TestFlagDialog", return_value=dialog):
             viewer.open_test_flags()
         self.assertEqual(viewer.test_flags, {sources[0].key: 1, sources[1].key: 2})
+        self.assertEqual(viewer.group_options.applied_test_flags(), viewer.test_flags)
         viewer.edit_history.undo()
         self.assertEqual(viewer.test_flags, {sources[0].key: 1})
 
@@ -786,6 +819,7 @@ class SpectraInfoWorkflowTests(unittest.TestCase):
             self.addCleanup(restored.close)
             restored.load_workspace(saved)
             self.assertEqual(restored.test_flags, {sources[1].key: 1})
+            self.assertEqual(restored.group_options.applied_test_flags(), restored.test_flags)
             self.assertEqual(restored.test_flag_values, [0, 1, -1, 2])
             self.assertEqual(restored.test_flag_grouping, viewer.test_flag_grouping)
             self.assertFalse(restored.verify_spectra_time_action.isChecked())

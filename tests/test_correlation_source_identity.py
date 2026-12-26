@@ -8,11 +8,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pandas as pd
-from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtCore import QPoint, QPointF, QTimer, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
 
-from metrology_app.correlation_window import CorrelationWindow
+from metrology_app.correlation_window import CorrelationWindow, RefColumnsDialog
 from metrology_app.matching_window import MatchingWindow
 from metrology_app.matching import ParameterMapping
 
@@ -386,6 +386,76 @@ class CorrelationSourceIdentityTests(unittest.TestCase):
                     window.deleteLater()
             APP.processEvents()
 
+    def test_ref_column_prompt_lists_fields_and_names_both_copy_choices(self):
+        for text, result in (("No", QDialog.DialogCode.Rejected),
+                             ("Yes", QDialog.DialogCode.Accepted)):
+            dialog = RefColumnsDialog(self.window, ["Lot ID", "Die Seq"], 1890)
+            self.assertIn("Lot ID, Die Seq", [label.text() for label in dialog.findChildren(QLabel)])
+            buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+            self.assertTrue(buttons["No"].isDefault())
+            QTimer.singleShot(0, buttons[text].click)
+            self.assertEqual(dialog.exec(), result)
+
+    def test_linked_ref_preserves_supplied_columns_and_asks_only_for_missing_fields(self):
+        parent = MatchingWindow()
+        self.addCleanup(self.close_window, parent)
+        ref = pd.DataFrame({"Tool SN": ["T1"] * 3, "Wafer ID": ["REF1"] * 3,
+                            "Die Seq": ["009", "008", "007"], "Depth": ["1.20", "2.30", "3.40"]})
+        parent.set_reference_frame(ref)
+        parent.set_raw_frame(self.raw)
+        child = parent.open_correlation_workspace()
+        with patch.object(RefColumnsDialog, "exec", return_value=QDialog.DialogCode.Accepted) as ask:
+            child.copy_reference_from_wkb_action.trigger()
+            ask.assert_called_once()
+            pd.testing.assert_frame_equal(child.reference_model.document_frame(), pd.concat([self.raw[["Lot ID"]], ref], axis=1))
+            self.assertTrue(child.reference_die_picker.isEnabled())
+            parent.set_raw_frame(self.raw.assign(**{"Lot ID": ["LOT2"] * 3}))
+            parent.sync_stage_windows()
+            ask.assert_called_once()
+            expected = pd.concat([pd.DataFrame({"Lot ID": ["LOT2"] * 3}), ref], axis=1)
+            pd.testing.assert_frame_equal(child.reference_model.document_frame(), expected)
+
+    def test_linked_ref_value_only_choice_survives_reopen(self):
+        ref = pd.DataFrame({"Depth": ["1.20", "2.30", "3.40"]})
+        for answer in (QDialog.DialogCode.Rejected, QDialog.DialogCode.Accepted):
+            with self.subTest(answer=answer), TemporaryDirectory() as folder:
+                parent = MatchingWindow()
+                self.addCleanup(self.close_window, parent)
+                parent.set_reference_frame(ref)
+                parent.set_raw_frame(self.raw)
+                child = parent.open_correlation_workspace()
+                expected = ref
+                if answer == QDialog.DialogCode.Accepted:
+                    expected = pd.concat([self.raw[["Wafer ID", "Lot ID", "Die Seq"]], ref], axis=1)
+                with patch.object(RefColumnsDialog, "exec", return_value=answer) as ask:
+                    child.copy_reference_from_wkb_action.trigger()
+                    pd.testing.assert_frame_equal(child.reference_model.document_frame(), expected)
+                    self.assertEqual("Wafer ID" in child.reference_group_checks, "Wafer ID" in expected)
+                    path = Path(folder) / "ref-choice.mwkb"
+                    parent.save_workbook(path)
+                    restored = MatchingWindow()
+                    self.addCleanup(self.close_window, restored)
+                    restored.load_workbook(path)
+                    reopened = restored.open_correlation_workspace()
+                    restored.sync_stage_windows()
+                    ask.assert_called_once()
+                    pd.testing.assert_frame_equal(reopened.reference_model.document_frame(), expected)
+                    self.assertEqual("Wafer ID" in reopened.reference_group_checks, "Wafer ID" in expected)
+
+    def test_linked_ref_skips_prompt_for_complete_or_unequal_sources(self):
+        complete = self.raw.assign(**{"Wafer ID": ["REF"] * 3, "PAD Name": ["ARRAY"] * 3})
+        complete = complete[["CD", "Lot ID", "Wafer ID", "Die Seq", "PAD Name"]]
+        for ref in (complete, complete[["CD"]].iloc[:2]):
+            parent = MatchingWindow()
+            self.addCleanup(self.close_window, parent)
+            parent.set_reference_frame(ref)
+            parent.set_raw_frame(self.raw.assign(**{"PAD Name": ["RAW"] * 3}))
+            child = parent.open_correlation_workspace()
+            with patch.object(RefColumnsDialog, "exec") as ask:
+                child.copy_reference_from_wkb_action.trigger()
+                ask.assert_not_called()
+            pd.testing.assert_frame_equal(child.reference_model.document_frame(), ref)
+
     def test_match_workbook_ref_copy_is_independent_and_follows_parent_selection(self):
         from metrology_app.match_groups import row_ids
 
@@ -407,7 +477,8 @@ class CorrelationSourceIdentityTests(unittest.TestCase):
                      "excluded": ["1"], "hide_excluded": True}
         for state in (parent.group_controls.state, parent.group_controls.state["applied"]):
             state["data_selection"] = selection
-        child.copy_reference_from_wkb_action.setChecked(True)
+        with patch.object(RefColumnsDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+            child.copy_reference_from_wkb_action.setChecked(True)
         self.assertTrue(child.copy_reference_from_wkb_action.isChecked())
         copied = child.reference_model.document_frame()
         self.assertEqual(copied["Ref CD"].tolist(), ["1.00", "2.00", "3.00"])

@@ -225,14 +225,19 @@ def display_colormap(name, low=None, high=None, lighten=0.16):
     if high - low < 0.02:
         high = min(1.0, low + 0.02)
     key = (name, round(low, 4), round(high, 4), round(lighten, 4))
-    if key in _DISPLAY_CMAPS:
-        return _DISPLAY_CMAPS[key]
+    cached = _DISPLAY_CMAPS.get(key)
+    if cached is not None:
+        return cached
     base = colormaps[name]
     colours = base(np.linspace(low, high, 256))
     if lighten > 0:
         colours = colours * (1.0 - lighten) + lighten
         colours[:, 3] = 1.0
     result = LinearSegmentedColormap.from_list(f"{name}_display", colours)
+    # Dragging the range handles can generate thousands of distinct slices.
+    # Published panels own their palettes independently of this lookup.
+    if len(_DISPLAY_CMAPS) >= 64:
+        _DISPLAY_CMAPS.pop(next(iter(_DISPLAY_CMAPS), None), None)
     _DISPLAY_CMAPS[key] = result
     return result
 

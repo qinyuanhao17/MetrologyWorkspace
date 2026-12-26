@@ -51,15 +51,27 @@ class SpectraAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least two"):
             three_sigma_series(sources[:1])
 
+    def test_grouped_baseline_averages_distinct_channels_at_each_exact_wavelength(self):
+        source = channel([200, 250, 300, 350, 400], [10, 10, 10, 10, 10])
+        baselines = (channel([200, 300, 400], [2, 3, np.nan]),
+                     channel([200, 250, 400], [4, 7, 1], channel_id=2),
+                     channel([200, 300, 400], [6, 5, 3], channel_id=3),
+                     channel([200, 350], [30, 40], azi=0))
+        result = residual_series(source, baselines, "S", fields=("AOI", "AZI"))
+        np.testing.assert_equal(result.values, [6, 3, 6, np.nan, 8])
+
     def test_baseline_channel_matches_exact_angles_across_instruments_but_rejects_ambiguity(self):
         source = channel([200, 300], [10, 20])
         baseline = channel([200, 300], [4, 6], instrument="BBSE", channel_id=3)
-        np.testing.assert_equal(residual_series(source, (baseline,), "S").values, [6, 14])
+        with self.assertRaisesRegex(ValueError, "matching channel"):
+            residual_series(source, (baseline,), "S")
+        angles = ("AOI", "AZI")
+        np.testing.assert_equal(residual_series(source, (baseline,), "S", fields=angles).values, [6, 14])
         wrong_angle = channel([200, 300], [4, 6], azi=90)
         with self.assertRaisesRegex(ValueError, "matching channel"):
-            residual_series(source, (wrong_angle,), "S")
+            residual_series(source, (wrong_angle,), "S", fields=angles)
         with self.assertRaisesRegex(ValueError, "multiple"):
-            residual_series(source, (baseline, baseline), "S")
+            residual_series(source, (baseline, baseline), "S", fields=angles)
 
     def test_near_wavelengths_are_not_equal_and_duplicate_baseline_is_reported(self):
         source = channel([200, 300], [10, 20])
