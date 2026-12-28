@@ -351,10 +351,17 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
+    def open_reference_archive(self, path):
+        window = self.open_component("archive_writer")
+        if not window.preset_reference([path]):
+            window.close()
+
     def open_component(self, component_id, *, initialize=None):
         spec = self.registry.get(component_id)
         try:
             widget = self.registry.create(component_id)
+            if component_id == "reference_summary":
+                widget.archive_requested.connect(self.open_reference_archive)
             if initialize is not None:
                 try:
                     initialize(widget)
