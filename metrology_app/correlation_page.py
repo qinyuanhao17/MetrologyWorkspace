@@ -20,7 +20,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
-    QLabel, QPushButton, QScrollArea, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QLabel, QPushButton, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .appearance import (CORRELATION_FIT_COLOR, CORRELATION_POINT_COLOR,
@@ -32,9 +32,10 @@ from .data import number
 from .map_selector import MapSelector
 from .plot import set_panel_title
 from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
-from .plotting.curve import ResponsivePlotDataItem
+from .plotting.curve import LinearFitItem, ResponsivePlotDataItem, UniformScatter
 from .plotting.annotations import plain_matplotlib_y, plain_y_axes
 from .plotting.parameter_filter import ParameterFilterBar
+from .plotting.interactive import PlotScrollArea
 from .settings import get_settings
 
 
@@ -592,7 +593,7 @@ class CorrelationPage(QWidget):
             "Copy the current page as a PNG. Ctrl+C works while this tab is active."
         )
         self.plot_host = None
-        self.interactive_scroll = QScrollArea()
+        self.interactive_scroll = PlotScrollArea()
         self.interactive_scroll.setWidgetResizable(True)
         self.interactive_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.stack = QStackedWidget()
@@ -694,9 +695,15 @@ class CorrelationPage(QWidget):
 
     def refresh_previous_selection(self):
         """Automatic redraw after a data change; the view stays where it was."""
-        self.redraw_keeping_page()
+        if len(self.frame) < 2000:
+            self.redraw_keeping_page()
+        elif self.isVisible():
+            self.request_background_draw()
+        else:
+            self._draw_on_show = True
 
     def set_input(self, frame, selection):
+        self._flag_selection = None
         self.frame = frame
         self.selection = selection.copy()
         self._updating_input = True
@@ -766,7 +773,10 @@ class CorrelationPage(QWidget):
         """Explicit Draw selected: the ranked plot grid is what the user wants."""
         self.page_intent = "plots"
         self.user_page = 0
-        self.draw_plot()
+        if len(self.frame) >= 2000 and not self.frame.empty:
+            self.request_background_draw()
+        else:
+            self.draw_plot()
 
     def apply_page_intent(self):
         """Show the sub-page the engineer last chose: box grid or ranked plots."""
@@ -776,6 +786,7 @@ class CorrelationPage(QWidget):
             self.stack.setCurrentWidget(self.interactive_scroll)
 
     def invalidate(self, *, preserve_panels=False):
+        self._filtered_fits = None
         self._clear_point_preview()
         self._cancel_background_draw()
         self.input_refresh_timer.stop()
@@ -1045,10 +1056,15 @@ class CorrelationPage(QWidget):
 
     def display_fits(self):
         parameter = self.parameter_filter.parameter
-        return self.fits if parameter is None else [fit for fit in self.fits
-                                                   if self.parameter_filter.matches(
-                                                       fit.parameter_keys if isinstance(fit, SourcePairFit)
-                                                       else (fit.x_name, fit.y_name))]
+        if parameter is None:
+            return self.fits
+        # Pagination, status and layout ask for the same selection in one update.
+        cached = getattr(self, "_filtered_fits", None)
+        if cached is None or cached[0] is not self.fits or cached[1] != parameter:
+            visible = [fit for fit in self.fits if self.parameter_filter.matches(
+                fit.parameter_keys if isinstance(fit, SourcePairFit) else (fit.x_name, fit.y_name))]
+            self._filtered_fits = self.fits, parameter, visible
+        return self._filtered_fits[2]
 
     @staticmethod
     def axis_key(fit):
@@ -1238,6 +1254,7 @@ class CorrelationPage(QWidget):
         if not self.all_fits:
             return
         threshold = self.min_rsq.value()
+        self._filtered_fits = None
         self.fits = [fit for fit in self.all_fits if fit.rsquared > threshold]
         if self.selection.get("sources"):
             keys = {key for fit in self.fits for key in fit.parameter_keys}
@@ -1433,6 +1450,8 @@ class CorrelationPage(QWidget):
                 and state["generation"] == self._render_generation)
 
     def _schedule_home_views(self):
+        from .plotting.selection import restore_chart_selection
+        restore_chart_selection(self)
         self._home_generation = self._render_generation
         self._home_timer.start()
 
@@ -1485,13 +1504,35 @@ class CorrelationPage(QWidget):
         grid = PanelGrid(columns, parent=self.interactive_scroll.viewport())
         grid.hide()
         grid.set_fixed_row_height(rows, 350)
+        grid.resize(self.interactive_scroll.viewport().size())
         self._batch_state = {"generation": self._render_generation, "grid": grid,
             "fits": tuple(visible_fits), "position": 0, "base": base,
             "rank": start_rank, "entries": [], "replacements": {},
             "scroll": self.interactive_scroll.verticalScrollBar().value()}
         for control in (self.export_button, self.export_all_button, self.copy_button):
             control.setEnabled(False)
-        if len(visible_fits) <= 3:
+        if all(key in self._panel_cache and self._panel_cache[key]["fit"] is self.oriented_fit(original)
+               for key, original in zip(keys, visible_fits)):
+            # Reordering a fully cached page needs no timed construction batches.
+            state = self._batch_state
+            state["entries"] = [
+                (key, self._panel_cache[key], original, self._panel_cache[key]["fit"], rank)
+                for rank, (key, original) in enumerate(zip(keys, visible_fits), start_rank)
+            ]
+            # Splitters assign temporary widths while reparenting cached panels.
+            # Keep the plots at their current size until the grid is installed,
+            # so a transient width does not rebuild every axis and GL surface.
+            layouts = [entry["panel"].layout() for _, entry, *_ in state["entries"]]
+            for layout in layouts:
+                layout.setEnabled(False)
+            try:
+                self._publish_render(state)
+            finally:
+                for layout in layouts:
+                    layout.setEnabled(True)
+                    layout.invalidate()
+                    layout.activate()
+        elif len(visible_fits) <= 3:
             self._render_next_panels()
         else:
             self.status.setText(f"Drawing 0 / {len(visible_fits)} plots…")
@@ -1556,12 +1597,14 @@ class CorrelationPage(QWidget):
         updates = self.interactive_scroll.updatesEnabled()
         self.interactive_scroll.setUpdatesEnabled(False)
         try:
-            old = self.interactive_scroll.takeWidget()
+            # Move panels before takeWidget detaches the old grid. Reparenting
+            # a live GL viewport through a top-level window recreates its context.
             for key, cached in self._panel_cache.items():
                 if entries.get(key) is cached:
                     continue
-                cached["panel"].setParent(self)
-                cached["panel"].hide()
+                if cached["panel"].parent() is not self:
+                    cached["panel"].hide()
+                    cached["panel"].setParent(self)
                 if key in entries:
                     cached["panel"].deleteLater()
             for index, (key, entry, original, fit, rank) in enumerate(state["entries"]):
@@ -1573,6 +1616,7 @@ class CorrelationPage(QWidget):
                     grid.add_panel(entry["panel"])
                 entry["panel"].show()
             grid.complete_last_row(minimum_width=180)
+            old = self.interactive_scroll.takeWidget()
             self._panel_cache.update(entries)
             self.plot_widgets = [entry["widget"] for entry in entries.values()]
             self.panel_hosts = [entry["panel"] for entry in entries.values()]
@@ -1617,6 +1661,7 @@ class CorrelationPage(QWidget):
             widget.deleteLater()
             raise RuntimeError('Correlation rendering cancelled')
         widget.point_double_clicked.connect(lambda row: self._emit_point_double_clicked(widget, row))
+        widget._selection_identity = self._panel_key(original, base)[:2]
         widget.point_selection.set_data(
             getattr(self, 'data_point_edits', None), ('Correlation',),
         )
@@ -1673,19 +1718,20 @@ class CorrelationPage(QWidget):
                 plot.addItem(points)
                 widget.set_point_rows(points.scatter, values.row_positions)
                 order = np.argsort(values.x)
-                line = plot.plot(
+                line = LinearFitItem(
                     values.x[order], values.predicted[order],
                     pen=pg.mkPen(fit_color, width=2),
                     name=f"{source.name} fit",
                 )
+                plot.addItem(line)
                 items.append((points, line))
         else:
-            points = pg.ScatterPlotItem(fit.x, fit.y, size=5, symbol="o", pen=None,
-                                       brush=pg.mkBrush(point_color))
+            points = UniformScatter(fit.x, fit.y, size=5, symbol="o", pen=None,
+                                    brush=pg.mkBrush(point_color))
             plot.addItem(points)
             widget.set_point_rows(points, fit.row_positions)
             order = np.argsort(fit.x)
-            line = pg.PlotDataItem(fit.x[order], fit.predicted[order],
+            line = LinearFitItem(fit.x[order], fit.predicted[order],
                                    pen=pg.mkPen(fit_color, width=2))
             plot.addItem(line)
             items.append((points, line))

@@ -109,6 +109,34 @@ class SpectraImportTests(unittest.TestCase):
             pd.testing.assert_frame_equal(managed.workspace_snapshot().frames["spectra"],
                                           restored_managed.workspace_snapshot().frames["spectra"])
 
+    def test_append_keeps_only_current_samples_and_skips_duplicate_compression(self):
+        from dataclasses import replace
+        window = self.viewer()
+        original, second = make_spectrum(1), make_spectrum(2)
+        duplicate = replace(original)
+        updated = replace(second, mtime_ns=second.mtime_ns + 1)
+        def load(sources, replacing):
+            with patch("metrology_app.spectra_viewer.load_folders", return_value=LoadResult(sources, ())):
+                window.start_loading(Path.cwd(), replace=replacing)
+                self.wait_for_load(window)
+
+        load((original, second), True)
+        before = window._workbook_samples[original.key, id(original)]
+        with patch.object(spectra_workbook, "_encode_source", wraps=spectra_workbook._encode_source) as encode:
+            load((duplicate, updated), False)
+            self.assertEqual(encode.call_count, 1)
+            self.assertIs(encode.call_args.args[0], updated)
+        self.assertEqual(set(window._workbook_samples), {(original.key, id(original)), (updated.key, id(updated))})
+        self.assertIs(window._workbook_samples[original.key, id(original)], before)
+        window.select_spectrum_keys({original.key})
+        window.delete_selected_tree()
+        self.assertEqual(set(window._workbook_samples), {(updated.key, id(updated))})
+        with patch.object(spectra_workbook, "_encode_source", side_effect=AssertionError("unexpected compression")):
+            snapshot = window.workspace_snapshot()
+            self.assertEqual(snapshot.frames["spectra"]["source"].tolist(), [updated.key])
+        window.apply_load_result(LoadResult((original,), ()), replace=True)
+        self.assertFalse(window._workbook_samples)
+
     def test_paths_only_and_distinct_preparation_progress(self):
         window = self.viewer()
         sources = (make_spectrum(1), make_spectrum(2))

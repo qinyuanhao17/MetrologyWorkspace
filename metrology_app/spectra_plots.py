@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import pyqtgraph as pg
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from .sme_spectra import M_COLS, ChannelKey, natural_key
 from .plotting.axis_range import ManualRangeAxis, PlotAxisRangeEditor
+from .plotting.gpu import configure_viewport, watch_viewport
 from .plotting.curve import cache_curve_image
 from .plotting.selection import BoxDrag, add_selection_actions, zoom_linked_views
 
@@ -94,45 +96,95 @@ def highlight_pens(background=None):
             pg.mkPen(HIGHLIGHT_COLOR, width=3.2, style=Qt.PenStyle.SolidLine))
 
 
-def _join_segments(segments, indices=None):
-    """Copy each polyline once, separated by NaNs instead of per-line appends."""
-    slices = tuple(indices) if indices is not None else tuple((0, len(s.x)) for s in segments)
-    size = sum(end - start + 1 for start, end in slices)
-    x, y = np.full(size, np.nan), np.full(size, np.nan)
+def _join_values(arrays, indices):
+    """Keep one NaN separator after each independent spectrum."""
+    result = np.full(sum(end - start + 1 for start, end in indices), np.nan)
     cursor = 0
-    for segment, (start, end) in zip(segments, slices):
+    for values, (start, end) in zip(arrays, indices):
         count = end - start
-        x[cursor:cursor + count] = segment.x[start:end]
-        y[cursor:cursor + count] = segment.y[start:end]
+        result[cursor:cursor + count] = values[start:end]
         cursor += count + 1
-    return x, y
+    return result
+
+
+def _join_segments(segments, indices):
+    return (_join_values((s.x for s in segments), indices),
+            _join_values((s.y for s in segments), indices))
+
+
+class _WavelengthAxis:
+    """One immutable full axis for metrics with the same ordered source arrays."""
+
+    def __init__(self, segments):
+        # Keep the arrays alive for as long as their identities key the batch.
+        self.sources = tuple(s.x for s in segments)
+        self.indices = tuple((0, len(x)) for x in self.sources)
+        self.values = _join_values(self.sources, self.indices)
+        self.values.setflags(write=False)
+        self.extent = (float(np.fmin.reduce(self.values, initial=np.inf)),
+                       float(np.fmax.reduce(self.values, initial=-np.inf)))
+
+    @cached_property
+    def ordered(self):
+        # Only a zoom into part of the wavelength range needs binary searches.
+        return tuple(bool(np.isfinite(x).all() and (np.diff(x) >= 0).all()) for x in self.sources)
 
 
 class _ViewportCurve(pg.PlotCurveItem):
     """Clip each source spectrum independently; retain full-data auto-range bounds."""
 
-    def __init__(self, segments, **kwargs):
-        self._prepare_source(segments)
+    def __init__(self, segments, *, wavelength_axes=None, **kwargs):
+        self._prepare_source(segments, wavelength_axes)
         self._clip_enabled = True
-        self._clip_indices = None
+        self._clip_indices = self._axis.indices
         super().__init__(x=self._source_x, y=self._source_y, connect="finite", antialias=True, **kwargs)
         self.screen_cache = None
 
-    def _prepare_source(self, segments):
-        self._segments = tuple(segments)
-        self._ordered_x = tuple(
-            bool(np.isfinite(segment.x).all() and (np.diff(segment.x) >= 0).all())
-            for segment in self._segments
-        )
-        self._source_x, self._source_y = _join_segments(self._segments)
-        self._source_bounds = []
-        valid = np.isfinite(self._source_x) & np.isfinite(self._source_y)
-        for values in (self._source_x, self._source_y):
-            finite = values[valid]
-            self._source_bounds.append((float(finite.min()), float(finite.max())) if len(finite) else (None, None))
+    def release_source(self):
+        # A detached Qt item can survive until cyclic GC. Release its joined
+        # buffers now, without touching source arrays owned by the catalog.
+        self._clip_enabled = False
+        self._segments = self._clip_indices = ()
+        self._axis = None
+        self._source_bounds = [(None, None), (None, None)]
+        self._source_x = self._source_y = None
+        self.clear()
 
-    def set_segments(self, segments):
-        self._prepare_source(segments)
+    def _prepare_source(self, segments, wavelength_axes):
+        self._segments = tuple(segments)
+        key = tuple(id(s.x) for s in self._segments) if wavelength_axes is not None else None
+        axis = wavelength_axes.get(key) if wavelength_axes is not None else None
+        if axis is None:
+            axis = _WavelengthAxis(self._segments)
+            if wavelength_axes is not None:
+                wavelength_axes[key] = axis
+        self._axis = axis
+        self._source_x = axis.values
+        self._source_y = _join_values((s.y for s in self._segments), axis.indices)
+        # A GL job may still be reading the joined copies after zoom or removal.
+        self._source_y.setflags(write=False)
+        valid = np.isfinite(self._source_x) & np.isfinite(self._source_y)
+        count = np.count_nonzero(valid)
+        if count and count == len(valid) - len(self._segments):
+            # Only separators are missing. All wavelengths contribute to bounds.
+            self._dense_runs = sum(bool(len(x)) for x in axis.sources) >= 16
+            self._source_bounds = [axis.extent, (float(np.fmin.reduce(self._source_y)),
+                                                 float(np.fmax.reduce(self._source_y)))]
+        else:
+            self._dense_runs = np.count_nonzero(valid[1:] & ~valid[:-1]) + int(valid[:1].any()) >= 16
+            self._source_bounds = [
+                (float(values.min(where=valid, initial=np.inf)), float(values.max(where=valid, initial=-np.inf)))
+                for values in (self._source_x, self._source_y)
+            ] if count else [(None, None), (None, None)]
+
+    def stroke_geometry(self):
+        if (self._source_x is None or self._clip_indices != self._axis.indices
+                or self._source_bounds[0][0] is None):
+            return None
+        return (*self._source_bounds, self._dense_runs)
+
+    def set_segments(self, segments, wavelength_axes=None):
+        self._prepare_source(segments, wavelength_axes)
         self._clip_indices = None
         self.viewRangeChanged()
 
@@ -144,7 +196,7 @@ class _ViewportCurve(pg.PlotCurveItem):
         self.screen_cache = cache_curve_image(self, screen_error=0.25 if isinstance(self, _MulticolorViewportCurve) else 0.0)
 
     def dataBounds(self, ax, frac=1.0, orthoRange=None):
-        if frac >= 1.0 and orthoRange is None:
+        if self._source_x is None or (frac >= 1.0 and orthoRange is None):
             return self._source_bounds[ax]
         values, other = ((self._source_x, self._source_y) if ax == 0
                          else (self._source_y, self._source_x))
@@ -166,26 +218,26 @@ class _ViewportCurve(pg.PlotCurveItem):
         self.viewRangeChanged()
 
     def viewRangeChanged(self, *_args):
+        if self._axis is None:
+            return
         view = self.getViewBox()
-        if not self._clip_enabled or not isinstance(view, pg.ViewBox) or view.autoRangeEnabled()[0]:
-            indices = tuple((0, len(segment.x)) for segment in self._segments)
-        else:
+        indices = self._axis.indices
+        if self._clip_enabled and isinstance(view, pg.ViewBox) and not view.autoRangeEnabled()[0]:
             left, right = view.viewRange()[0]
             margin = abs(view.viewPixelSize()[0]) * (self.opts["pen"].widthF() + 2)
             left, right = left - margin, right + margin
-            # Include the stroke width and neighbouring samples at viewport edges.
-            # Never search across wavelength resets or remove NaN separators.
-            indices = tuple(
-                (max(0, int(np.searchsorted(segment.x, left, side="left")) - 2),
-                 min(len(segment.x), int(np.searchsorted(segment.x, right, side="right")) + 2))
-                if ordered else (0, len(segment.x))
-                for segment, ordered in zip(self._segments, self._ordered_x)
-            )
+            if left > self._axis.extent[0] or right < self._axis.extent[1]:
+                # Include neighbours at the stroke edges. Never search across resets.
+                indices = tuple(
+                    (max(0, int(np.searchsorted(segment.x, left, side="left")) - 2),
+                     min(len(segment.x), int(np.searchsorted(segment.x, right, side="right")) + 2))
+                    if ordered else (0, len(segment.x))
+                    for segment, ordered in zip(self._segments, self._axis.ordered)
+                )
         if indices == self._clip_indices:
             return
         self._clip_indices = indices
-        if all(start == 0 and end == len(segment.x)
-               for segment, (start, end) in zip(self._segments, indices)):
+        if indices == self._axis.indices:
             x, y = self._source_x, self._source_y
         else:
             x, y = _join_segments(self._segments, indices)
@@ -195,18 +247,36 @@ class _ViewportCurve(pg.PlotCurveItem):
 class _MulticolorViewportCurve(_ViewportCurve):
     """One scene item/image for many colors; retain native per-color export painting."""
 
-    def __init__(self, groups, *, width):
+    def __init__(self, groups, *, width, wavelength_axes=None):
         self._colored_groups = tuple(groups)
         self._components_cache = None
         self._native_curves = None
         self._line_width = width
-        super().__init__((s for g in groups for s in g.segments), pen=pg.mkPen("black", width=width))
+        super().__init__((s for g in groups for s in g.segments), wavelength_axes=wavelength_axes,
+                         pen=pg.mkPen("black", width=width))
 
-    def set_groups(self, groups):
+    def release_source(self):
+        self._colored_groups = ()
+        self._components_cache = self._native_curves = None
+        super().release_source()
+
+    def set_groups(self, groups, wavelength_axes=None):
         self._colored_groups = tuple(groups)
         self._components_cache = None
         self._native_curves = None
-        self.set_segments(s for g in groups for s in g.segments)
+        self.set_segments((s for g in groups for s in g.segments), wavelength_axes)
+
+    def stroke_runs(self):
+        """Vertex counts include the NaN separating each clipped spectrum."""
+        slices = iter(self._clip_indices) if self._clip_indices is not None else None
+        runs = []
+        for group in self._colored_groups:
+            size = 0
+            for segment in group.segments:
+                start, end = next(slices) if slices is not None else (0, len(segment.x))
+                size += end - start + 1
+            runs.append((size, group.color.getRgbF()))
+        return tuple(runs)
 
     def _components(self):
         key = self._clip_indices
@@ -444,6 +514,7 @@ class SpectrumPlotPanel(QWidget):
         if dual:
             axes["right"] = DecimalAxisItem("right")
         self.plot = pg.PlotWidget(axisItems=axes)
+        configure_viewport(self.plot)
         self.plot.setMinimumSize(0, 0)
         if compact:
             # Label the uniformly spaced major ticks only; keep minor grid lines.
@@ -466,7 +537,7 @@ class SpectrumPlotPanel(QWidget):
         self.plot.showGrid(x=True, y=True, alpha=0.16)
         layout.addWidget(self.plot, 1)
         self.plot.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
-        self.plot.viewport().installEventFilter(self)
+        watch_viewport(self.plot, self)
         self.plot.installEventFilter(self)
         if dual:
             self.secondary = pg.ViewBox()
@@ -692,6 +763,7 @@ class SpectrumPlotPanel(QWidget):
         selected_keys: set[str] | None = None,
         hidden_keys=None,
         wavelength_range=(None, None),
+        wavelength_axes=None,
     ):
         view = self.plot.getViewBox()
         fit_x = (wavelength_range != self.wavelength_range or self._tight_x_range is None or view.autoRangeEnabled()[0]
@@ -702,7 +774,7 @@ class SpectrumPlotPanel(QWidget):
         self._all_secondary_groups = list(secondary or ())
         self._hidden_keys = set(hidden_keys or ())
         self._visible_groups()
-        self._curve_items = self._sync_items(self._group_items)
+        self._curve_items = self._sync_items(self._group_items, wavelength_axes=wavelength_axes)
         self._highlight_items = self._sync_items(self._highlight_groups, highlight=True)
         self._emphasis_items = self._sync_items(self._emphasis_groups, emphasis=True)
         if fit_x:
@@ -726,7 +798,7 @@ class SpectrumPlotPanel(QWidget):
         if fit_x:
             self._fit_x_range()
 
-    def _sync_items(self, existing, *, highlight=False, emphasis=False):
+    def _sync_items(self, existing, *, highlight=False, emphasis=False, wavelength_axes=None):
         if emphasis:
             return self._sync_emphasis_items(existing)
         selected_keys = self._selected_keys
@@ -773,13 +845,14 @@ class SpectrumPlotPanel(QWidget):
                         items.append(item)
                         continue
                     if previous is None:
-                        item = _MulticolorViewportCurve(visible, width=5.0 if highlight else 1.8)
+                        item = _MulticolorViewportCurve(visible, width=5.0 if highlight else 1.8,
+                                                        wavelength_axes=wavelength_axes)
                         view.addItem(item, ignoreBounds=highlight)
                         item.cache_screen_image()
                     else:
                         item = previous[1]
                         if previous[0] != signature:
-                            item.set_groups(visible)
+                            item.set_groups(visible, wavelength_axes)
                     z = (20 if highlight else 0) + batch / (max(slots.values()) + 1)
                     item.setZValue(z)
                     item.screen_cache.image_item.setZValue(z)
@@ -805,7 +878,7 @@ class SpectrumPlotPanel(QWidget):
                     if previous is not None:
                         self._remove_curve(previous[1])
                     item = self._add_group(view, CurveGroup(group.key, group.color, segments),
-                                           highlight=highlight)
+                                           highlight=highlight, wavelength_axes=wavelength_axes)
                     existing[key] = signature, item
                 item = existing[key][1]
                 # Replacing one group must not change which wafer paints on top.
@@ -883,13 +956,14 @@ class SpectrumPlotPanel(QWidget):
         *,
         pen_style=Qt.PenStyle.SolidLine,
         highlight=False,
+        wavelength_axes=None,
     ):
         if not group.segments:
             return pg.PlotCurveItem()
         curve_color = QColor(group.color)
         curve_color.setAlpha(255)
         pen = pg.mkPen(curve_color, width=5.0 if highlight else 1.8, style=pen_style)
-        item = _ViewportCurve(group.segments, pen=pen)
+        item = _ViewportCurve(group.segments, pen=pen, wavelength_axes=wavelength_axes)
         if highlight:
             item.setZValue(20)
         view.addItem(item, ignoreBounds=highlight)
@@ -908,6 +982,8 @@ class SpectrumPlotPanel(QWidget):
             self._emphasis_items = self._sync_items(self._emphasis_groups, emphasis=True)
 
     def _remove_curve(self, item):
+        if not isinstance(item, _ViewportCurve):
+            return  # Empty group placeholder was never attached to a view.
         if item.screen_cache is not None:
             item.screen_cache.dispose()
         if self._secondary_emphasis is not None and item.getViewBox() is self._secondary_emphasis:
@@ -916,6 +992,7 @@ class SpectrumPlotPanel(QWidget):
             self.secondary.removeItem(item)
         else:
             self.plot.getPlotItem().removeItem(item)
+        item.release_source()
 
     def _scene_clicked(self, event):
         navigation_click, self._navigation_click = self._navigation_click, False

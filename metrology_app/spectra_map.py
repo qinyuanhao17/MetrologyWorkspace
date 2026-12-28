@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .appearance import fit_window_to_screen, style_titlebar
+from .plotting.gpu import configure_viewport
 from .settings import apply_theme as apply_window_theme, get_settings, theme_stylesheet
 from .sme_spectra import SpectrumFile, natural_key
 from .appearance import SELECTION_HIGHLIGHT_COLOR
@@ -144,6 +145,7 @@ class WaferPointPlot(QWidget):
         view = _PointSelectionViewBox()
         view.rectangleSelected.connect(self._rectangle_selected)
         self.plot = pg.PlotWidget(viewBox=view)
+        configure_viewport(self.plot)
         self.plot.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.plot.setFixedSize(DEFAULT_PLOT_SIZE, DEFAULT_PLOT_SIZE)
         self.plot.setToolTip("Left-drag to select points. Shift-drag or Ctrl-drag adds points. "
@@ -369,7 +371,9 @@ class WaferPointPlot(QWidget):
 
     def set_checked(self, checked_keys):
         self._checked_keys = set(checked_keys)
-        for point, keys in zip(self.scatter.points(), self._spot_keys):
+        points = self.scatter.points()
+        changes = []
+        for index, (point, keys) in enumerate(zip(points, self._spot_keys)):
             count = sum(key in self._checked_keys for key in keys)
             state = "Checked" if count == len(keys) else ("Mixed" if count else "Unchecked")
             color = self._checked_color if count else "#D6D9DE"
@@ -386,8 +390,24 @@ class WaferPointPlot(QWidget):
                 continue
             data = {**data, "state": state, 'highlighted': highlighted}
             point.setData(data)
-            point.setBrush(pg.mkBrush(HIGHLIGHT_COLOR if highlighted else color))
-            point.setPen(pg.mkPen('#202020' if active else '#A8ADB5', width=.8))
+            changes.append((index, HIGHLIGHT_COLOR if highlighted else color, active))
+        if len(changes) > 1 and len(changes) * 4 >= len(points):
+            # Upload the marker atlas once for a bulk edit. Share identical
+            # styles so each die does not allocate its own atlas entry.
+            brushes = {color: pg.mkBrush(color) for color in {c for _, c, _ in changes}}
+            pens = {active: pg.mkPen('#202020' if active else '#A8ADB5', width=.8)
+                    for active in (True, False)}
+            outlines = [p.pen() for p in points]
+            fills = [p.brush() for p in points]
+            for index, color, active in changes:
+                outlines[index], fills[index] = pens[active], brushes[color]
+            self.scatter.setPen(outlines, update=False)
+            self.scatter.setBrush(fills)
+        else:
+            for index, color, active in changes:
+                point = points[index]
+                point.setBrush(pg.mkBrush(color))
+                point.setPen(pg.mkPen('#202020' if active else '#A8ADB5', width=.8))
         self._update_summary()
 
     def set_highlighted(self, keys):

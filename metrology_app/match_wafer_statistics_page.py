@@ -62,6 +62,7 @@ class MatchWaferStatisticsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.result = None
+        self._statistics_snapshot = None
         self.data_point_edits = None
         self.layouts = {}
         self.label_options = {"pad": True, "lot": True}
@@ -90,7 +91,9 @@ class MatchWaferStatisticsPage(QWidget):
         layout.addWidget(self.stack)
 
     def clear(self):
+        self._render_timer.stop()
         self.result = None
+        self._statistics_snapshot = None
         self.rendered_parameters = ()
         self.plots_by_parameter = {}
         self.parameter_areas = {}
@@ -104,6 +107,7 @@ class MatchWaferStatisticsPage(QWidget):
 
     def set_result(self, result, data_point_edits=None, layouts=None):
         self.result = result
+        self._statistics_snapshot = None
         self.data_point_edits = data_point_edits
         self.layouts = dict(layouts or {})
         self._dirty = True
@@ -174,12 +178,16 @@ class MatchWaferStatisticsPage(QWidget):
             self._render_timer.start()
 
     def render(self):
+        self._render_timer.stop()
+        if not self._dirty:
+            return
         self._dirty = False
         old = self.scroll.takeWidget()
         if old is not None:
             old.deleteLater()
         self.plots_by_parameter = {}
         self.parameter_areas = {}
+        self.parameter_cards = {}
         if self.result is None:
             self.stack.setCurrentWidget(self.empty)
             return
@@ -188,7 +196,12 @@ class MatchWaferStatisticsPage(QWidget):
             self.empty.setText("Check at least one Parameter mapping.")
             self.stack.setCurrentWidget(self.empty)
             return
-        spans = self._statistics_spans()
+        # One snapshot per published result. Legend, label and bar/line
+        # changes only affect presentation, never the underlying row groups.
+        if self._statistics_snapshot is None:
+            spans = self._statistics_spans()
+            self._statistics_snapshot = (spans, self._series_statistics(spans) if spans else {})
+        spans, stats = self._statistics_snapshot
         if not spans:
             self.empty.setText("No included measurements are available for Wafer statistics.")
             self.stack.setCurrentWidget(self.empty)
@@ -197,7 +210,6 @@ class MatchWaferStatisticsPage(QWidget):
         outer = QVBoxLayout(content)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
-        stats = self._series_statistics(spans)
         caption_spans = self._caption_spans(spans)
         self._span_count = len(spans)
         metrics = QFontMetricsF(self.font())

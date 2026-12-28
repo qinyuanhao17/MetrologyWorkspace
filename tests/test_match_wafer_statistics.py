@@ -52,6 +52,26 @@ class MatchWaferStatisticsTests(unittest.TestCase):
         self.window.set_raw_frame(raw)
         configure_match_fixture(self.window, *mappings)
 
+    def test_returning_to_statistics_keeps_plots_until_new_result(self):
+        self.load(second=False)
+        window = self.window
+        window.run_analysis()
+        page = window.match_statistics_page
+        window.results_tabs.setCurrentWidget(page)
+        original = page.plots_by_parameter["CD"]
+        window.results_tabs.setCurrentIndex(0)
+        window.results_tabs.setCurrentWidget(page)
+        self.assertIs(page.plots_by_parameter["CD"], original)
+        from unittest.mock import patch
+        with patch.object(page, "_series_statistics", wraps=page._series_statistics) as compute:
+            page.set_raw_legend("Source")
+            page.render()
+            compute.assert_not_called()
+            page.set_result(window.result)
+            page.render()
+            compute.assert_called_once()
+        self.assertIsNot(page.plots_by_parameter["CD"], original)
+
     def test_manual_spacing_is_independent_of_long_wafer_labels(self):
         window = self.window
         values = np.arange(80, dtype=float)

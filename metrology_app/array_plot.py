@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from dataclasses import dataclass, replace
+from hashlib import sha256
 
 import numpy as np
 import pandas as pd
@@ -35,7 +36,7 @@ class ArrayOptions:
 
 
 def prepare_array(frame, selection, options, progress=lambda *_: None, cancelled=lambda: False,
-                  *, grid_resolution=None):
+                  *, grid_resolution=None, previous_surfaces=None):
     wafers, metrics = selection["wafers"], selection["metrics"]
     if not wafers or not metrics:
         raise ValueError("Select at least one wafer and one parameter in the Data tab.")
@@ -121,9 +122,20 @@ def prepare_array(frame, selection, options, progress=lambda *_: None, cancelled
 
     def interpolate_batch(batch):
         values = np.column_stack([scene["layer"]["value"].to_numpy(float) for scene in batch])
-        surfaces = prepare_surfaces(batch[0]["layer"][["x", "y"]].to_numpy(float),
-                                    values, batch[0]["options"])
-        return batch, surfaces
+        xy = batch[0]["layer"][["x", "y"]].to_numpy(float)
+        opt = batch[0]["options"]
+        if previous_surfaces is not None:
+            # A multi-output solve depends on the entire ordered batch. Only
+            # reuse its numeric arrays. Rows, Die labels and scales stay fresh.
+            key = (batch[0]["wafer"], tuple(s["metric"] for s in batch),
+                   opt.center_x, opt.center_y, opt.radius, opt.rotation, opt.flip,
+                   opt.fill_edge, opt.resolution, opt.smoothing,
+                   sha256(xy.tobytes()).digest(), sha256(values.tobytes()).digest())
+            for index, scene in enumerate(batch):
+                scene["surface_key"] = (key, index)
+            if all(s["surface_key"] in previous_surfaces for s in batch):
+                return batch, [previous_surfaces[s["surface_key"]] for s in batch]
+        return batch, prepare_surfaces(xy, values, opt)
 
     jobs = list(batches.values())
     # Each wafer is an independent numerical solve; SciPy releases the GIL while

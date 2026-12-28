@@ -23,6 +23,22 @@ class SettingsDialog(QDialog):
         self.theme.addItem("Dark", "dark")
         self.theme.addItem("Light", "light")
         form.addRow("Theme", self.theme)
+        self.gpu_acceleration = QCheckBox("GPU acceleration (OpenGL)")
+        self.gpu_acceleration.setToolTip(
+            "Use OpenGL for open and new interactive charts, spectra, wafer and die maps. "
+            "Uses standard rendering if OpenGL is unavailable. Calculations and exports are unchanged."
+        )
+        form.addRow("Chart rendering", self.gpu_acceleration)
+
+        from .curve_workers import render_limit
+        self.cpu_processes = QComboBox()
+        self.cpu_processes.addItem(f"Auto ({render_limit('auto')})", "auto")
+        for count in range(1, 9):
+            self.cpu_processes.addItem(str(count), count)
+        self.cpu_processes.setToolTip(
+            "Shared maximum for background CPU chart rendering, including GPU fallback. "
+            "Does not change SME import or export settings.")
+        form.addRow("Max CPU render processes", self.cpu_processes)
 
         self.resolution = QComboBox()
         self.resolution.addItems(["Standard", "High", "Ultra"])
@@ -126,6 +142,9 @@ class SettingsDialog(QDialog):
 
     def _update_from(self, settings):
         self._settings_before = settings
+        limit = settings.get("cpu_render_processes")
+        self.cpu_processes.setCurrentIndex(limit if type(limit) is int and 1 <= limit <= 8 else 0)
+        self.gpu_acceleration.setChecked(settings.get("gpu_acceleration") is True)
         self.theme.setCurrentIndex(max(0, self.theme.findData(settings.get("theme", "dark"))))
         self.resolution.setCurrentIndex(max(0, self.resolution.findText(settings.get("resolution", "High"))))
         self.color_map.setCurrentIndex(max(0, self.color_map.findData(settings.get("color_map", "turbo"))))
@@ -156,6 +175,8 @@ class SettingsDialog(QDialog):
             low = max(0.0, high - 0.03)
         return {
             "theme": self.theme.currentData(),
+            "gpu_acceleration": self.gpu_acceleration.isChecked(),
+            "cpu_render_processes": self.cpu_processes.currentData(),
             "resolution": self.resolution.currentText(),
             "color_map": self.color_map.currentData(),
             "color_range_low": round(low, 4),

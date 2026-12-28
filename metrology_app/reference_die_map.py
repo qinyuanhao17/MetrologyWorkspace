@@ -7,6 +7,7 @@ from PyQt6.QtCore import QEvent, QPointF, Qt
 from PyQt6.QtWidgets import QCheckBox, QLabel, QMenu
 
 from .bias_die_map import DieMapPoint
+from .plotting.gpu import watch_viewport
 from .plotting.selection import add_selection_actions
 from .reference_alignment import MM_PER_COORDINATE_UNIT
 from .selection_script import canonical_die
@@ -56,7 +57,7 @@ class _AlignmentWaferPlot(WaferPointPlot):
     def __init__(self, title, restore_at):
         super().__init__(title)
         self._restore_at = restore_at
-        self.plot.viewport().installEventFilter(self)
+        watch_viewport(self.plot, self)
         self.selection.setSize(REF_MARKER_SIZE + 4)
         self.raw_markers = pg.ScatterPlotItem(
             size=self.scatter.opts["size"], symbol="o", antialias=True,

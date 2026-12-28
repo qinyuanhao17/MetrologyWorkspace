@@ -55,6 +55,10 @@ class TrendOrderTests(unittest.TestCase):
 
     def test_independent_correlation_applies_radius_from_local_group_settings(self):
         window = CorrelationWindow()
+        # Destroy the hidden chart's Qt layout before Python collects its legend labels.
+        from PyQt6.QtCore import QCoreApplication, QEvent
+        self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+        self.addCleanup(window.deleteLater)
         window.document.force_close = True
         self.addCleanup(window.close)
         ref, raw = interleaved_sources()

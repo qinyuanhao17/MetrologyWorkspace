@@ -245,6 +245,7 @@ class SpectraLoadThread(QThread):
         self.read_threads = min(4, logical_cpus or 1)
         self.active_compression_threads = 0
         self.workbook_samples = {}
+        self.packed_versions = set()
 
     def run(self):
         last_progress = 0.0
@@ -272,10 +273,13 @@ class SpectraLoadThread(QThread):
             )
             if self.pack_workbook and result.spectra and not result.cancelled:
                 from .spectra_workbook import compression_workers, encode_sources
-                self.active_compression_threads = compression_workers(self.compression_threads, len(result.spectra))
-                self.workbook_samples = encode_sources(
-                    result.spectra, cancelled=self.isInterruptionRequested, workers=self.active_compression_threads,
-                    progress=preparation_progress)
+                pending = tuple(s for s in result.spectra
+                                if (s.key, s.size_bytes, s.mtime_ns) not in self.packed_versions)
+                if pending:
+                    self.active_compression_threads = compression_workers(self.compression_threads, len(pending))
+                    self.workbook_samples = encode_sources(
+                        pending, cancelled=self.isInterruptionRequested, workers=self.active_compression_threads,
+                        progress=preparation_progress)
             if result.cancelled or self.isInterruptionRequested():
                 self.workbook_samples = {}
                 result = LoadResult((), (), True)
@@ -905,6 +909,13 @@ class SpectraViewerWindow(QMainWindow):
         self._load_replace = replace
         self._load_cancel_requested = False
         self._loader = SpectraLoadThread(folders, self)
+        if not replace and self._loader.pack_workbook:
+            # SpectrumCatalog.merge keeps the original object for these files.
+            cache = getattr(self, "_workbook_samples", {})
+            self._loader.packed_versions = {
+                (s.key, s.size_bytes, s.mtime_ns) for s in self.catalog.spectra
+                if (s.key, id(s)) in cache
+            }
         self._loader.progress.connect(self._show_progress)
         self._loader.preparation_progress.connect(self._show_preparation_progress)
         self._loader.completed.connect(self._loading_completed)
@@ -978,6 +989,12 @@ class SpectraViewerWindow(QMainWindow):
         self.cancel_load.setVisible(False)
         self.progress.setVisible(False)
 
+    def _prune_workbook_samples(self):
+        cache = getattr(self, "_workbook_samples", None)
+        if cache:
+            live = {(s.key, id(s)) for s in self.catalog.spectra}
+            self._workbook_samples = {key: record for key, record in cache.items() if key in live}
+
     def apply_load_result(self, result: LoadResult, *, replace: bool, allow_empty_replace=False, folders=()):
         if result.cancelled:
             return
@@ -1027,6 +1044,7 @@ class SpectraViewerWindow(QMainWindow):
             self.spec_save_actions["embedded"].setEnabled(not self._unavailable_paths)
             if report.added or report.replaced:
                 self._plot_revision += 1
+        self._prune_workbook_samples()
         self.status.clear()
         self._rebuild_tree()
         self.add_spectra_action.setEnabled(bool(self.catalog.spectra))
@@ -1839,6 +1857,7 @@ class SpectraViewerWindow(QMainWindow):
     def delete_selected_tree(self):
         if self._loader is not None or not self.catalog.remove(self._selected_keys):
             return
+        self._prune_workbook_samples()
         remaining = {source.key for source in self.catalog.spectra}
         self._checked_keys.intersection_update(remaining)
         self._apply_highlights(self.highlighted_keys & remaining)
@@ -2457,6 +2476,14 @@ class SpectraViewerWindow(QMainWindow):
         return "?" if angle is None else f"{float(angle):g}°"
 
     def _refresh_plots(self):
+        if getattr(self, "_viewport_revision", None) != self._plot_revision:
+            from .plotting.gpu import configure_viewport
+            dense = sum(channel.numeric.size for source in self.catalog.spectra
+                        for channel in source.channels) > 1_000_000
+            for panel in (*self.plot_panels.values(), *self.mueller_panel.mij_plots.values()):
+                if vars(panel.plot).get("_shared_strokes", False) != dense:
+                    configure_viewport(panel.plot, shared_strokes=dense)
+            self._viewport_revision = self._plot_revision
         self._refresh_tree_visibility()
         if self._pending_plot_updates:
             self._cancel_plot_paints()
@@ -2547,10 +2574,13 @@ class SpectraViewerWindow(QMainWindow):
         wavelength_range = self._mueller_wavelength_range
         signatures["mueller"] += (wavelength_range,)
         changed_panels = []
+        # Retain shared wavelength buffers only for this batch. Discarding
+        # pending updates also drops the index on a cancelled Check All.
+        wavelength_axes = {}
 
         def update_panel(panel, primary, secondary=None, wavelength_range=(None, None)):
             if large:
-                self._pending_plot_updates[panel] = (primary, secondary, wavelength_range)
+                self._pending_plot_updates[panel] = (primary, secondary, wavelength_range, wavelength_axes)
             else:
                 panel.set_curves(primary(), secondary=secondary() if secondary else None, selected_keys=selected,
                                  hidden_keys=self._hidden_channel_keys, wavelength_range=wavelength_range)
@@ -2637,6 +2667,12 @@ class SpectraViewerWindow(QMainWindow):
         self._cancel_plot_paints(discard_updates=False)
         if self.isVisible() and large:
             self._pending_plot_paints = list(dict.fromkeys((*remaining, *panels)))
+            # Normalized Mueller traces often require the CPU rasterizer.
+            # Start those jobs early so process startup overlaps GL drawing.
+            mueller = self.mueller_panel.mij_plots
+            if vars(mueller["M00"].plot).get("_gpu_strokes", False):
+                early = {mueller["M00"], mueller["M11"]}
+                self._pending_plot_paints.sort(key=lambda panel: panel not in early)
             self._plot_status_base = self.status.text()
             self._plot_paint_total = len(self._pending_plot_paints)
             for panel in self._pending_plot_paints:
@@ -2680,10 +2716,10 @@ class SpectraViewerWindow(QMainWindow):
                     panel.set_hidden_keys(self._hidden_channel_keys)
                     panel.set_selected_keys(self._selected_keys)
                 else:
-                    primary, secondary, wavelength_range = update
+                    primary, secondary, wavelength_range, wavelength_axes = update
                     panel.set_curves(primary(), secondary=secondary() if secondary else None,
                                      selected_keys=self._selected_keys, hidden_keys=self._hidden_channel_keys,
-                                     wavelength_range=wavelength_range)
+                                     wavelength_range=wavelength_range, wavelength_axes=wavelength_axes)
                 floating = self.floating_plot_windows.get(self._window_source(panel))
                 if floating is not None and not sip.isdeleted(floating):
                     floating.sync_from(panel)

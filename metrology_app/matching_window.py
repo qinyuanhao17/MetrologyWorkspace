@@ -6229,7 +6229,7 @@ class MatchingWindow(QMainWindow):
             bias_plot.plot(
                 row,
                 bias,
-                broadcast_uniform_symbols=True,
+                antialias=True, broadcast_uniform_symbols=True,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
                 cache_solid=len(row) >= 10000,
@@ -6256,7 +6256,7 @@ class MatchingWindow(QMainWindow):
             bias_percent_plot.plot(
                 row,
                 bias_percent,
-                broadcast_uniform_symbols=True,
+                antialias=True, broadcast_uniform_symbols=True,
                 connect="finite",
                 pen=pg.mkPen("#4f8bd6", width=TREND_LINE_WIDTH),
                 cache_solid=len(row) >= 10000,
@@ -6470,6 +6470,7 @@ class MatchingWindow(QMainWindow):
             legend.setLabelTextColor("#30343b")
             for name, values, color in zip(labels, (raw_values, reference), ("#5b9bd5", "#ed7d31")):
                 curve = trend_plot.plot(row, values, pen=pg.mkPen(color, width=TREND_LINE_WIDTH),
+                    cache_solid=True, antialias=True,
                     broadcast_uniform_symbols=True, symbol="o", symbolSize=TREND_MARKER_SIZE,
                     symbolBrush=color, symbolPen=None, name=escape(name))
                 curve.opts["name"] = name

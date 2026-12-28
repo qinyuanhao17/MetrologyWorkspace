@@ -91,7 +91,18 @@ class ReferenceAnalysisPages(CorrelationWindow):
                 if 0 <= at < len(keys) and keys[at] in originals:
                     matched[row] = originals[keys[at]]
             offset += len(keys)
+        # Excluding the last point in a group changes the selector's shape.
+        # Only resume previously drawn pages, never apply pending user choices.
+        drawn = [page for page in (self.correlation_page, self.sequence_page)
+                 if page.has_drawn_once and not page.selector.pending_draw
+                 and page.stack.currentWidget() is page.interactive_scroll]
         changed = self.owner.change_analysis_rows(set(matched.values()), checked)
+        if changed:
+            for page in drawn:
+                if page.selector.pending_draw and page.selector.selected_cells():
+                    self._redraw_after_chart_edit(page, {
+                        "enabled": True, "cells": tuple(page.selector.selected_cells())
+                    })
         return {row for row, position in matched.items() if position in changed}
 
     def _build_reference_sheet_card(self):

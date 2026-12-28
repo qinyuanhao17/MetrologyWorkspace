@@ -430,9 +430,13 @@ class MainWindow(QMainWindow):
         widget.move(x, y)
 
     def open_settings(self):
+        gpu_before = get_settings().get("gpu_acceleration")
         dialog = SettingsDialog(self)
         if dialog.exec():
             self.apply_settings()
+            if get_settings().get("gpu_acceleration") != gpu_before:
+                from .plotting.gpu import refresh_viewports
+                refresh_viewports(QApplication.allWidgets())
 
     def apply_settings(self):
         from .workspace_document import apply_recovery_settings

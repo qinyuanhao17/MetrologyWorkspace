@@ -97,6 +97,9 @@ class StaticWaferTests(unittest.TestCase):
         baseline = page._source_baselines[source_index]
         row = int(panel.point_rows()[10])
         before_stats = panel.source["stats"]
+        with patch.object(panel.scatter, "setData", wraps=panel.scatter.setData) as upload:
+            panel.refresh_point_visibility()
+            upload.assert_not_called()
         center = panel.mapToScene(QPointF(*panel._pixel_positions[10]))
         position = page.scroll.mapFromScene(center)
         QTest.mouseDClick(page.scroll.viewport(), Qt.MouseButton.LeftButton, pos=position)

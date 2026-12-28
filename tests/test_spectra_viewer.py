@@ -91,6 +91,22 @@ def make_spectrum(die, *, wafer="W1", lot="L1", pad="P1"):
 
 
 class SpectraViewerTreeTests(unittest.TestCase):
+    def test_uncheck_releases_retired_buffers_before_garbage_collection(self):
+        spectra = tuple(make_spectrum(1, wafer=f"W{i:02}") for i in range(40))
+        self.window.apply_load_result(LoadResult(spectra, ()), replace=True)
+        self.window.check_all_spectra()
+        panel = self.window.plot_panels["S"]
+        items = tuple(panel._curve_items)
+        self.assertTrue(items)
+        self.window.uncheck_all_spectra()
+        for item in items:
+            self.assertIsNone(item.xData)
+            self.assertIsNone(item._source_x)
+            self.assertFalse(item._segments)
+        self.window.check_all_spectra()
+        self.assertEqual(len(self.window.checked_spectra()), len(spectra))
+        self.assertTrue(all(item.xData.size for item in panel._curve_items))
+
     def test_hiding_and_restoring_a_batched_channel_retains_its_source_buffers(self):
         spectra = tuple(make_spectrum(1, wafer=f"W{i:02}") for i in range(40))
         self.window.apply_load_result(LoadResult(spectra, ()), replace=True)
@@ -396,6 +412,28 @@ class SpectraViewerTreeTests(unittest.TestCase):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_dirty_check_compares_spectra_controls_before_encoding_same_sources(self):
+        from unittest.mock import patch
+        self.window.document.mark_clean()
+        self.assertFalse(self.window.document.is_dirty())
+        with patch("metrology_app.spectra_workbook.encode_sources", side_effect=AssertionError("encoding")):
+            self.window.check_all_spectra()
+            self.assertTrue(self.window.document.is_dirty())
+        self.window.document.mark_clean()
+        self.assertFalse(self.window.document.is_dirty())
+        self.window._workbook_samples.clear()
+        with patch("metrology_app.spectra_workbook._encode_source", side_effect=AssertionError("compression")):
+            self.window.uncheck_all_spectra()
+            self.assertTrue(self.window.document.is_dirty())
+
+    def test_new_spectra_mark_document_dirty_without_compressing_on_check(self):
+        from unittest.mock import patch
+        self.window.check_all_spectra()
+        with patch("metrology_app.spectra_workbook._encode_source", side_effect=AssertionError("compression")):
+            self.assertTrue(self.window.document.is_dirty())
+        saved = self.window.workspace_snapshot()
+        self.assertTrue(saved.frames["spectra"]["samples"].str.len().gt(0).all())
 
     def test_legend_hide_all_preserves_checks_selection_axes_and_other_sections(self):
         reference = make_spectrum(3, wafer="Reflectance")
@@ -1162,6 +1200,14 @@ class SpectraViewerTreeTests(unittest.TestCase):
             turns += 1
         self.assertFalse(self.window.plot_render_pending)
         self.assertGreater(turns, 1)
+        n = self.window.plot_panels["N"]._curve_items[0]
+        c = self.window.plot_panels["C"]._curve_items[0]
+        self.assertTrue(np.shares_memory(n.xData, c.xData))
+        self.assertFalse(np.shares_memory(n.yData, c.yData))
+        self.assertTrue(x.flags.writeable)
+        self.window.plot_panels["N"].plot.setXRange(10, 25, padding=0)
+        self.assertLess(len(n.xData), len(x))
+        np.testing.assert_array_equal(c.xData, np.r_[x, np.nan])
 
     def test_rapid_dense_check_changes_keep_only_the_latest_spectra(self):
         spectra = []
@@ -2188,6 +2234,44 @@ class SpectraViewerTreeTests(unittest.TestCase):
                 APP.processEvents()
                 self.assertTrue(all(s > 0 for s in splitter.sizes()))
         self.assertAlmostEqual(main.sizes()[0] / sum(main.sizes()), 1 / 8, delta=.01)
+
+    def test_shared_wavelengths_respect_metric_gaps_and_source_order(self):
+        from metrology_app.spectra_plots import _ViewportCurve
+
+        x = np.array([200., 300., 400.])
+        first = CurveSegment("A", x, np.array([1., 2., 3.]))
+        second = CurveSegment("B", x + 300, np.array([4., 5., 6.]))
+        axes = {}
+        full = _ViewportCurve((first, second), wavelength_axes=axes)
+        partial = _ViewportCurve((replace(first, y=np.array([np.nan, -1., 0.])),
+                                  replace(second, y=np.array([1., np.inf, np.nan]))), wavelength_axes=axes)
+        reversed_order = _ViewportCurve((second, first), wavelength_axes=axes)
+        self.assertTrue(np.shares_memory(full.xData, partial.xData))
+        self.assertEqual(full.dataBounds(0), (200., 700.))
+        self.assertEqual(partial.dataBounds(0), (300., 500.))
+        self.assertEqual(partial.dataBounds(1), (-1., 1.))
+        np.testing.assert_array_equal(reversed_order.xData, np.r_[second.x, np.nan, first.x, np.nan])
+        full.release_source()
+        np.testing.assert_array_equal(partial.xData, np.r_[first.x, np.nan, second.x, np.nan])
+
+    def test_full_spectra_view_defers_wavelength_search_until_zoom(self):
+        from unittest.mock import patch
+        from metrology_app.spectra_plots import _ViewportCurve
+        x = np.arange(5000., dtype=float)
+        first = CurveSegment("first", x, x + 1)
+        reverse = CurveSegment("second", x[::-1], x[::-1] + 2)
+        with patch("metrology_app.spectra_plots.np.diff", wraps=np.diff) as diff:
+            curve = _ViewportCurve((first, reverse), pen="b")
+            self.assertEqual(diff.call_count, 0)
+        view = self.window.plot_panels["N"].plot
+        view.addItem(curve)
+        view.setXRange(1000, 1200, padding=0)
+        curve.viewRangeChanged()
+        self.assertLess(len(curve.xData), 2 * len(x))
+        np.testing.assert_array_equal(curve.xData[-len(x)-1:-1], reverse.x)
+        view.setXRange(0, 5000, padding=0)
+        curve.viewRangeChanged()
+        np.testing.assert_array_equal(curve.xData, np.r_[x, np.nan, x[::-1], np.nan])
 
     def test_zoom_clips_each_spectrum_without_changing_gaps_bounds_or_source_samples(self):
         self.window.check_all_spectra()

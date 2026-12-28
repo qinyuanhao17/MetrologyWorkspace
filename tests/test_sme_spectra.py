@@ -41,6 +41,19 @@ def copy_verified_samples(destination):
 
 
 class SpectrumIdentityTests(unittest.TestCase):
+    def test_metric_availability_accepts_late_samples_and_skips_redundant_scans(self):
+        from unittest.mock import patch
+
+        data = np.array([[200., 0., np.nan], [300., np.nan, np.inf], [400., 1., 2.]])
+        channel = SpectrumChannel({}, data[:, 0], data, "ellipsometry")
+        with patch("metrology_app.sme_spectra.np.isfinite", wraps=np.isfinite) as scan:
+            psi = channel.series("psi")
+            scan.assert_not_called()
+        np.testing.assert_array_equal(psi, data[:, 1])
+        np.testing.assert_array_equal(channel.series("delta"), data[:, 2])
+        self.assertIsNone(SpectrumChannel({}, data[:2, 0], data[:2], "ellipsometry").series("delta"))
+        self.assertIsNone(SpectrumChannel({}, data[:0, 0], data[:0], "ellipsometry").series("psi"))
+
     def test_encrypted_files_are_reported_with_recovery_instructions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "encrypted.sme"

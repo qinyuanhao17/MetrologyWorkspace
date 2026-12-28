@@ -47,6 +47,56 @@ def synthetic_cdsem(path):
 
 
 class ReferenceSummaryTests(unittest.TestCase):
+    def test_trend_flag_and_uncheck_across_whole_wafer_groups(self):
+        import numpy as np
+        import pandas as pd
+
+        window = ReferenceSummaryWindow()
+        window.document.force_close = True
+        self.addCleanup(window.close)
+        window.show()
+        k = np.arange(1050)
+        frame = pd.DataFrame({"Wafer ID": [f"W{i // 350}" for i in k], "Die Seq": k % 350 + 1,
+                              "X(mm)": k % 25, "Y(mm)": k % 350 // 25, "Depth": k + 1})
+        alignment = window.alignment
+        alignment.ref.set_frame(frame.copy())
+        alignment.raw.set_frame(frame.copy())
+        alignment.link_aligned()
+        alignment.draw()
+        page = window.analysis.sequence_page
+        window.tabs.setCurrentWidget(page)
+        APP.processEvents()
+        page.selector.selectAll()
+        page.draw_button.click()
+
+        def settle():
+            for _ in range(500):
+                QTest.qWait(10)
+                if not page.background_render_pending and not page.input_refresh_timer.isActive():
+                    break
+            self.assertTrue(page.ready)
+            self.assertIs(page.stack.currentWidget(), page.interactive_scroll)
+            return page.plot_widgets[0].point_selection
+
+        points = settle()
+        chart = page.plot_widgets[0]
+        rows = set(range(350))
+        points.selected = points.tokens_for_rows(rows)
+        points._sync_shared_highlight()
+        edits = window.analysis._chart_edits
+        edits.set_flag(points.data_keys(points.selected), "1")
+        points = settle()
+        self.assertEqual(points.data_keys(points.selected), rows)
+        self.assertEqual(len(edits.uncheck(rows)), 350)
+        points = settle()
+        self.assertIs(page.plot_widgets[0], chart)
+        self.assertEqual(len(chart.getAxis("bottom").ticks), 700)
+        self.assertFalse(points.tokens_for_rows(rows))
+        self.assertFalse(edits.preview_rows)
+        self.assertFalse(any(plot.point_selection.selected for plot in page.plot_widgets))
+        self.assertEqual(len(edits.restore()), 350)
+        self.assertEqual(len(settle().tokens_for_rows(rows)), 350)
+
     def test_analysis_die_map_and_chart_flags_share_paired_rows(self):
         import pandas as pd
 

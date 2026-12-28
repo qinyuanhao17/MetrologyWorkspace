@@ -749,6 +749,10 @@ class SpectrumChannel:
         if index is None or index >= self.numeric.shape[1]:
             return None
         values = self.numeric[:, index]
+        # Most metrics start with a valid sample. Keep the complete column,
+        # including any later gaps, without scanning it just for availability.
+        if values.size and math.isfinite(values[0]):
+            return values
         return values if np.isfinite(values).any() else None
 
 

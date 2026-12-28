@@ -595,6 +595,22 @@ class WkbDocument:
         # Comparison is read-only. Normalize only the managed Correlation UI,
         # without copying its source tables and classification context twice.
         if snapshot is None:
+            if self.window.workspace_type == "spectra_viewer":
+                # Different source rows already prove an edit. Avoid serializing every
+                # new SME on the GUI thread just to update the title-bar asterisk.
+                previous = self.baseline.frames.get("spectra")
+                if previous is not None and "source" in previous:
+                    keys = [s.key for s in self.window.catalog.spectra]
+                    keys.extend(self.window._unavailable_paths)
+                    if keys != previous["source"].tolist():
+                        return True
+                    from .spectra_workbook import spectra_frame, ui_state
+                    if not _same_state({"ui": ui_state(self.window)}, self.baseline.states):
+                        return True
+                    # Undo can restore the controls while the same filenames
+                    # now hold different measurements. Verify those as well.
+                    return (self.baseline.frames.keys() != {"spectra"}
+                            or not frames_equal(spectra_frame(self.window), previous))
             if self.window.workspace_type == "match_workbook":
                 # Equality needs current values, not a second reconstruction of
                 # a validated MatchWorkbook. Formal Save/recovery captures keep

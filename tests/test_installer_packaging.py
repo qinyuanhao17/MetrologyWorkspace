@@ -1,11 +1,16 @@
 """Installer wrapping verifies the exact portable hash, version and clean payload."""
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 import zipfile
+
+import yaml
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -15,6 +20,28 @@ SPEC.loader.exec_module(BUILDER)
 
 
 class InstallerPackagingTests(unittest.TestCase):
+    def test_setup_applies_chart_choice_without_changing_other_preferences(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.yaml"
+            env = dict(os.environ, METROLOGY_SETTINGS_PATH=str(path), LOCALAPPDATA=folder)
+
+            def configure(mode):
+                return subprocess.run(
+                    [sys.executable, "main.py", "--setup-renderer", mode], env=env,
+                    capture_output=True, timeout=10,
+                ).returncode
+
+            self.assertEqual(configure("gpu"), 0)
+            self.assertIs(yaml.safe_load(path.read_bytes())["gpu_acceleration"], True)
+            previous = {"theme": "dark", "recent_wkbs": ["A.mwkb"], "cpu_render_processes": 3,
+                        "other_preference": [42], "gpu_acceleration": True}
+            path.write_text(yaml.safe_dump(previous), encoding="utf-8")
+            self.assertEqual(configure("cpu"), 0)
+            self.assertEqual(yaml.safe_load(path.read_bytes()), dict(previous, gpu_acceleration=False))
+            path.write_bytes(b"theme: [unfinished")
+            self.assertNotEqual(configure("gpu"), 0)
+            self.assertEqual(path.read_bytes(), b"theme: [unfinished")
+
     def archive(self, folder, *, version="4.0.1", extra=None):
         archive = Path(folder) / "portable.zip"
         with zipfile.ZipFile(archive, "w") as zipped:

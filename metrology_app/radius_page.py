@@ -22,6 +22,7 @@ from .plot import infer_wafer_geometry, set_panel_title
 from .radius_graphics import RadiusGrid
 from .plotting.axis_range import edit_axis_range
 from .wafer_graphics import PAGE_ZOOM_PERCENTAGES, StaticMapView
+from .plotting.gpu import watch_viewport
 from .settings import get_settings
 from .plotting.identity_labels import measurement_caption
 
@@ -156,7 +157,7 @@ class RadiusPage(QWidget):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-        self.scroll.viewport().installEventFilter(self)
+        watch_viewport(self.scroll, self)
         self.copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
         self.copy_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.copy_shortcut.activated.connect(self.copy_png)

@@ -23,7 +23,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFontMetricsF, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .appearance import (MAX_COPY_PIXELS, MAX_EXPORT_PIXELS, configure_resolution_combo,
@@ -35,6 +35,7 @@ from .data import die_sequence_column, number
 from .map_selector import MapSelector
 from .plotting import InteractivePlotWidget, PanelGrid, PlotPanel
 from .plotting.parameter_filter import ParameterFilterBar
+from .plotting.interactive import PlotScrollArea
 from .plotting.sequence_axis import (
     DieSequenceAxis, SpanLabelAxis, WaferSpacing, WaferWidthSpinBox,
     fit_tick_labels, space_wafer_plot, span_label_ticks,
@@ -164,7 +165,7 @@ class SequencePage(QWidget):
         self.compare_timer.setInterval(140)
         self.compare_timer.timeout.connect(self._apply_compare_changes)
         self.input_refresh_timer = QTimer(self, interval=180, singleShot=True)
-        self.input_refresh_timer.timeout.connect(self.draw_plot)
+        self.input_refresh_timer.timeout.connect(self.refresh_previous_selection)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 12, 10, 10)
@@ -181,7 +182,7 @@ class SequencePage(QWidget):
         self.select_button.clicked.connect(self.show_selector)
         toolbar.addWidget(self.select_button)
         self.draw_button = QPushButton("Draw selected", objectName="primary")
-        self.draw_button.clicked.connect(self.draw_plot)
+        self.draw_button.clicked.connect(self.start_draw)
         self.export_button = QPushButton("Export PNG")
         self.export_button.clicked.connect(self.export_png)
         self.copy_button = QPushButton("Copy PNG")
@@ -275,7 +276,7 @@ class SequencePage(QWidget):
         self.copy_button.setToolTip("Copy the full plot grid as a PNG. Ctrl+C works while this tab is active.")
 
         self.plot_host = None
-        self.interactive_scroll = QScrollArea()
+        self.interactive_scroll = PlotScrollArea()
         self.interactive_scroll.setWidgetResizable(True)
         self.interactive_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.stack = QStackedWidget()
@@ -404,7 +405,16 @@ class SequencePage(QWidget):
         self.axis_mode.setVisible(visible)
         self.axis_ratio.setVisible(visible)
 
+    def refresh_previous_selection(self):
+        if len(self.frame) < 2000:
+            self.draw_plot()
+        elif self.isVisible():
+            self.request_background_draw()
+        else:
+            self._draw_on_show = True
+
     def set_input(self, frame, selection):
+        self._flag_selection = None
         self.frame = frame
         self.selection = selection.copy()
         self.wafer_column = find_column(frame, ("waferid", "wafer", "waferno"))
@@ -1116,6 +1126,15 @@ class SequencePage(QWidget):
         if task is not None:
             task.close()
 
+    def start_draw(self):
+        self._apply_waiting_input()
+        if len(self.frame) >= 2000:
+            self._cancel_background_draw()
+            self.stack.setCurrentWidget(self.interactive_scroll)
+            self.request_background_draw()
+        else:
+            self.draw_plot()
+
     def draw_plot(self, *_, prepared=None, background_render=False):
         self._apply_waiting_input()
         self._point_input_pending = False
@@ -1176,6 +1195,8 @@ class SequencePage(QWidget):
             self._copy_image = None
             self._copy_dpi = None
             def finished():
+                from .plotting.selection import restore_chart_selection
+                restore_chart_selection(self)
                 self.ready = True
                 self.has_drawn_once = True
                 self.selector.pending_draw = False
@@ -1632,23 +1653,27 @@ class SequencePage(QWidget):
         self._export_dirty = True
         self._copy_image = self._copy_dpi = None
         if any(id(panel) not in rendered for panel in selected):
-            self.render_interactive(selected, self.groups, columns, rows)
+            self.render_interactive(selected, self.groups, columns, rows, batch=len(self.frame) >= 2000)
             return
-        grid = PanelGrid(columns)
+        grid = PanelGrid(columns, parent=self.interactive_scroll.viewport())
+        grid.hide()
         grid.set_minimum_row_height(rows, 320)
+        grid.resize(self.interactive_scroll.viewport().size())
         self.interactive_scroll.setUpdatesEnabled(False)
         try:
             for panel, host in zip(self._rendered_panels, self.panel_hosts):
-                host.setParent(self)
-                host.hide()
                 if self.parameter_filter.matches(self.panel_parameters(panel)):
                     grid.add_panel(host)
                     host.show()
+                elif host.parent() is not self:
+                    host.hide()
+                    host.setParent(self)
             previous = self.interactive_scroll.takeWidget()
             if previous is not None:
                 previous.deleteLater()
             self.plot_host = grid
             self.interactive_scroll.setWidget(grid)
+            grid.show()
         finally:
             self.interactive_scroll.setUpdatesEnabled(True)
         self.expand_layout()
@@ -1701,32 +1726,36 @@ class SequencePage(QWidget):
             # pass. Shrink the existing grid now, without rebuilding its plots.
             self.plot_host.resize(self.interactive_scroll.viewport().width(), self.plot_host.height())
 
-    def _single_curve_geometry(self, panels, groups, columns, rows, label_spans):
-        """Prove axes/controls are identical before updating only curve values.
-
-        Comparison axes and expanded wafer spacing retain the complete renderer.
-        This describes only the current draw, without retaining source tables.
-        """
+    def _single_curve_geometry(self, panels, groups, columns, rows, caption_rows):
+        """Keep single-table axes tied to their original row and die order."""
         if self.expand_wafer_ids.isChecked() or any(panel.get("comparisons") for panel in panels):
             return None
-        caption_rows = self._classification_spans(
-            self.axis_groups, [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups])
+        # Ref/Raw panels have explicit source identities and can remap points
+        # in place after TestFlag or Uncheck. A single table needs a new axis
+        # when its input groups or coordinates change, even at the same size.
+        coordinates = None
+        if not self.selection.get("sources"):
+            coordinates = tuple(
+                (group["key"], np.asarray(group["source_positions"], dtype=np.intp).tobytes(),
+                 group["frame"]["__die"].to_numpy(float).tobytes())
+                for group in groups
+            )
         return (
-            int(self.font_size.currentText()), columns, rows, self.x_range,
-            tuple(label_spans), tuple(tuple(spans) for spans in caption_rows),
-            bool(self.selection.get("show_group_labels")),
-            tuple(tuple(edges) for edges in self._boundary_positions()),
+            int(self.font_size.currentText()), columns, rows, bool(self.axis_groups), coordinates,
+            tuple(map(bool, caption_rows)), bool(self.selection.get("show_group_labels")),
             tuple((panel["metric"], (panel["source"] or {}).get("name"),
                    (panel["source"] or {}).get("color"),
-                   self._coordinate_label(self._chosen_groups(panel, groups)),
-                   tuple(self._coordinate_ticks(self._chosen_groups(panel, groups))))
+                   self._coordinate_label(self._chosen_groups(panel, groups)))
                   for panel in panels),
         )
 
-    def _refresh_single_curves(self, geometry, panels, groups):
+    def _refresh_single_curves(self, geometry, panels, groups, label_spans, caption_rows):
         if (geometry is None or geometry != getattr(self, "_single_curve_layout", None)
                 or len(self.plot_widgets) != len(panels)):
             return False
+        boundaries = self._boundary_positions()
+        captions = (("_wafer_axis", label_spans), ("_group_wafer_axis", caption_rows[0]),
+                    ("_combined_caption_axis", caption_rows[1]))
         curves = [widget.listDataItems() for widget in self.plot_widgets]
         if any(len(items) != 1 or widget.secondary_views
                for widget, items in zip(self.plot_widgets, curves)):
@@ -1736,6 +1765,26 @@ class SequencePage(QWidget):
             positions = np.concatenate([group["positions"] for group in chosen])
             values = self._metric_values(panel["metric"], chosen)
             item, = items
+            selection = widget.point_selection
+            selection.prepare_item_update(item)
+            selection.update_highlight()
+            widget.set_auto_x_range(self.x_range)
+            axis = widget.getAxis("bottom")
+            axis.ticks = self._coordinate_ticks(chosen)
+            axis.positions = [position for position, _ in axis.ticks]
+            axis.refresh()
+            if self.axis_groups:
+                for divider, edges in zip((widget.group_boundaries, widget.wafer_boundaries), boundaries):
+                    divider.positions = tuple(edges)
+                    divider.update()
+                widget._wafer_axis.optional_fields = not self.selection.get(
+                    "show_group_labels", self.selection.get("preserve_group_order"))
+                for name, spans in captions:
+                    caption = getattr(widget, name, None)
+                    if caption is not None:
+                        caption.spans = list(spans)
+                        caption.setToolTip(" · ".join(label for _, _, label in spans))
+                        caption.refresh()
             if not (np.array_equal(item.xData, positions) and np.array_equal(item.yData, values, equal_nan=True)):
                 item.setData(x=positions, y=values, data=None)
             item._point_edit_baseline = None
@@ -1752,8 +1801,10 @@ class SequencePage(QWidget):
         """Render every base panel plus any explicit comparison curves."""
         self.wafer_ticks = [(group["center"], group["group_label"] if self.selection.get("show_group_labels", self.selection.get("preserve_group_order")) else group["wafer"]) for group in self.axis_groups]
         label_spans = self._label_spans()
-        geometry = self._single_curve_geometry(panels, groups, columns, rows, label_spans)
-        if self._refresh_single_curves(geometry, panels, groups):
+        caption_rows = self._classification_spans(
+            self.axis_groups, [(group["start"] - .5, group["stop"] + .5) for group in self.axis_groups])
+        geometry = self._single_curve_geometry(panels, groups, columns, rows, caption_rows)
+        if self._refresh_single_curves(geometry, panels, groups, label_spans, caption_rows):
             if finished is not None:
                 finished()
             return
@@ -1831,6 +1882,7 @@ class SequencePage(QWidget):
         comparisons = panel.get("comparisons", ())
         chosen = self._chosen_groups(panel, groups)
         widget = InteractivePlotWidget(background="w", auto_x_range=self.x_range)
+        widget._selection_identity = self.panel_parameters(panel)[0]
         widget.point_selection.set_data(
             getattr(self, 'data_point_edits', None), ('Trend',),
         )
@@ -1869,7 +1921,8 @@ class SequencePage(QWidget):
             values = self._metric_values(name, curve_groups)
             pen = pg.mkPen(color, width=TREND_LINE_WIDTH)
             item = ResponsivePlotDataItem(
-                positions, values, connect="finite", pen=pen,
+                positions, values, connect="finite", pen=pen, broadcast_uniform_symbols=True,
+                cache_solid=True, antialias=True,
                 symbol="o", symbolSize=TREND_MARKER_SIZE, symbolPen=None,
                 symbolBrush=pg.mkBrush(color), name=label,
             )

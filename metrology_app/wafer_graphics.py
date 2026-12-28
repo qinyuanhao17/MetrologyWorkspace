@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import QGraphicsView, QMenu, QToolTip
 from .appearance import SELECTION_HIGHLIGHT_COLOR, SELECTION_LINKED_COLOR
 from .plot import ValueLabels, contour_colour, display_colormap, map_statistics_text
 from .plotting.identity_labels import measurement_caption
+from .plotting.gpu import configure_viewport
 from .plotting.selection import BoxDrag, add_selection_actions
 
 PAGE_ZOOM_PERCENTAGES = (1, 2, 5, 10, 15, 25, 50, 75, 100, 125, 150, 175, 200, 250, 300)
@@ -35,6 +36,9 @@ class StaticMapView(pg.GraphicsView):
     """A pyqtgraph scene with ordinary page scrollbars, never plot navigation."""
     def __init__(self):
         super().__init__(useOpenGL=False, background="white")
+        # Wafer and Radius labels are filled vector paths, including the
+        # small numbers next to each point. They need edge coverage on GL.
+        configure_viewport(self, samples=8)
         self.setCentralItem(None)
         self.enableMouse(False)
         self.autoPixelRange = False
@@ -444,6 +448,10 @@ def _bar_colours(samples, opacity):
     return tuple(stops)
 
 
+def _template_key(scene):
+    return id(scene.get("surface")), scene["wafer"], scene["metric"]
+
+
 class WaferPanel(pg.GraphicsObject):
     _glyph_paths = {}
 
@@ -457,6 +465,7 @@ class WaferPanel(pg.GraphicsObject):
         self.font_size = 10
         self.identity_labels = {"pad": True, "lot": True}
         self.image = None
+        self._palette_indices = None
         self.contours = None
         self.label_path = QPainterPath()
         self.drawn_indices = []
@@ -485,27 +494,48 @@ class WaferPanel(pg.GraphicsObject):
             self.image.setFlag(self.GraphicsItemFlag.ItemStacksBehindParent, True)
             self.image.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.image.setAcceptHoverEvents(False)
-            self.update_palette()
+            self.update_palette(template=template)
 
     def boundingRect(self):
         return self.box.adjusted(-75, -85, 85, 65)
 
-    def update_palette(self):
-        options = self.source["options"]
+    def prepare_palette(self, options, template):
         palette = "coolwarm" if options.difference else options.cmap
-        self.cmap = display_colormap(palette, *(options.cmap_range or (None, None)))
-        data = self.source["surface"][3].data
-        rgba = self.cmap(Normalize(self.low, self.high)(np.ma.masked_invalid(data)), bytes=True)
-        # Keep one contiguous Qt buffer with a reversed view for origin=lower.
-        pixels = np.ascontiguousarray(rgba[::-1])
-        self.image.setImage(pixels, autoLevels=False)
-        self.rgba = pixels[::-1]
+        cmap = display_colormap(palette, *(options.cmap_range or (None, None)))
+        if (template is not None and template.image is not None
+                and template.source["surface"] is self.source["surface"]
+                and template.cmap is cmap and (template.low, template.high) == (self.low, self.high)):
+            pixels = template.image.image
+        elif template is self and cmap.N == 256:
+            # display_colormap has 256 entries with clamped endpoints. The
+            # extra index represents masked pixels. Keep one index grid only
+            # while recolouring this panel, never in the page history.
+            if self._palette_indices is None:
+                data = self.source["surface"][3].data
+                values = Normalize(self.low, self.high)(np.ma.masked_invalid(data))
+                indices = np.clip(values.filled(0) * 256, 0, 255).astype(np.uint16)
+                indices[np.ma.getmaskarray(values)] = 256
+                self._palette_indices = indices[::-1]
+            table = cmap(np.ma.masked_equal(np.arange(257), 256), bytes=True)
+            packed = table.view(np.uint32).ravel().take(self._palette_indices, mode="clip")
+            pixels = packed.view(np.uint8).reshape(*packed.shape, 4)
+        else:
+            data = self.source["surface"][3].data
+            rgba = cmap(Normalize(self.low, self.high)(np.ma.masked_invalid(data)), bytes=True)
+            pixels = np.ascontiguousarray(rgba[::-1])
+        colours = np.asarray(cmap(np.linspace(0, 1, 256)), dtype=np.float64)
+        return cmap, pixels, _bar_colours(colours.tobytes(), options.opacity)
+
+    def update_palette(self, *, template=None, prepared=None):
+        options = self.source["options"]
+        self.cmap, pixels, self.bar_colours = prepared or self.prepare_palette(options, template)
+        if pixels is not self.image.image:
+            self.image.setImage(pixels, autoLevels=False)
+            self.rgba = pixels[::-1]
+            self.contours = None
         self.image.setOpacity(float(options.opacity))
-        colours = np.asarray(self.cmap(np.linspace(0, 1, 256)), dtype=np.float64)
-        self.bar_colours = _bar_colours(colours.tobytes(), options.opacity)
         if not self.bar_rect.isEmpty():
-            self._prepare_bar()
-        self.contours = None  # Re-colour iso-lines, retaining the original surface.
+            self.bar_gradient.setStops(self.bar_colours)
         self.update()
 
     def set_geometry(self, box, font_size, *, template=None):
@@ -953,7 +983,7 @@ class WaferMapGrid(pg.GraphicsObject):
         layer = _PendingWaferLayer()
         layer.setParent(self)  # QObject ownership without scene invalidation per batch.
         layer.hide()
-        templates = {(id(panel.source.get("surface")), id(panel.source.get("layer"))): panel
+        templates = {_template_key(panel.source): panel
                      for panel in self.panels if panel.image is not None}
         self._pending = {"generation": self._generation, "result": result, "font": font_size,
                          "identity": dict(identity_labels), "rect": rect,
@@ -986,7 +1016,7 @@ class WaferMapGrid(pg.GraphicsObject):
                 if index == len(state["result"]["scenes"]):
                     break
                 scene = state["result"]["scenes"][index]
-                template = state["templates"].get((id(scene.get("surface")), id(scene.get("layer"))))
+                template = state["templates"].get(_template_key(scene))
                 panel = WaferPanel(scene, state["result"]["settings"], state["layer"], template=template)
                 if not self._is_current(state):
                     return
@@ -1034,7 +1064,7 @@ class WaferMapGrid(pg.GraphicsObject):
         self.prepareGeometryChange()
         self.rect = state["rect"]
         for panel in state["panels"]:
-            template = state['templates'].get((id(panel.source.get('surface')), id(panel.source.get('layer'))))
+            template = state['templates'].get(_template_key(panel.source))
             if template is not None and template.image is not None and panel.image is not None:
                 # Only move a published ImageItem after the entire new page is
                 # ready. Its old pixels remain untouched throughout preparation.

@@ -110,7 +110,7 @@ def encode_sources(sources, cache=None, cancelled=None, *, workers=1, progress=N
     return dict(records) if completed == total and not cancelled() else {}
 
 
-def snapshot(viewer):
+def spectra_frame(viewer):
     if viewer.spec_save_type == "paths":
         records = [(source.key, json_text({"path": str(source.path)}), "") for source in viewer.catalog.spectra]
         records.extend(viewer._unavailable_paths.values())
@@ -120,6 +120,10 @@ def snapshot(viewer):
         retained = encode_sources(viewer.catalog.spectra, getattr(viewer, "_workbook_samples", {}))
         viewer._workbook_samples = retained
         records = list(retained.values())
+    return pd.DataFrame(records, columns=["source", "metadata", "samples"])
+
+
+def ui_state(viewer):
     panels = {**viewer.plot_panels, **viewer.mueller_panel.mij_plots}
     ui = {"version": 1, "save_type": viewer.spec_save_type,
           "checked": sorted(viewer._checked_keys | viewer._unavailable_checked), "selected": sorted(viewer._selected_keys),
@@ -154,7 +158,11 @@ def snapshot(viewer):
                      for name, panel in panels.items()},
           "splitters": [splitter.sizes() for splitter in _splitters(viewer)],
           "issues": [{"path": str(issue.path), "status": issue.status, "message": issue.message} for issue in viewer.catalog.issues]}
-    return WorkspaceSnapshot("spectra_viewer", {"spectra": pd.DataFrame(records, columns=["source", "metadata", "samples"])}, {"ui": ui})
+    return ui
+
+
+def snapshot(viewer):
+    return WorkspaceSnapshot("spectra_viewer", {"spectra": spectra_frame(viewer)}, {"ui": ui_state(viewer)})
 
 
 def _view_state(view):

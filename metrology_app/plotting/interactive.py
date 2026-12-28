@@ -3,13 +3,17 @@
 from decimal import Decimal
 from html import unescape
 from math import ceil, isfinite
+from weakref import WeakSet
+
+from PyQt6 import sip
 
 import pyqtgraph as pg
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
-from PyQt6.QtWidgets import QAbstractScrollArea, QApplication, QGraphicsWidget, QWidgetAction
+from PyQt6.QtWidgets import QAbstractScrollArea, QApplication, QGraphicsWidget, QScrollArea, QWidgetAction
 from .axis_range import ManualRangeAxis, PlotAxisRangeEditor
 from .curve import ResponsivePlotDataItem
+from .gpu import configure_viewport
 from .selection import CurveSelection
 
 
@@ -152,16 +156,50 @@ class _ValueAxis(ManualRangeAxis):
         return [label.removeprefix("-") if float(label) == 0 else label for label in labels]
 
 
+class PlotScrollArea(QScrollArea):
+    """Avoid full GL repaints for plots below the visible page."""
+
+    def __init__(self):
+        super().__init__()
+        self.deferred_plots = WeakSet()
+
+    def defer_if_outside(self, plot):
+        viewport = self.viewport()
+        rect = plot.rect().translated(plot.mapTo(viewport, plot.rect().topLeft()))
+        if not viewport.rect().intersects(rect):
+            self.deferred_plots.add(plot)
+            return True
+        self.deferred_plots.discard(plot)
+        return False
+
+    def _refresh_exposed(self):
+        for plot in tuple(self.deferred_plots):
+            if sip.isdeleted(plot) or not self.viewport().isAncestorOf(plot):
+                self.deferred_plots.discard(plot)
+            elif not self.defer_if_outside(plot):
+                plot.viewport().update()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._refresh_exposed()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh_exposed()
+
+
 class InteractivePlotWidget(pg.PlotWidget):
     """A four-sided PyQtGraph plot with predictable Auto Range behavior."""
     point_double_clicked = pyqtSignal(int)
 
-    def __init__(self, *, auto_x_range=None, frame_tick_length=0, **kwargs):
+    def __init__(self, *, auto_x_range=None, frame_tick_length=0, embedded=False, **kwargs):
         view_box = _PlotViewBox(auto_x_range=auto_x_range)
         axes = dict(kwargs.pop("axisItems", {}))
         for name in ("left", "right"):
             axes.setdefault(name, _ValueAxis(orientation=name))
         super().__init__(viewBox=view_box, axisItems=axes, **kwargs)
+        if not embedded:
+            configure_viewport(self)
         self.plot = self._plot_data
         self.secondary_views = []
         self.secondary_axes = []
@@ -181,6 +219,17 @@ class InteractivePlotWidget(pg.PlotWidget):
         self._hidden_point_series = set()
         self._connect_points_menu()
         self.axis_range_editor = PlotAxisRangeEditor(self)
+
+    def paintEvent(self, event):
+        # Explicit captures must include rows outside the scroll viewport.
+        if (event.spontaneous() and vars(self).get("_gpu_enabled")
+                and not vars(self).get("_capturing_grid")):
+            parent = self.parentWidget()
+            while parent is not None and not isinstance(parent, QAbstractScrollArea):
+                parent = parent.parentWidget()
+            if isinstance(parent, PlotScrollArea) and parent.defer_if_outside(self):
+                return
+        super().paintEvent(event)
 
     def _connect_view_all(self, menu):
         if menu is not None:

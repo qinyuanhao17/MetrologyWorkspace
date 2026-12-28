@@ -62,6 +62,23 @@ class PlotPointSelectionTests(unittest.TestCase):
                 np.testing.assert_allclose(view.viewRange()[0], expected[0][0], atol=1e-8)
                 np.testing.assert_allclose(view.viewRange()[1], bounds[1], atol=1e-8)
 
+    def test_uncheck_does_not_move_highlight_to_new_occupants_of_old_indexes(self):
+        def compact(rows, checked):
+            self.assertEqual(rows, {1, 2})
+            self.curve.setData([1, 4], [2, 8])
+            self.plot.set_point_rows(self.curve.scatter, np.array([0, 3]))
+            return rows
+
+        edits = DataPointEdits(compact, records=lambda: ("A", "B", "C", "D"))
+        points = self.plot.point_selection
+        points.set_data(edits, ("Trend",))
+        self.drag((1.5, 3), (3.5, 7))
+        self.actions()["Uncheck Selection"].trigger()
+        self.assertEqual(edits.unchecked, {"B", "C"})
+        self.assertFalse(points.selected)
+        self.assertFalse(edits.preview_rows)
+        self.assertEqual(len(points.highlight.data), 0)
+
     def test_ctrl_click_adds_and_removes_curve_points(self):
         edits = DataPointEdits(lambda *_: set(), records=lambda: tuple(range(4)))
         self.plot.point_selection.set_data(edits)

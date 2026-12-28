@@ -25,6 +25,7 @@ class RadiusPanel(pg.GraphicsObject):
         self.base = 10
         self.identity_labels = {"pad": True, "lot": True}
         self._pixel_positions = np.empty((0, 2))
+        self._hidden_indices = None
         self.manual_limits = {}
         self.status_callback = None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -106,6 +107,7 @@ class RadiusPanel(pg.GraphicsObject):
             zero = box.left()-left/(right-left)*box.width()
             self.zero.setData(x=[zero]*2, y=[box.top(), box.bottom()])
             self._pixel_positions = np.column_stack((x, y)) if len(x) else np.empty((0, 2))
+            self._hidden_indices = None
             self.refresh_point_visibility()
         self.update()
 
@@ -142,9 +144,13 @@ class RadiusPanel(pg.GraphicsObject):
             return
         _, removed = panel_point_state(self)
         points = self._pixel_positions
-        if removed:
-            points = points[~np.isin(self.point_rows(), tuple(removed))]
+        hidden = tuple(np.flatnonzero(np.isin(self.point_rows(), tuple(removed)))) if removed else ()
+        if hidden == self._hidden_indices:
+            return
+        if hidden:
+            points = np.delete(points, hidden, axis=0)
         self.scatter.setData(x=points[:, 0], y=points[:, 1])
+        self._hidden_indices = hidden
 
     def _point_index(self, point, *, include_removed=False):
         if not len(self._pixel_positions):

@@ -52,6 +52,74 @@ class CorrelationRenderBatchTests(unittest.TestCase):
             page.deleteLater()
         APP.processEvents()
 
+    def test_dense_draw_button_returns_before_models_are_published(self):
+        page = self.page()
+        frame = pd.concat([page.frame] * 15, ignore_index=True)
+        page.set_input(frame, dict(page.selection, groups={'W': tuple(range(len(frame)))}))
+        page.selector.selectAll()
+        page.draw_button.click()
+        self.assertFalse(page.ready)
+        self.assertTrue(page.background_render_pending)
+        complete(page)
+        self.assertEqual(len(page.all_fits), 15)
+
+    def test_dense_fit_paints_one_line_without_changing_points_or_export(self):
+        x = np.linspace(10, 50, 7731)
+        y = .67 * x - 8
+        line = module.LinearFitItem(x, y)
+        segments, = line.curve._getLineSegments()
+        self.assertEqual(len(segments), 1)
+        self.assertEqual((segments[0].x1(), segments[0].y2()), (x[0], y[-1]))
+        np.testing.assert_array_equal(line.getData()[1], y)
+        line.curve.setExportMode(True)
+        self.assertEqual(len(line.curve._getLineSegments()[0]), len(x) - 1)
+        line.curve.setExportMode(False)
+        y[100] = np.nan
+        line.setData(x, y, connect="finite")
+        self.assertNotEqual(len(line.curve._getLineSegments()[0]), 1)
+
+    def test_cached_parameter_switch_has_no_new_construction_batches(self):
+        page = self.page()
+        page.page_size.setCurrentText("24")
+        page.draw_plot()
+        complete(page)
+        original = tuple(page.plot_widgets)
+        page.parameter_filter.buttons["P0"].click()
+        self.assertIsNone(page._batch_state)
+        self.assertEqual(len(page.plot_widgets), 5)
+        page.parameter_filter.buttons[None].click()
+        self.assertIsNone(page._batch_state)
+        self.assertEqual(tuple(page.plot_widgets), original)
+
+    def test_cached_filter_restores_final_panel_size_without_intermediate_layout(self):
+        from PyQt6.QtCore import QObject
+
+        class Sizes(QObject):
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Type.Resize:
+                    sizes.append(event.size())
+                return False
+
+        page = self.page()
+        page.resize(1650, 760)
+        page.draw_plot()
+        complete(page)
+        plot = page.plot_widgets[0]
+        original = plot.size()
+        page.parameter_filter.buttons["P0"].click()
+        complete(page)
+        sizes = []
+        recorder = Sizes()
+        plot.installEventFilter(recorder)
+        page.parameter_filter.buttons[None].click()
+        complete(page)
+        self.assertIs(page.plot_widgets[0], plot)
+        self.assertEqual(plot.size(), original)
+        self.assertTrue(all(size == original for size in sizes), sizes)
+        page.resize(1410, 800)
+        APP.processEvents()
+        self.assertLess(plot.width(), original.width())
+
     def test_large_page_yields_between_small_batches_and_publishes_all_panels(self):
         page = self.page()
         built, between, published = [], [], []

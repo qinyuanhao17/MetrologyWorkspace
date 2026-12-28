@@ -59,3 +59,10 @@ Feature: Refresh an established plot selection
     When the Radius Plot window or its saved Matching Workbook is reopened
     Then the last available radius boxes are drawn automatically
     And no second draw command is required
+
+  # Automation: WaferRenderBatchTests.test_changing_one_wafer_only_interpolates_that_wafer_and_refreshes_row_ids
+  Scenario: Update one wafer in a shared-scale array
+    Given a shared-scale array containing two wafers
+    When one wafer changes and the source rows are reordered
+    Then the unchanged wafer retains its surface and reflects the new shared colour limits
+    And the point labels and links refer to the current Die and source row

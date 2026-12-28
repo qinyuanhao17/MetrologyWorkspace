@@ -9,15 +9,15 @@ from weakref import finalize, ref
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QByteArray, QDataStream, QEvent, QIODevice, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QByteArray, QDataStream, QEvent, QIODevice, QLineF, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import QGraphicsPixmapItem
 
 from ..curve_workers import ScreenRenderer
+from .gpu import watch_viewport
 
 
-_RENDERER = ScreenRenderer(1)
-_SOLID_RENDERER = ScreenRenderer(2)
+_RENDERER = ScreenRenderer(None)
 
 
 def _cancel_pending(holder):
@@ -103,7 +103,7 @@ class _CurveRasterizer(QObject):
         self.image_item = QGraphicsPixmapItem(curve.parentItem())
         self.image_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.image_item.hide()
-        self._viewport = None
+        self._graphics_view = None
         self._screen_enabled = False
         self._revision = 0
         self._cached = None
@@ -130,9 +130,14 @@ class _CurveRasterizer(QObject):
         if solid:
             view = curve.getViewBox()
             if view is not None and view.scene() is not None and view.scene().views():
-                self._viewport = view.scene().views()[0].viewport()
-                self._viewport.installEventFilter(self)
-                view.sigRangeChanged.connect(self._request_later)
+                self._watch_view(view, view.scene().views()[0])
+
+    def _watch_view(self, view_box, graphics_view):
+        # The range signal belongs to the ViewBox, not the replaceable viewport.
+        if self._graphics_view is None or self._graphics_view() is not graphics_view:
+            self._graphics_view = ref(graphics_view)
+            watch_viewport(graphics_view, self)
+            view_box.sigRangeChanged.connect(self._request_later)
 
     @property
     def opts(self):
@@ -272,10 +277,7 @@ class _CurveRasterizer(QObject):
             return
         viewport_view = view.scene().views()[0]
         viewport = viewport_view.viewport()
-        if self._viewport is not viewport:
-            self._viewport = viewport
-            viewport.installEventFilter(self)
-            view.sigRangeChanged.connect(self._request_later)
+        self._watch_view(view, viewport_view)
         if not viewport.isVisible():
             self._needs_render = False
             return
@@ -295,7 +297,9 @@ class _CurveRasterizer(QObject):
         local_matrix = (*matrix[:4], transform.dx() - rect.x(), transform.dy() - rect.y())
         segmented = self._solid and self.curve._shouldUseDrawLineSegments(pen)
         key = (self._revision, QPen(pen), bool(self.opts['antialias']), segmented,
-               local_matrix, rect.width(), rect.height(), self.display_opacity)
+               local_matrix, rect.width(), rect.height(),
+               bool(vars(viewport_view).get("_gpu_enabled") or vars(viewport_view).get("_gpu_strokes")),
+               self.display_opacity)
         cached = self._opacity_images.get(self.display_opacity)
         if cached is not None and cached[0] == key and self._cached is not cached:
             self.cancel()
@@ -303,7 +307,12 @@ class _CurveRasterizer(QObject):
             self._install_image(cached)
         if self._cached is None or self._cached[0] != key:
             if self._latest is None or self._latest[0] != key:
-                if hasattr(self.curve, 'raster_components'):
+                components = hasattr(self.curve, "raster_components")
+                if (self._solid and key[-2] and not segmented
+                        and (not components or hasattr(self.curve, "stroke_runs"))):
+                    # Only construct a CPU path if the GL job is declined or fails.
+                    path = None
+                elif components:
                     path = self.curve.raster_components()
                 else:
                     path = ((self.curve.xData.copy(), self.curve.yData.copy()) if segmented
@@ -347,11 +356,31 @@ class _CurveRasterizer(QObject):
                            transform.dx() - rect.x(), transform.dy() - rect.y())
         segments = path if isinstance(path, tuple) else None
         colored_segments = path if isinstance(path, list) else None
-        stream << (QPainterPath() if segments is not None or colored_segments is not None else path) << pen << local
-        renderer = _SOLID_RENDERER if self._solid else _RENDERER
+        self._gpu_job = False
+        if (self._solid and self._running[0][-2] and not getattr(self, "_gpu_failed", False)
+                and antialias and request_opacity == 1 and path is None
+                and isinstance(self.opts.get("connect"), str) and self.opts["connect"] == "finite"
+                and not self.opts.get("stepMode") and pen.style() == Qt.PenStyle.SolidLine):
+            try:
+                from .gl_strokes import submit
+                runs = self.curve.stroke_runs() if hasattr(self.curve, "stroke_runs") else None
+                geometry = self.curve.stroke_geometry() if hasattr(self.curve, "stroke_geometry") else None
+                self._future = submit(self.curve.xData, self.curve.yData, rect, local, pen, runs,
+                                      geometry=geometry)
+                self._gpu_job = self._future is not None
+            except (ImportError, RuntimeError, OSError, ValueError, MemoryError):
+                self._gpu_failed = True
         try:
-            self._future = renderer.submit(_render_path, bytes(payload), rect.width(), rect.height(), antialias,
-                                           segments, colored_segments, self._screen_error, request_opacity)
+            if self._future is None:
+                if path is None:
+                    if hasattr(self.curve, "stroke_runs"):
+                        colored_segments = self.curve.raster_components()
+                    else:
+                        path = self.curve.getPath()
+                stream << (path if isinstance(path, QPainterPath) else QPainterPath()) << pen << local
+                self._future = _RENDERER.submit(
+                    _render_path, bytes(payload), rect.width(), rect.height(), antialias,
+                    segments, colored_segments, self._screen_error, request_opacity)
         except Exception:
             self._failed = True
             self._latest = None
@@ -376,6 +405,10 @@ class _CurveRasterizer(QObject):
             rect = request[2]
             image = QImage(pixels, rect.width(), rect.height(), QImage.Format.Format_ARGB32_Premultiplied).copy()
         except Exception:
+            if self._gpu_job:
+                self._gpu_failed = True
+                self._start()
+                return
             self._failed = True
             self._latest = None
             self._needs_render = False
@@ -461,6 +494,33 @@ def _broadcast_uniform_styles(scatter):
     return styles
 
 
+class LinearFitItem(pg.PlotDataItem):
+    """Keep the full sorted regression data but stroke an affine fit just once."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if hasattr(self.curve, "_getLineSegments"):
+            self.curve._getLineSegments = self._fit_segments
+
+    def _fit_segments(self):
+        curve = self.curve
+        x, y = curve.getData()
+        if (not isinstance(curve._exportOpts, dict) and x is not None and len(x) >= 2000
+                and np.isfinite(y).all() and x[-1] > x[0]):
+            return ([QLineF(x[0], y[0], x[-1], y[-1])],)
+        return pg.PlotCurveItem._getLineSegments(curve)
+
+
+class UniformScatter(pg.ScatterPlotItem):
+    """Reuse one marker texture for identical points, preserving native hit testing."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.fragmentAtlas = _UniformSymbolAtlas(self.fragmentAtlas)
+        self._style = _broadcast_uniform_styles(self)
+        self.setData(*args, **kwargs)
+
+
 class ResponsivePlotDataItem(pg.PlotDataItem):
     """Keep unchanged scatter/curve data when only the viewport changed."""
     rendering_changed = pyqtSignal()
@@ -519,6 +579,7 @@ def complete_curve_painting(widget):
     previous = []
     try:
         for plot in plots:
+            plot._capturing_grid = True
             for item in plot.listDataItems():
                 curve = getattr(item, 'curve', None)
                 if curve is None:
@@ -531,6 +592,8 @@ def complete_curve_painting(widget):
                     curve.show()
         yield
     finally:
+        for plot in plots:
+            plot._capturing_grid = False
         for curve, state, visible, renderer in previous:
             curve.setExportMode(isinstance(state, dict), state if isinstance(state, dict) else None)
             curve.setVisible(visible)

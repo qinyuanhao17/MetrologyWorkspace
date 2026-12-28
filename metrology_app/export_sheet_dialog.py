@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                             QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from .excel_export import CHART_HORIZONTAL_GAP_CM, CHART_VERTICAL_GAP_CM, EXCEL_SCREEN_DPI
+from .plotting.gpu import configure_viewport
 
 
 class PreviewPanel(QWidget):
@@ -107,6 +108,7 @@ class SheetPreview(QGraphicsView):
 
     def __init__(self):
         super().__init__()
+        configure_viewport(self)
         self.setScene(QGraphicsScene(self))
         self.setBackgroundBrush(Qt.GlobalColor.white)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)

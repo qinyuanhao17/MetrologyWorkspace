@@ -6,6 +6,8 @@ import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit
 
+from .gpu import watch_viewport
+
 
 def edit_axis_range(parent, name, limits):
     dialog = QDialog(parent)
@@ -121,7 +123,7 @@ class PlotAxisRangeEditor(QObject):
 
     def __init__(self, plot):
         super().__init__(plot)
-        plot.viewport().installEventFilter(self)
+        watch_viewport(plot, self)
 
     def _axes(self):
         plot = self.parent()

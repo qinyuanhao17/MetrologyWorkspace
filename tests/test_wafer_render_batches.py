@@ -202,6 +202,35 @@ class WaferRenderBatchTests(unittest.TestCase):
                     if not delete:
                         self.assertFalse(page.background_render_pending)
 
+    def test_palette_only_changes_reuse_panels_and_opacity_reuses_pixels(self):
+        from matplotlib.colors import Normalize
+
+        page = self.page()
+        panels = list(page.map_grid.panels)
+        page.color_map.setCurrentIndex(page.color_map.findData('viridis'))
+        self.finish(page)
+        self.assertEqual(page.map_grid.panels, panels)
+        for panel, scene in zip(panels, page.result["scenes"]):
+            self.assertIs(panel.source, scene)
+            self.assertEqual(scene["options"].cmap, "viridis")
+            data = np.ma.masked_invalid(scene["surface"][3].data)
+            expected = panel.cmap(Normalize(panel.low, panel.high)(data), bytes=True)
+            np.testing.assert_array_equal(panel.rgba, expected)
+        with patch.object(wafer_graphics, "Normalize", side_effect=AssertionError("renormalized")):
+            page.color_map.setCurrentIndex(page.color_map.findData('turbo'))
+            self.finish(page)
+        for panel in panels:
+            self.assertEqual(panel.source["options"].cmap, "turbo")
+            data = np.ma.masked_invalid(panel.source["surface"][3].data)
+            np.testing.assert_array_equal(panel.rgba, panel.cmap(Normalize(panel.low, panel.high)(data), bytes=True))
+        pixels = panels[0].image.image
+        page.opacity.setCurrentIndex(page.opacity.findData(70))
+        self.finish(page)
+        self.assertIs(page.map_grid.panels[0].image.image, pixels)
+        self.assertEqual(panels[0].image.opacity(), .7)
+        self.assertFalse(page.dirty)
+        self.assertTrue(page.copy_button.isEnabled())
+
     def test_latest_style_is_atomic_and_reuses_exact_numerical_surfaces(self):
         page = self.page()
         previous = page.result
@@ -277,6 +306,63 @@ class WaferRenderBatchTests(unittest.TestCase):
         page.close()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.assertEqual(len(page.scene.items()), 1)
+
+    def test_history_evicts_complete_multi_metric_surface_batches(self):
+        from metrology_app.plot_page import cache_surfaces
+
+        result = prepare_array(self.frame, self.selection, ArrayOptions("X mm", "Y mm"),
+                               previous_surfaces={}, grid_resolution=32)
+        cache = {}
+        first = result["scenes"][0]["surface"]
+        one_map = sum(a.nbytes for a in first) + first[3].size
+        cache_surfaces(cache, result["scenes"], budget=one_map)
+        self.assertEqual(len(cache), 0)
+        cache_surfaces(cache, result["scenes"], budget=one_map * 6)
+        self.assertEqual(len(cache), 5)
+        self.assertEqual(len({batch for batch, index in cache}), 1)
+
+    def test_explicit_redraw_reuses_unchanged_interpolation(self):
+        page = self.page()
+        page.set_input(self.frame, self.selection)
+        page.selector.selectAll()
+        page.draw_maps()
+        self.finish(page)
+        original = page.result["scenes"][0]["surface"]
+        page.draw_maps()
+        self.finish(page)
+        self.assertIs(page.result["scenes"][0]["surface"][3].data.base, original[3].data.base)
+
+    def test_changing_one_wafer_only_interpolates_that_wafer_and_refreshes_row_ids(self):
+        from metrology_app.array_plot import prepare_surfaces
+        page = self.page()
+        frame = self.frame.copy()
+        frame['Die Seq'] = [str(i) for i in range(len(frame))]
+        page.set_input(frame, self.selection)
+        page.shared.setChecked(True)
+        page.selector.selectAll()
+        page.draw_maps()
+        self.finish(page)
+        old = page.result['scenes']
+        self.assertEqual(len(old), 10)
+        changed = frame.sort_values('Wafer ID', ascending=False, kind='stable').reset_index(drop=True)
+        changed.loc[changed['Wafer ID'] == 'W0', 'P0'] = '42.00100'
+        changed.loc[0, 'Die Seq'] = 'new-001'
+        with patch('metrology_app.array_plot.prepare_surfaces', wraps=prepare_surfaces) as solve:
+            page.set_input(changed, self.selection)
+            self.finish(page)
+            self.assertEqual(solve.call_count, 1)
+        current = page.result['scenes']
+        self.assertIsNot(current[0]['surface'], old[0]['surface'])
+        self.assertIs(current[5]['surface'], old[5]['surface'])
+        self.assertEqual(current[5]['layer'].iloc[0]['source_row'], 0)
+        self.assertEqual(current[5]['layer'].iloc[0]['die'], 'new-001')
+        self.assertEqual(page.map_grid.panels[5].point_rows()[0], 0)
+        self.assertEqual(page.map_grid.panels[5].high, 42.001)
+        expected = prepare_array(changed, self.selection, page.result['settings'])
+        for scene, fresh in zip(current, expected['scenes']):
+            np.testing.assert_array_equal(scene['surface'][3].data, fresh['surface'][3].data)
+            np.testing.assert_array_equal(scene['surface'][3].mask, fresh['surface'][3].mask)
+            self.assertEqual(scene['options'].limits, fresh['options'].limits)
 
     def test_initial_surface_completion_keeps_canvas_intent_through_next_data_update(self):
         page = self.page()

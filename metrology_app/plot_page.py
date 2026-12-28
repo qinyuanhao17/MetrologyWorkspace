@@ -34,6 +34,7 @@ from .plot import auto_cmap_range
 from .settings import get_settings, save_settings
 from .plotting.identity_labels import measurement_caption
 from .wafer_graphics import PAGE_ZOOM_PERCENTAGES, StaticMapView, WaferMapGrid
+from .plotting.gpu import watch_viewport
 
 _PLOT_PAGES = WeakSet()
 _CANCELLED_JOBS = set()
@@ -56,6 +57,26 @@ rcParams["font.family"] = ["Segoe UI", "Microsoft YaHei", "DejaVu Sans"]
 rcParams["axes.unicode_minus"] = False
 
 
+def cache_surfaces(cache, scenes, *, budget=64 * 1024 * 1024):
+    """Keep recent numerical solves together. One slice can pin a whole batch."""
+    for scene in scenes:
+        if "surface_key" in scene and "surface" in scene and not scene.get("error"):
+            key = scene["surface_key"]
+            cache.pop(key, None)
+            cache[key] = scene["surface"]
+    batches = {}
+    for key in cache:
+        batches.setdefault(key[0], []).append(key)
+    for keys in reversed(batches.values()):
+        # Count shared grids conservatively and allow for the masked array.
+        size = sum(sum(a.nbytes for a in cache[key]) + cache[key][3].size for key in keys)
+        if size > budget:
+            for key in keys:
+                del cache[key]
+        else:
+            budget -= size
+
+
 class SurfaceJob(QThread):
     ready = pyqtSignal(object)
     failed = pyqtSignal(str)
@@ -64,14 +85,23 @@ class SurfaceJob(QThread):
     def __init__(self, frame, selection, options, parent):
         super().__init__(parent)
         self.inputs = frame.copy(), selection.copy(), options
+        self.previous_surfaces = parent._surface_cache.copy()
+        self.previous_surfaces.update({
+            s["surface_key"]: s["surface"] for s in (parent.result or {}).get("scenes", ())
+            if "surface_key" in s and "surface" in s and not s.get("error")
+        })
 
     def run(self):
         try:
-            result = prepare_array(*self.inputs, progress=self.progress.emit, cancelled=self.isInterruptionRequested)
+            result = prepare_array(*self.inputs, progress=self.progress.emit,
+                                   cancelled=self.isInterruptionRequested,
+                                   previous_surfaces=self.previous_surfaces)
             if result is not None and not self.isInterruptionRequested():
                 self.ready.emit(result)
         except Exception as error:
             self.failed.emit(str(error))
+        finally:
+            self.previous_surfaces.clear()
 
 
 class PlotPage(QWidget):
@@ -102,6 +132,7 @@ class PlotPage(QWidget):
         self._fit_width_timer = QTimer(self, singleShot=True)
         self._fit_width_timer.timeout.connect(self._resize_fit_width)
         self.worker = None
+        self._surface_cache = {}
         self._point_map_task = None
         self._point_map_requests = {}
         self.pending_fill_refresh = False
@@ -114,7 +145,7 @@ class PlotPage(QWidget):
         self.artists = []
         self.font_timer = QTimer(self, interval=120, singleShot=True)
         self.font_timer.timeout.connect(self.apply_font_style)
-        self.style_timer = QTimer(self, interval=120, singleShot=True)
+        self.style_timer = QTimer(self, interval=16, singleShot=True)
         self.style_timer.timeout.connect(self.apply_plot_style)
         self.overlay_timer = QTimer(self, interval=120, singleShot=True)
         self.overlay_timer.timeout.connect(self.apply_overlay_visibility)
@@ -268,7 +299,7 @@ class PlotPage(QWidget):
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self.scroll.setBackgroundBrush(Qt.GlobalColor.white)
         self.scroll.setDragMode(QGraphicsView.DragMode.NoDrag)
-        self.scroll.viewport().installEventFilter(self)
+        watch_viewport(self.scroll, self)
         self.copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
         self.copy_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.copy_shortcut.activated.connect(self.copy_png)
@@ -963,6 +994,7 @@ class PlotPage(QWidget):
                      and self.result["shape"] != result["shape"])
             saved_view = self.capture_view() if state['preserve_view'] and not refit else None
             self.result = result
+            cache_surfaces(self._surface_cache, result["scenes"])
             self._pending_render = None
             self._update_captions()
             self._export_dirty = True
@@ -1131,8 +1163,45 @@ class PlotPage(QWidget):
                 return
             base = self.result
         current = self._styled_result(base, self._presentation_fields | set(fields))
+        if base is self.result and self._apply_palette_only(current):
+            return
         self._preserve_view = True
         self.render_result(current)
+
+    def _apply_palette_only(self, current):
+        """Prepare all pixels before publishing. Keep the existing zoom, labels and geometry."""
+        # Wafers / column changes layout without changing the plot settings.
+        wafers, metrics = current.get("source_shape", current["shape"])
+        if wafer_grid_shape(wafers, metrics, self.wafers_per_column.value()) != current["shape"]:
+            return False
+        panels = self.map_grid.panels
+        before, after = self.result['settings'], current['settings']
+        if (replace(before, cmap=after.cmap, cmap_range=after.cmap_range, opacity=after.opacity) != after
+                or len(panels) != len(current['scenes']) or not panels
+                or any(panel.font_size != int(self.font_size.currentText())
+                       or panel.source is not scene
+                       for panel, scene in zip(panels, self.result['scenes']))):
+            return False
+        try:
+            palettes = [panel.prepare_palette(scene['options'], panel) if panel.image is not None else None
+                        for panel, scene in zip(panels, current['scenes'])]
+        except Exception:
+            # The normal renderer handles errors and reports them to the user.
+            return False
+        self._cancel_background_draw()
+        for panel, scene, palette in zip(panels, current['scenes'], palettes):
+            panel.source = scene
+            panel.settings = after
+            if palette is not None:
+                panel.update_palette(prepared=palette)
+        self.result = current
+        self._export_dirty = True
+        self.dirty = False
+        available = bool(self.map_grid.valid_count)
+        self.export_button.setEnabled(available)
+        self.copy_button.setEnabled(available)
+        self.status.setText(f"{self.map_grid.valid_count} maps · {after.cmap} · {after.opacity:.0%} opacity")
+        return True
 
     def apply_plot_style(self):
         self._submit_presentation({'cmap', 'cmap_range', 'opacity', 'show_colorbar', 'contour', 'point_outline'})
@@ -1376,6 +1445,7 @@ class PlotPage(QWidget):
                 _release_cancelled_job(job)
             self.draw_button.setText("Draw selected")
         self.map_grid.clear()
+        self._surface_cache.clear()
         self.result = None
         self._artists = []
         self._export_dirty = True

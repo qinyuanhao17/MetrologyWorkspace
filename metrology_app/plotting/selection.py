@@ -7,6 +7,7 @@ from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt
 from PyQt6.QtWidgets import QApplication, QRubberBand
 
 from ..appearance import SELECTION_HIGHLIGHT_COLOR, SELECTION_LINKED_COLOR
+from .gpu import watch_viewport
 
 
 class BoxDrag(QObject):
@@ -20,9 +21,12 @@ class BoxDrag(QObject):
         self.zoom = zoom
         self.select_click = select_click
         self.on_click = on_click
+        self.reset_drag_band()
+        watch_viewport(view, self)
+
+    def reset_drag_band(self):
         self.start = None
-        self.band = QRubberBand(QRubberBand.Shape.Rectangle, view.viewport())
-        view.viewport().installEventFilter(self)
+        self.band = QRubberBand(QRubberBand.Shape.Rectangle, self.view.viewport())
 
     def eventFilter(self, watched, event):
         kind = event.type()
@@ -99,6 +103,7 @@ class DataPointEdits:
         self.removed_by_plot = {}
         self.preview_keys = set()
         self.preview_rows = set()
+        self._linked_rows = None
         self.preview_context = None
         self.die_map_selection = False
         self._selections = WeakSet()
@@ -130,6 +135,7 @@ class DataPointEdits:
             if isinstance(row, Integral)
         }
         self.preview_context = context
+        self._linked_rows = None
         for selection in self._live_selections():
             if selection is not source and selection.in_context(context):
                 selection.selected.clear()
@@ -141,6 +147,7 @@ class DataPointEdits:
         context = self.preview_context
         self.preview_keys.clear()
         self.preview_rows.clear()
+        self._linked_rows = None
         self.preview_context = None
         self.die_map_selection = False
         for selection in self._live_selections():
@@ -183,6 +190,10 @@ class DataPointEdits:
             self.unchecked, self.applied_unchecks)
         other.difference_update(changed_keys)
         history.update(changed_keys)
+        # Selection tokens are positions in the old scatter. After compaction
+        # those positions can refer to different source rows.
+        if not from_removed:
+            self.clear_highlight()
         return changed_keys
 
     def restore(self, *, from_removed=False):
@@ -223,6 +234,25 @@ class DataPointEdits:
         self.applied_unchecks.clear()
         self.removed_by_plot.clear()
         self.clear_highlight()
+
+
+def restore_chart_selection(page):
+    """Restore a TestFlag edit only on the same plot and same source rows."""
+    pending = getattr(page, "_flag_selection", None)
+    if pending is None:
+        return
+    page._flag_selection = None
+    edits, positions, selected = pending
+    if edits.preview_rows != positions:
+        return
+    for index, plot in enumerate(page.plot_widgets):
+        points = getattr(plot, "point_selection", None)
+        if points is not None:
+            rows = selected.get(getattr(plot, "_selection_identity", index))
+            if rows:
+                points.selected = points.tokens_for_rows(rows)
+                points.update_highlight()
+                points.update_preview()
 
 
 def populate_test_flag_menu(menu, values, callback):
@@ -429,10 +459,11 @@ class CurveSelection:
         if self.data is None:
             return
         rows = self.data_keys(self.selected)
+        records = self.data.records() if rows and self.data.records is not None else None
         keys = set()
         for row in rows:
             try:
-                key = self.data.record_key(int(row))
+                key = self.data.record_key(int(row), records)
             except (TypeError, ValueError):
                 key = row
             if key is not None:
@@ -454,6 +485,14 @@ class CurveSelection:
             picked = self.tokens_for_rows(self.data.preview_rows)
             if picked:
                 return picked - self.selected
+            if self.data.records is not None and self.data.preview_keys:
+                # Linked Ref and Raw series can have different offsets for the
+                # same measurement. Resolve those offsets once per gesture.
+                if self.data._linked_rows is None:
+                    self.data._linked_rows = {
+                        row for row, key in enumerate(self.data.records()) if key in self.data.preview_keys
+                    }
+                return self.tokens_for_rows(self.data._linked_rows) - self.selected
         return self.tokens_for_keys(self.data.preview_keys)
 
     def tokens_for_rows(self, source_rows):
@@ -538,8 +577,8 @@ class CurveSelection:
                 continue
             if index >= len(x) or not np.isfinite(y[index]):
                 continue
-            points.append(self.primary.mapSceneToView(
-                view.mapViewToScene(QPointF(float(x[index]), float(y[index])))))
+            point = QPointF(float(x[index]), float(y[index]))
+            points.append(point if view is self.primary else self.primary.mapSceneToView(view.mapViewToScene(point)))
         color = (SELECTION_HIGHLIGHT_COLOR if self.data.die_map_selection else SELECTION_LINKED_COLOR)
         if self.preview.opts["pen"].color().name().casefold() != color.casefold():
             self.preview.setPen(color, width=2.4)
@@ -646,8 +685,11 @@ class CurveSelection:
 
     def data_keys(self, points):
         keys = set()
+        rows_by_item = {}
         for item, index in points:
-            rows = self._item_rows(item)
+            if item not in rows_by_item:
+                rows_by_item[item] = self._item_rows(item)
+            rows = rows_by_item[item]
             if rows is not None and index < len(rows):
                 row = rows[index]
                 if isinstance(row, (tuple, set, frozenset, list)):
@@ -852,7 +894,9 @@ class CurveSelection:
             hidden = self.masks.get(item, (None, None, set(), None))[2]
             for index in by_item[item]:
                 if index < len(y) and index not in hidden and np.isfinite(y[index]):
-                    point = self.primary.mapSceneToView(view.mapViewToScene(QPointF(x[index], y[index])))
+                    point = QPointF(x[index], y[index])
+                    if view is not self.primary:
+                        point = self.primary.mapSceneToView(view.mapViewToScene(point))
                     xs.append(point.x())
                     ys.append(point.y())
         self.highlight.setData(xs, ys)

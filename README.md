@@ -1,6 +1,6 @@
 # Metrology Workspace
 
-Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Reference Summarizer** 七个工具。每次打开都会创建一个独立窗口，同一工具可以同时开多个实例；窗口可命名、勾选随 WKB 保存。当前源码版本为 **v5.7.6**。Windows x64 Setup 见 [v5.7.4 发布页](https://github.com/qinyuanhao17/MetrologyWorkspace/releases/tag/v5.7.4)。
+Metrology Workspace 是一套 Python 3.10+ / PyQt6 桌面工具，用于整理量测数据、完成 Card 匹配、Dynamic 重复性分析，并绘制 Wafer Map、光谱、径向图、相关性图和趋势图。主窗口提供 **Match Workbook**、**Wafer Map**、**Spectra Viewer**、**Correlation and Trend**、**Dynamic**、**AutoWeighting Writer** 和 **Reference Summarizer** 七个工具。每次打开都会创建一个独立窗口，同一工具可以同时开多个实例；窗口可命名、勾选随 WKB 保存。当前源码版本为 **v5.7.6**。Windows x64 Setup 见 [v5.7.6 发布页](https://github.com/qinyuanhao17/MetrologyWorkspace/releases/tag/v5.7.6)。
 
 v4.3.1 修复 Match Group / Wafer 导出中曲线、Wafer 标签和分界线不一致的问题：原生 Trend、Bias 与 Bias % 改为绑定单元格的 XY series，Show Wafer Group 的真实宽度会同步作用于数据；Wafer 标签保持各自 span 中心。单独 Group 页始终展示全部 Wafer，Match Wafer 改为不分页的一张完整图，数值轴只保留一个 Die Seq 标题，并在每个 Wafer 内按可用宽度生成密集刻度。完整 Undo、宽表粘贴/删除和多窗口阶段切换仍可能等待，不能把局部提速理解为整体流畅度全部达标。
 
@@ -83,6 +83,12 @@ python -m PyInstaller --noconfirm --clean MetrologyWorkspace.spec
 
 ## 设置
 
+运行 Windows Setup 时可在 **Chart rendering** 页选择 GPU 或 CPU。新安装默认选择 CPU，升级时可保留原设置。静默安装默认保留设置，也可指定 `/RENDERER=gpu` 或 `/RENDERER=cpu`。
+
+在主窗口 **Settings… → Chart rendering** 勾选 **GPU acceleration (OpenGL)** 并点 **Save**，可切换已打开和新建图表的屏幕绘制。默认关闭。支持 Spectra Viewer、Die Map、Wafer Map、Radius、Match Workbook、Correlation、Trend、Dynamic、统计图、Ref 和整页图表预览。显卡或驱动无法创建绘图区时，受影响的图表会回退到普通绘制。
+
+GPU 模式会多占一些显存和内存。保存时取消勾选可立即切回普通绘制，部分图形资源会保留到关闭窗口。插值、回归、源数据和导出文件仍沿用原有计算与输出方式。参见[绘图性能和验证方法](docs/validation/gpu-rendering-2026-12-27.md)。
+
 从主窗口左上角菜单打开 **Settings…**。这里可以设置主题、分辨率、默认色阶、字体、插值平滑、Min R²、边缘填充、共享色阶、点值、色条、等值线和测点样式。**Recovery interval** 设置恢复草稿检查周期，默认 120 秒，可改为 30–1800 秒；Save 后更新所有已打开的文档，Cancel 不改变原设置。周期越长，异常退出时可能丢失的最近编辑越多。
 
 点击 **Save** 后，源码版会把配置写入 `config/settings.yaml` 并立即生效。便携版仍保存到 EXE 旁边。**Load from YAML** 用于重新读取磁盘上的设置。浅色和深色主题都会同步应用到原生窗口标题栏。
@@ -163,11 +169,11 @@ Legend 区域的右键提供 **Show All / Hide All / Select Channel**，可跨�
 
 光谱绘图按每条源光谱裁剪视口外数据，并在边界保留线宽范围与相邻点。曲线开启抗锯齿；多颜色密集全览的屏幕折线使用 0.25 个物理像素的简化容差，放大或调整尺寸时按新像素比例重新生成。NaN 间断、源身份和完整源样本保留，不平滑、不平均或插值；计算、点击选中和原生导出仍使用原始数据。真实数据性能与全点原生绘制对照见 `scripts/benchmark_spectra_load_quality.py --verify-pixels`。
 
-读取在后台进行，进度提示限制刷新频率，长文件名和加载控件不会挤压已有绘图区。TSD 加密封装单独标记为 encrypted，并提示从授权环境导出解密后的 SME 副本；其余可读取文件照常载入。重复 Add 不累积相同错误或重建未变化的曲线，保留现有缩放。密集绘图的数据准备与布局重绘逐图处理，曲线图像由两个后台进程绘制；窗口缩放时保留已有曲线预览，后台完成后换成新尺寸的清晰图像。连续更改只发布最新数据和坐标版本，取消勾选或关闭窗口会取消过期工作；高亮保持原线宽且不改变轴范围。全量图像仍需后台更新时间，具体耗时与输入停顿分别记录在 [读取与画质验证](docs/validation/spectra-load-quality-2026-11-02.md)。
+读取在后台进行，进度提示限制刷新频率，长文件名和加载控件不会挤压已有绘图区。TSD 加密封装单独标记为 encrypted，并提示从授权环境导出解密后的 SME 副本；其余可读取文件照常载入。重复 Add 不累积相同错误或重建未变化的曲线，保留现有缩放。密集绘图的数据准备与布局重绘逐图处理，支持的密集实线可由 GPU 直接绘制，其余曲线缓存由共享 CPU 进程池绘制。主窗口 Settings 的 Max CPU render processes 可选择 Auto 或 1–8 个进程；窗口缩放时保留已有曲线预览，后台完成后换成新尺寸的清晰图像。连续更改只发布最新数据和坐标版本，取消勾选或关闭窗口会取消过期工作；高亮保持原线宽且不改变轴范围。全量图像仍需后台更新时间，具体耗时与输入停顿分别记录在 [读取与画质验证](docs/validation/spectra-load-quality-2026-11-02.md)。
 
 **Open Die Map** 打开独立非模态窗口，每张图对应一个 Wafer ID、Lot、PAD 组合，标题包含这三个字段，默认 12 张图一页；图块保持正方形，并沿用按 X/Y 范围识别常见 100/200/300 mm 晶圆的规则。图内只绘制晶圆轮廓、全部有效坐标位点和 Die 编号，不插值或绘制色阶面。点击点会同步选择树中的 Spectrum、突出对应图例和高亮曲线。
 
-不修改原光谱数据，不做插值或启用 OpenGL。BBSE 仿真样本保留在 `Simulation` 树分组中，不虚构 Die Map 位点；未知结构进入 `Load errors`。Instrument、Mode、SE3/SE3.5 等版本字段仅作信息展示，按实际通道数组结构读取，波长点数由各通道自身数据决定；支持已验证的 UVSE、IRSE 和 LDSR-P 数据，TSD 加密文件仍需授权环境提供可读副本。
+屏幕加速不修改原光谱数据，也不对光谱做插值。BBSE 仿真样本保留在 `Simulation` 树分组中，不虚构 Die Map 位点；未知结构进入 `Load errors`。Instrument、Mode、SE3/SE3.5 等版本字段仅作信息展示，按实际通道数组结构读取，波长点数由各通道自身数据决定；支持已验证的 UVSE、IRSE 和 LDSR-P 数据，TSD 加密文件仍需授权环境提供可读副本。
 
 Die Map 支持鼠标左键拖动框选，框内重合位点的全部光谱一起选中，树与曲线高亮同步。Ctrl/Shift 拖动追加选择；普通空框或空白单击清空选择。框选不会缩放或移动晶圆视图。
 

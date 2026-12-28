@@ -687,6 +687,16 @@ class CorrelationWindow(DataWorkspaceWindow):
         return changed | {row for row in rows
                           if (row - split if row >= split else row) in changed_raw and row not in independent}
 
+    @staticmethod
+    def _redraw_after_chart_edit(page, state):
+        page.input_refresh_timer.stop()
+        dense = len(page.frame) >= 2000
+        page.restore_draw_state(state, background=dense, wait_for_show=dense and not page.isVisible())
+        if dense and page.selector.selected_cells():
+            # A regroup can change the selector shape during a chart edit.
+            # Keep the graph visible while the replacement is being prepared.
+            page.stack.setCurrentWidget(page.interactive_scroll)
+
     def _write_chart_flags(self, rows, value):
         # TestFlag can split or merge groups, but never changes source row
         # positions. Carry both the drawn boxes and the point selection by row.
@@ -701,7 +711,7 @@ class CorrelationWindow(DataWorkspaceWindow):
             for index, plot in enumerate(page.plot_widgets):
                 points = getattr(plot, "point_selection", None)
                 if points is not None and points.selected:
-                    selected[index] = points.data_keys(points.selected)
+                    selected[getattr(plot, "_selection_identity", index)] = points.data_keys(points.selected)
             drawn[page] = (page.draw_state(), page.selection.get("groups", {}), selected)
 
         with self.input_update():
@@ -721,18 +731,17 @@ class CorrelationWindow(DataWorkspaceWindow):
                          for metric, previous in by_metric.items() if not previous.isdisjoint(positions)}
                 if cells:
                     state["cells"] = cells
-            page.restore_draw_state(state)
+            self._redraw_after_chart_edit(page, state)
 
         keys, context, positions, from_map = preview
         if keys or positions:
             edits.highlight(keys, context, rows=positions, from_die_map=from_map)
+        from .plotting.selection import restore_chart_selection
         for page, (_, _, selected) in drawn.items():
-            for index, plot in enumerate(page.plot_widgets):
-                if index in selected and hasattr(plot, "point_selection"):
-                    points = plot.point_selection
-                    points.selected = points.tokens_for_rows(selected[index])
-                    points.update_highlight()
-                    points.update_preview()
+            if selected:
+                page._flag_selection = edits, positions, selected
+                if page.ready and not page.background_render_pending:
+                    restore_chart_selection(page)
 
     def _write_flag_values(self, rows, value):
         raw, reference = self._chart_source_rows(rows)

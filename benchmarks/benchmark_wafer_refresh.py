@@ -26,6 +26,8 @@ def main():
     parser.add_argument('--parameters', type=int, default=50)
     parser.add_argument('--maps', type=int, nargs='+', default=[10, 30, 50])
     parser.add_argument('--cycles', type=int, default=3)
+    parser.add_argument('--one-wafer', action='store_true',
+                        help='Change only the first wafer and verify all other surfaces')
     parser.add_argument('--mapped-parameters', type=int, default=2)
     parser.add_argument('--baseline-tag')
     parser.add_argument('--profile', action='store_true')
@@ -281,6 +283,9 @@ def main():
     changed = book.raw.copy(deep=True)
     for i in range(args.parameters):
         changed[f'P{i}'] = pd.to_numeric(changed[f'P{i}']).add(.001*(i+1)).map(lambda v: f'{v:.12f}')
+    if args.one_wafer:
+        other = book.raw['Wafer ID'] != book.raw['Wafer ID'].iloc[0]
+        changed.loc[other] = book.raw.loc[other]
     with ExitStack() as stack:
         stack.enter_context(patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard))
         stack.enter_context(patch.object(QMessageBox, 'warning', return_value=QMessageBox.StandardButton.Ok))
@@ -388,7 +393,7 @@ def main():
             finally:
                 if clipboard.text() == edited_tsv:
                     clipboard.setText(original_clipboard)
-    report = {'scenario':args.scenario, 'rows':args.rows, 'raw_parameters':args.parameters,
+    report = {'scenario':args.scenario, 'one_wafer':args.one_wafer, 'rows':args.rows, 'raw_parameters':args.parameters,
               'raw_shape':list(book.raw.shape), 'mapped_parameters':args.mapped_parameters,
               'cycles':args.cycles, 'platform':args.platform, 'baseline_tag':args.baseline_tag, 'light':args.light,
               'profiled':args.profile, 'samples':samples, 'cleanup':cleanup,

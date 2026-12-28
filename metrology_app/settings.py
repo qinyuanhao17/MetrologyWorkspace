@@ -21,6 +21,8 @@ MAX_RECENT_WKBS = 20
 
 DEFAULTS = {
     "theme": "light",
+    "gpu_acceleration": False,
+    "cpu_render_processes": "auto",
     "resolution": "High",
     "color_map": "turbo",
     "color_range_low": 0.1019607843,
@@ -113,7 +115,6 @@ def save_settings(data, path=SETTINGS_PATH, *, expected=None):
     Dialogs may supply the settings they displayed as ``expected`` so another
     save/load in this process cannot silently accept an outdated form.
     """
-    from PyQt6.QtCore import QLockFile
     global _loaded_contents
     path = Path(path).expanduser().resolve()
     if _loaded_path != path:
@@ -129,12 +130,44 @@ def save_settings(data, path=SETTINGS_PATH, *, expected=None):
             candidate[key] = data[key]
     _normalize_recovery_interval(candidate)
     payload = yaml.safe_dump(candidate, sort_keys=False, allow_unicode=True).encode("utf-8")
+    _replace_settings(path, payload, _loaded_contents)
+    _current.clear()
+    _current.update(candidate)
+    _loaded_contents = payload
+    return dict(_current)
+
+
+def configure_installed_renderer(mode, path=SETTINGS_PATH):
+    """Apply the Setup choice without normalizing or dropping unrelated preferences."""
+    if mode not in ("cpu", "gpu"):
+        raise ValueError("Expected cpu or gpu")
+    path = Path(path).resolve()
+    original = _file_contents(path)
+    try:
+        data = yaml.safe_load(original.decode("utf-8")) if original is not None else None
+    except yaml.YAMLError as error:
+        raise ValueError("Invalid settings file") from error
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("Settings must contain a YAML mapping.")
+    enabled = mode == "gpu"
+    if data.get("gpu_acceleration") is enabled:
+        return
+    data["gpu_acceleration"] = enabled
+    payload = yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode("utf-8")
+    _replace_settings(path, payload, original)
+
+
+def _replace_settings(path, payload, original):
+    from PyQt6.QtCore import QLockFile
+
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(path) + ".lock")
     if not lock.tryLock(0):
         raise OSError("Settings are busy or cannot be locked. Please retry saving.")
     try:
-        if _file_contents(path) != _loaded_contents:
+        if _file_contents(path) != original:
             raise SettingsConflictError("Settings changed on disk. Reload and review them before saving.")
         descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
@@ -145,12 +178,8 @@ def save_settings(data, path=SETTINGS_PATH, *, expected=None):
             os.replace(temporary, path)
         finally:
             Path(temporary).unlink(missing_ok=True)
-        _current.clear()
-        _current.update(candidate)
-        _loaded_contents = payload
     finally:
         lock.unlock()
-    return dict(_current)
 
 
 def get_settings():

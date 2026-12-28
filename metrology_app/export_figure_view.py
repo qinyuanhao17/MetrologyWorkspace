@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QLabel, QScrollBar, QVBoxLayout, QWidget
 from .analysis_export import _series_color
 from .excel_export import EXCEL_SCREEN_DPI, _match_chart_margins, _trend_x_limits, footer_boundaries, plot_scale
 from .plotting.interactive import InteractivePlotWidget, place_legend_above_frame
+from .plotting.gpu import watch_viewport
 from .plotting.sequence_axis import DieSequenceAxis, SpanLabelAxis
 
 
@@ -135,7 +136,9 @@ class ExportFigureView(QWidget):
             axes['bottom'] = axis
         elif ticks:
             axes['bottom'] = DieSequenceAxis(ticks)
-        self.plot = InteractivePlotWidget(axisItems=axes, background='white')
+        # Sheet charts are children of a QGraphicsProxyWidget. A nested
+        # OpenGL viewport would disappear when the outer scene paints them.
+        self.plot = InteractivePlotWidget(axisItems=axes, background='white', embedded=self.sheet_canvas)
         box = self.plot.view_box
         box.sigXRangeChanged.connect(self._sync_scrollbar)
         box.sigResized.connect(self._resize_plot)
@@ -164,7 +167,10 @@ class ExportFigureView(QWidget):
         self._set_frame_margins()
         legend = None
         if spec.get('legend', True) and series:
-            legend = self.plot.addLegend(labelTextColor='#334155')
+            # The heading is a separate label. Give the legend the unused
+            # title cell and let the layout position it above the axes.
+            item.layout.removeItem(item.titleLabel)
+            legend = self.plot.addLegend(offset=None, labelTextColor='#334155')
         views = self._add_series(series, spec)
         if legend is not None:
             place_legend_above_frame(self.plot, columns=min(4, len(series)),
@@ -177,7 +183,7 @@ class ExportFigureView(QWidget):
             self.plot.addItem(pg.InfiniteLine(pos=y, angle=0, pen=pg.mkPen(color, style=Qt.PenStyle.DashLine)))
         for view in views:
             view.disableAutoRange()
-        self.plot.viewport().installEventFilter(self)
+        watch_viewport(self.plot, self)
         self._set_x_start(self.bounds[0])
 
     def resizeEvent(self, event):

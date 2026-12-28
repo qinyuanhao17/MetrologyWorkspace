@@ -7,6 +7,16 @@ from pathlib import Path
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
+    if sys.argv[1:2] == ["--setup-renderer"]:
+        # Setup runs this once, without starting Qt windows or recovery.
+        from metrology_app.settings import configure_installed_renderer
+        if len(sys.argv) != 3:
+            sys.exit(2)
+        try:
+            configure_installed_renderer(sys.argv[2])
+        except (ValueError, OSError):
+            sys.exit(1)
+        sys.exit(0)
 
 # PyInstaller's Matplotlib hook normally creates a disposable font cache on
 # every launch. A stable per-user cache makes repeated module opens much faster.
