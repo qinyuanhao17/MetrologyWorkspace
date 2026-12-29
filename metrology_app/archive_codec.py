@@ -1,4 +1,4 @@
-"""Sequential XAR codec for the observed version 7 and 8 layouts.
+"""Sequential XAR codec for JP5.2 (revision 5) and JP6.1 (7 and 8).
 
 Opaque settings belong to the original document. Keep those bytes when
 editing. New documents use instrument defaults, never a template wafer's
@@ -16,7 +16,7 @@ import numpy as np
 
 from .archive_builder import (
     ArchiveChannel, ArchiveDocument, ArchiveEntry, ArchiveError, ArchiveRecordView,
-    MAX_PARAMETERS, N_CH, N_WL_MAX, N_WL_MIN, _parameter_names,
+    JP_REVISIONS, MAX_PARAMETERS, N_CH, N_WL_MAX, N_WL_MIN, _parameter_names,
     _qstring, _u64, _value_bytes, _variance_mean,
 )
 
@@ -67,6 +67,8 @@ class Descriptor:
     control: bytes
     config: bytes
     reserved: bytes
+    # JP5.2 can round AOI in the header while preserving it in each spectrum.
+    header_control: bytes = b""
 
     @property
     def angles(self):
@@ -86,27 +88,72 @@ class Header:
     def version(self):
         return self.prefix[4]
 
+    @property
+    def jp_version(self):
+        return next(jp for jp, versions in JP_REVISIONS.items() if self.version in versions)
+
+    def compatible_for_append(self, other):
+        if self.version != other.version or self.descriptors != other.descriptors:
+            return False
+        # A single output header cannot represent different v5 GPR settings.
+        # Ignore the split state and sample count, which are rebuilt on save.
+        return self.version != 5 or self.settings[:-33] == other.settings[:-33]
+
+
+# Offsets are relative to the end of each revision's settings, including
+# optional model parameters. The sample count is always at -16.
+_SPLIT_OFFSETS = {5: -33, 7: -45, 8: -49}
+
+
+def _read_v5_settings(r):
+    """Walk the optional GPR object and its counted vectors, never scan for paths."""
+    start = r.pos
+    r.take(203)
+    tag = r.number("I")
+    if tag:
+        require(tag == 0x80000001 and r.string() == "PMISH::GPR_Params",
+                "Unsupported JP5.2 model settings")
+        r.expect(0x80000001, "GPR object", "I")
+        r.expect(2, "GPR revision", "I")
+        r.take(48)
+        for _ in range(2):
+            count = r.number()
+            require(count <= (len(r.data) - r.pos) // 8, "Invalid GPR vector count")
+            for _ in range(count):
+                r.take(8 * r.number())
+    for _ in range(2):
+        r.take(8 * r.number())
+    r.take(33)
+    return bytes(r.data[start:r.pos])
+
 
 def read_header(r):
     prefix = bytes(r.take(20))
     magic, version, channels = struct.unpack_from("<IIQ", prefix)
-    require(magic == 6 and version in (7, 8), f"Unsupported XAR signature/version {magic}/{version}")
-    require(0 < channels <= len(r.data) // 2400, "Invalid channel count")
+    require(magic == 6 and version in _SPLIT_OFFSETS, f"Unsupported XAR signature/version {magic}/{version}")
+    require(0 < channels <= len(r.data) // 149, "Invalid channel count")
+    if version == 5:
+        require(prefix[16:] == struct.pack("<I", 3), "Invalid JP5.2 descriptor revision")
     descriptors = []
     for index in range(channels):
         control = bytes(r.take(28))
         if index == 0:
             extra = bytes(r.take(4))
-        # Both template families have the same size instrument configuration.
-        config = bytes(r.take(2349))
+        # Instrument grid length is independent of the measured wavelengths.
+        start = r.pos
+        r.take(69)
+        grid_size = r.number()
+        require(0 < grid_size <= N_WL_MAX, "Invalid instrument grid size")
+        r.take(8 * grid_size + 24)
+        config = bytes(r.data[start:r.pos])
         family = r.string()
         r.expect(index + 1, "descriptor index", "I")
         label = r.string()
-        desc = Descriptor(family, label, control, config, bytes(r.take(8)))
+        desc = Descriptor(family, label, control, config, bytes(r.take(0 if version == 5 else 8)))
         require(all(map(math.isfinite, desc.angles)), "Non-finite channel angles")
         descriptors.append(desc)
-    settings = bytes(r.take(288 if version == 7 else 300))
-    split = struct.unpack_from("<Q", settings, -45 if version == 7 else -49)[0]
+    settings = _read_v5_settings(r) if version == 5 else bytes(r.take(288 if version == 7 else 300))
+    split = struct.unpack_from("<Q", settings, _SPLIT_OFFSETS[version])[0]
     require(split in (1, 3), f"Unknown split state {split}")
     count = struct.unpack_from("<Q", settings, len(settings) - 16)[0]
     require(count > 0, "No samples")
@@ -117,14 +164,14 @@ def header_bytes(header):
     out = bytearray(header.prefix)
     struct.pack_into("<Q", out, 8, len(header.descriptors))
     for i, desc in enumerate(header.descriptors):
-        out += desc.control
+        out += desc.header_control or desc.control
         if not i:
             out += header.first_extra
         out += desc.config
         out += _qstring(desc.family) + struct.pack("<I", i + 1)
         out += _qstring(desc.label) + desc.reserved
     settings = bytearray(header.settings)
-    struct.pack_into("<Q", settings, -45 if header.version == 7 else -49, header.split)
+    struct.pack_into("<Q", settings, _SPLIT_OFFSETS[header.version], header.split)
     struct.pack_into("<Q", settings, -16, header.count)
     return out + settings
 
@@ -172,7 +219,36 @@ class Layout:
     first_marker: bytes
 
 
-def read_tail(r, n, split):
+def _has_prefix_mean(column, mean):
+    total = 0.0
+    for count, value in enumerate(column[:-1], 1):
+        total += float(value)
+        if total / count == mean:
+            return True
+    return False
+
+
+def _validate_means(groups, columns, names, *, legacy_split):
+    means = [(key, values) for group in groups[2:] for key, _, values in group
+             if key.endswith("Mean")]
+    for j, column in enumerate(columns):
+        if not len(column):
+            continue
+        expected = _variance_mean(column)
+        for key, values in means:
+            if math.isclose(values[j], expected, rel_tol=1e-11, abs_tol=1e-12):
+                continue
+            # Some appended v5 files retain the first batch's statistics.
+            # Accept only a common, exact prefix mean in all four fields.
+            # Sparse values are independently checked against the dense echo.
+            if (legacy_split and len(means) == 4 and math.isfinite(values[j])
+                    and all(v[j] == values[j] for _, v in means)
+                    and _has_prefix_mean(column, values[j])):
+                break
+            raise ArchiveError(f"Inconsistent {key} for {names[j]}")
+
+
+def read_tail(r, n, split, *, version):
     prefix = bytes(r.take(8))
     width = r.number()
     require(1 <= width <= MAX_PARAMETERS, f"Invalid REF width {width}")
@@ -197,13 +273,7 @@ def read_tail(r, n, split):
     r.expect(n, "Ref Type count")
     types = tuple(r.string() for _ in rows)
     stats, groups = read_stats(r, width)
-    for group in groups[2:]:
-        for name, _, values in group:
-            if name.endswith("Mean"):
-                for j, value in enumerate(values):
-                    if len(columns[j]):
-                        require(math.isclose(value, _variance_mean(columns[j]), rel_tol=1e-11, abs_tol=1e-12),
-                                f"Inconsistent {name} for {names[j]}")
+    _validate_means(groups, columns, names, legacy_split=version == 5 and split == 3)
     r.expect(n, "echo count")
     for row in rows:
         r.expect(width, "echo width")
@@ -226,6 +296,7 @@ def read_document(data, path=Path("")):
     header = read_header(r)
     n = header.count
     channels = len(header.descriptors)
+    descriptors = list(header.descriptors)
     require(n * channels <= len(data) // (136 * N_WL_MIN), "Implausible sample count")
     records = []
     for sample in range(n):
@@ -238,8 +309,16 @@ def read_document(data, path=Path("")):
         r.expect(channels, "sample channel count")
         if not sample:
             marker = bytes(r.take(4))
-        for index, desc in enumerate(header.descriptors):
+            if header.version == 5:
+                require(marker == struct.pack("<I", 2), "Invalid JP5.2 sample revision")
+        for index, desc in enumerate(descriptors):
             ctrl = bytes(r.take(28))
+            if header.version == 5 and not sample and ctrl != desc.control:
+                aoi = struct.unpack_from("<d", ctrl, 4)[0]
+                require(ctrl[:4] == desc.control[:4] and ctrl[12:] == desc.control[12:]
+                        and math.isfinite(aoi) and round(aoi, 4) == desc.angles[0],
+                        f"Invalid JP5.2 control at channel {index}")
+                descriptors[index] = desc = replace(desc, header_control=desc.control, control=ctrl)
             require(ctrl == desc.control, f"Channel control disagrees with header at sample {sample}, channel {index}")
             points = r.number()
             require(N_WL_MIN <= points <= N_WL_MAX, f"Unsupported wavelength count {points}")
@@ -251,7 +330,7 @@ def read_document(data, path=Path("")):
             lead = bytes(r.take(8))
             r.expect(index + 1, "channel end index", "I")
             require((r.string(), r.string()) == (desc.family, desc.label), "Channel label mismatch")
-            trail = bytes(r.take(8))
+            trail = bytes(r.take(0 if header.version == 5 else 8))
             records.append(ArchiveRecordView(
                 len(records), identity[0], identity[1], "", "", identity[2], identity[3],
                 0, 0, "", wave, matrix, channel_index=index, instrument=desc.family,
@@ -267,7 +346,8 @@ def read_document(data, path=Path("")):
             record.chained_timestamp = timestamp
             record.separator = separator
     offset = r.pos
-    tail = read_tail(r, n, header.split)
+    header = replace(header, descriptors=tuple(descriptors))
+    tail = read_tail(r, n, header.split, version=header.version)
     for i, record in enumerate(records):
         j = i // channels
         record.parameters = tail.rows[j]
@@ -307,13 +387,41 @@ def template_layout(template):
     r.string()
     r.take(8)
     r.string()
-    tail = read_tail(r, header.count, header.split)
+    tail = read_tail(r, header.count, header.split, version=header.version)
     return Layout(header, tail, 0, struct.pack("<I", 3))
 
 
 def channels_of(entry):
     return entry.channels or (ArchiveChannel("UVSE", "UVSE_0_45.00",
                                              entry.wavelength, entry.matrix),)
+
+
+def _output_layout(source, editing, jp_version, channel_count):
+    """Retain native layouts, but start explicit conversions from clean defaults."""
+    if jp_version is None or jp_version == source.header.jp_version:
+        return source, editing
+    require(jp_version in JP_REVISIONS, f"Unsupported JP version: {jp_version}")
+    if editing:
+        from .archive_builder import load_template
+        from .archive_multi import load_multi_template
+        source = template_layout(load_multi_template() if channel_count > 1 else load_template())
+    revision = JP_REVISIONS[jp_version][0]
+    if revision == source.header.version:
+        return source, False
+    require(revision == 5 and source.header.version == 7, "Unsupported XAR conversion")
+    # Revision 5 omits the v7 model fields and the 12 bytes before the
+    # sample count. The empty model object uses the same instrument defaults.
+    h = source.header
+    s = h.settings
+    settings = s[:185] + struct.pack("<II", 3, 0) + s[213:260] + s[272:]
+    header = replace(h, prefix=struct.pack("<IIQI", 6, revision, channel_count, 3),
+                     settings=settings)
+    return replace(source, header=header, first_marker=struct.pack("<I", 2)), False
+
+
+def _channel_padding(channel, version):
+    lead, trail = channel.padding
+    return lead, b"" if version == 5 else trail or bytes(8)
 
 
 def channel_identity(channel):
@@ -350,14 +458,15 @@ def make_header(source, channels, n, split, editing):
             desc = replace(desc, control=bytes(ctrl), label=label)
         config = bytearray(desc.config)
         struct.pack_into("<I", config, 0, int(i == 0))
-        descriptors.append(replace(desc, config=bytes(config)))
+        descriptors.append(replace(desc, config=bytes(config),
+                                   reserved=b"" if base.version == 5 else desc.reserved))
     return replace(base, descriptors=tuple(descriptors), count=n, split=3 if split else 1)
 
 
-def statistics(tail, names, rows, means, editing):
+def statistics(tail, names, rows, means, editing, split):
     # Non-mean entries are calibration settings. Keep them by parameter name.
     # Only new columns inherit the bundled settings.
-    if editing and names == tail.names and rows == tail.rows:
+    if editing and names == tail.names and rows == tail.rows and (split or not tail.split_extra):
         return tail.stats
     _, groups = read_stats(Reader(tail.stats), len(tail.names))
     if editing:
@@ -401,7 +510,7 @@ def make_tail(tail, entries, names, rows, split, editing):
     out += indices + tail.index_gap + _u64(n)
     for entry in entries:
         out += _qstring(entry.ref_type)
-    out += statistics(tail, names, rows, means, editing)
+    out += statistics(tail, names, rows, means, editing, split)
     out += _u64(n)
     for row in rows:
         out += _u64(width) + b"".join(map(_value_bytes, row))
@@ -412,7 +521,7 @@ def make_tail(tail, entries, names, rows, split, editing):
     return out, tuple(means)
 
 
-def emit(stream, entries, template, names, split):
+def emit(stream, entries, template, names, split, jp_version=None):
     require(entries, "No spectra to write")
     editing = isinstance(template, Layout)
     source = template_layout(template)
@@ -421,6 +530,7 @@ def emit(stream, entries, template, names, split):
         split = has_test or (editing and source.header.split == 3)
     require(split or not has_test, "Test samples require a split archive")
     first = channels_of(entries[0])
+    source, editing = _output_layout(source, editing, jp_version, len(first))
     signature = tuple(map(channel_identity, first))
     header = make_header(source, first, len(entries), split, editing)
     stream.write(header_bytes(header))
@@ -446,8 +556,9 @@ def emit(stream, entries, template, names, split):
                 values = np.ascontiguousarray(arr, dtype="<f8")
                 stream.write(_u64(values.size))
                 stream.write(memoryview(values).cast("B"))
-            stream.write(channel.padding[0] + struct.pack("<I", j + 1) +
-                         _qstring(desc.family) + _qstring(desc.label) + channel.padding[1])
+            lead, trail = _channel_padding(channel, header.version)
+            stream.write(lead + struct.pack("<I", j + 1) +
+                         _qstring(desc.family) + _qstring(desc.label) + trail)
         stream.write(_qstring(entry.lot) + _qstring(entry.tool_sn))
         stream.write(struct.pack("<ii", entry.field_y, entry.field_x) + _qstring(entry.timestamp))
         if i + 1 < len(entries):
@@ -460,6 +571,9 @@ def emit(stream, entries, template, names, split):
 def verify(document, entries, names, header):
     require(document.columns == names and document.sample_count == len(entries), "REF schema mismatch")
     require(header_bytes(document.layout.header) == header_bytes(header), "Header mismatch")
+    if header.split == 3:
+        require(document.layout.tail.split_extra == bytes(e.split_extra for e in entries),
+                "Split metadata mismatch")
     for i, (sample, entry) in enumerate(zip(document.samples, entries)):
         actual = (sample.path, sample.wafer, sample.pad, sample.die, sample.lot, sample.tool_sn,
                   sample.field_x, sample.field_y, sample.chained_timestamp, sample.ref_type,
@@ -473,7 +587,7 @@ def verify(document, entries, names, header):
             family, label, aoi, azi = channel_identity(channel)
             require(record.instrument == family and record.label == label and record.azi == azi
                     and (aoi is None or record.aoi == aoi)
-                    and record.channel_padding == channel.padding
+                    and record.channel_padding == _channel_padding(channel, header.version)
                     and np.array_equal(record.wavelength, channel.wavelength)
                     and np.array_equal(record.matrix, channel.matrix),
                     f"Sample {i + 1} channel {j + 1} mismatch")

@@ -64,13 +64,15 @@ def verify(path, work):
     # Exercise new-file generation independently of imported opaque settings.
     fresh = [replace(e, sample_metadata=b"", separator=b"", split_extra=0) for e in entries]
     write_archive(target, fresh, load_multi_template() if c > 1 else load_template(),
-                  parameter_names=source.columns, split=True)
+                  parameter_names=source.columns, split=True, jp_version=source.jp_version)
     new = read_archive(target)
+    check(new.jp_version == source.jp_version, "wrong JP version for fresh archive")
     check(new.sample_count == n and new.channel_count == c, "missing spectra")
     check([r.parameters for r in new.samples] == [e.parameters for e in entries], "REF values")
     check([(r.instrument, r.aoi, r.azi) for r in source.records] ==
           [(r.instrument, r.aoi, r.azi) for r in new.records], "angle order")
-    print(f"OK  {path.name}  v{source.layout.header.version}  {n} × {c}  {len(source.columns)} REF")
+    print(f"OK  {path.name}  {source.jp_version}  v{source.layout.header.version}  "
+          f"{n} × {c}  {len(source.columns)} REF")
 
 
 def main():

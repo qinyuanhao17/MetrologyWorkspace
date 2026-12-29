@@ -8,6 +8,17 @@ v4.0.0 在 v4-dev3 基础上整理 Excel/Matplotlib 导出：Match Original 合�
 
 v4.0.1 增加独立工具 **AutoWeighting Writer**（v4.0.0 安装包不含此功能）：在软件内粘贴/打开截图，由本地 CPU 自动识别为基础四列和 Multiple Step 两张可编辑表，合并滚动截图，保留原图复核及冲突候选，支持 `.waw` 保存、恢复和 Excel 导出。无需聊天助手或联网识别服务，模型随完整软件包提供。用法、方案取舍和限制见 [AutoWeighting Writer V1](docs/auto_weighting_writer.md)。此版本还修复 REF/RAW 独立筛选及 WKB 同步；Trend 缺少 Die Seq 时按原始表格行号绘图。全量 854 项测试中 847 项通过、7 项耗时门槛未通过，具体限制在发布说明中列出。
 
+## Archive Builder 的 JP 版本
+
+打开 **Archive Builder → Import Archive** 后，程序会自动识别 JP 版本。选择 **Build Archive…** 或 **Save Archive As…**，在 **Output version** 选项卡中选择使用该文件的 OCD 软件版本。新建默认 **JP6.1**，导入后默认沿用原版本。清空工作区会恢复新建默认值。
+
+| JP 版本 | 可读取的 XAR 内部版本 | 新建时写入 |
+| --- | --- | --- |
+| JP6.1 | 7、8 | 7 |
+| JP5.2 | 5 | 5 |
+
+同版本另存保留原始内部版本和仪器设置。切换版本会使用目标版本的默认配置，保留选中的光谱、量测身份、REF 和 Train/Test 分组。**Inner** 仍会清空所选参数两端的极值。若需保留全部 REF，请选 **Alldata**。保存前程序会重新解析并核对文件，另存时请保留原档。实际设备加载兼容性仍需在对应版本的 OCD 中确认。
+
 ## 运行
 
 项目已经提供 Anaconda 环境文件。首次使用时，在项目目录执行：

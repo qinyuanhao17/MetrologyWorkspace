@@ -31,9 +31,11 @@ class EditingTests(unittest.TestCase):
              patch("metrology_app.archive_window._notice", return_value=False) as notice:
             config.return_value.exec.return_value = QDialog.DialogCode.Accepted
             config.return_value.mode = "alldata"
+            config.return_value.jp_version = "JP6.1"
             self.w.build_archive()
             notice.assert_not_called()
             text = report.read_text(encoding="utf-8-sig")
+            self.assertIn("JP6.1", text)
             self.assertIn("Train 9    Test 1", text)
             self.assertIn("光谱样本 9    通道记录 54", text)
             self.assertIn("T1    合计 1    Accuracy 1", text)

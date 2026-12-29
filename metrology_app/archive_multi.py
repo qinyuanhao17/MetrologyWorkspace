@@ -70,7 +70,9 @@ def build_multi_archive_bytes(
     parameter_name: str | None = None,
     parameter_names: Sequence[str] | None = None,
     split: bool | None = None,
+    jp_version: str | None = None,
 ) -> tuple[bytes, float]:
     data, _, mean = build_archive_bytes(entries, template, parameter_name=parameter_name,
-                                        parameter_names=parameter_names, split=split)
+                                        parameter_names=parameter_names, split=split,
+                                        jp_version=jp_version)
     return data, mean

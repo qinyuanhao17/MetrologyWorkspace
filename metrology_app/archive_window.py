@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -60,6 +61,8 @@ from PyQt6.QtWidgets import (
 
 from .archive_report import archive_report, save_report
 from .archive_builder import (
+    DEFAULT_JP_VERSION,
+    JP_VERSIONS,
     N_WL_MAX,
     N_WL_MIN,
     ArchiveChannel,
@@ -345,9 +348,10 @@ class GroupCheckDialog(QDialog):
 
 
 class ArchiveConfigDialog(QDialog):
-    """Pick Alldata vs Inner and name the file: Product_Layer_Kind_Stamp_Note."""
+    """Choose the target JP version, archive type and output name."""
 
-    def __init__(self, names, parent=None, when=None):
+    def __init__(self, names, parent=None, when=None, *, jp_version=DEFAULT_JP_VERSION,
+                 source_jp_version=None):
         super().__init__(parent)
         self.setWindowTitle("Archive configuration")
         self.setModal(True)
@@ -358,7 +362,23 @@ class ArchiveConfigDialog(QDialog):
         self.layer = ""
         self.note = ""
         self.file_stem = ""
+        self.source_jp_version = source_jp_version
         layout = QVBoxLayout(self)
+
+        versions = QHBoxLayout()
+        versions.addWidget(QLabel("Output version"))
+        self.jp_version_tabs = QTabBar()
+        self.jp_version_tabs.setAccessibleName("JP output version")
+        self.jp_version_tabs.setExpanding(False)
+        for version in JP_VERSIONS:
+            self.jp_version_tabs.addTab(version)
+        self.jp_version_tabs.setCurrentIndex(JP_VERSIONS.index(jp_version))
+        context_help(self.jp_version_tabs,
+                     f"选择读取此 Archive 的 JP 软件版本。新建默认 {DEFAULT_JP_VERSION}，"
+                     "导入后默认沿用原版本。跨版本另存采用目标版本的默认设置，保留光谱。"
+                     "Inner 模式仍会清空所选参数两端的 REF 值。")
+        versions.addWidget(self.jp_version_tabs, 1)
+        layout.addLayout(versions)
 
         hint = QLabel(
             "Alldata keeps every REF value. Inner empties the lowest 15% and the "
@@ -429,6 +449,7 @@ class ArchiveConfigDialog(QDialog):
         box.rejected.connect(self.reject)
         layout.addWidget(box)
 
+        self.jp_version_tabs.currentChanged.connect(self._update_preview)
         self.alldata_radio.toggled.connect(self._update_mode)
         for edit in (self.product_edit, self.layer_edit, self.note_edit):
             edit.textChanged.connect(self._update_preview)
@@ -453,8 +474,17 @@ class ArchiveConfigDialog(QDialog):
             if self.inner_list.item(index).checkState() == Qt.CheckState.Checked
         ]
 
+    @property
+    def jp_version(self) -> str:
+        return JP_VERSIONS[self.jp_version_tabs.currentIndex()]
+
     def _update_preview(self, *_args):
-        self.preview.setText("File name: " + archive_file_stem(
+        version = f"Output: {self.jp_version}"
+        if self.source_jp_version and self.source_jp_version != self.jp_version:
+            version = f"Convert {self.source_jp_version} → {self.jp_version} using target defaults.\n"
+            version += ("Spectra are preserved. Inner still blanks extreme REF values."
+                        if self.mode == "inner" else "Spectra and selected REF values are preserved.")
+        self.preview.setText(version + "\nFile name: " + archive_file_stem(
             self.product_edit.text() or "Product",
             self.layer_edit.text() or "Layer",
             self.mode,
@@ -685,6 +715,10 @@ class ArchiveWindow(QMainWindow):
         footer.addWidget(self.save_details)
         self.count_label = QLabel("0 spectra")
         footer.addWidget(self.count_label)
+        self.jp_version_label = QLabel()
+        self.jp_version_label.setToolTip("Choose the JP version in Archive configuration.")
+        self._set_jp_version(DEFAULT_JP_VERSION)
+        footer.addWidget(self.jp_version_label)
         self.build_button = QPushButton("Build Archive…")
         self.build_button.setObjectName("primary")
         self.build_button.setDefault(True)
@@ -702,7 +736,7 @@ class ArchiveWindow(QMainWindow):
         context_help(self.export_button, "仅导出打勾的光谱。勾选本身不会改变训练集和测试集归属。")
         context_help(self.move_buttons[0], "把测试表中打勾的光谱移到训练集，TestFlag 设为 1。")
         context_help(self.move_buttons[1], "把训练表中打勾的光谱移到测试集，TestFlag 设为 0。")
-        context_help(self.build_button, "将可用光谱和所选参数写入新 Archive，完成后自动回读校验。")
+        context_help(self.build_button, "选择 JP 输出版本，将可用光谱和所选参数写入新 Archive，完成后自动回读校验。")
         self.setCentralWidget(central)
 
     def _make_table(self) -> QTableWidget:
@@ -823,11 +857,13 @@ class ArchiveWindow(QMainWindow):
         current = self._archive_document
         if self._spool and not current:
             raise ArchiveError("Clear the current SME build before importing an archive.")
+        if current and doc.jp_version != current.jp_version:
+            raise ArchiveError(f"Cannot merge {doc.jp_version} into {current.jp_version}. "
+                               "Save a copy using the same JP version first.")
         entries = doc.entries()
         if current:
             if (doc.path.resolve() in self._sources or doc.columns != tuple(self._parameter_columns)
-                    or doc.layout.header.descriptors != current.layout.header.descriptors
-                    or doc.layout.header.version != current.layout.header.version
+                    or not current.layout.header.compatible_for_append(doc.layout.header)
                     or doc.layout.tail.suffix != current.layout.tail.suffix
                     or any(doc.layout.tail.split_extra)):
                 raise ArchiveError("Choose a different compatible archive or clear the current table.")
@@ -838,6 +874,7 @@ class ArchiveWindow(QMainWindow):
         else:
             self.clear_all()
             self._archive_document = doc
+            self._set_jp_version(doc.jp_version)
             self._rebuild_parameter_menu(doc.columns)
             self.reference_label.setText(doc.path.name)
         self._dirty |= bool(current)
@@ -859,7 +896,7 @@ class ArchiveWindow(QMainWindow):
             f"{len(self._archive_inventory.wafers)} wafers · {len(self._archive_inventory.lots)} lots · "
             f"{len(self._archive_inventory.tool_sns)} tools · {self._archive_inventory.empty_value_count} empty values")
         self.status.setText(f"Loaded {doc.path.name}: {doc.sample_count} samples, "
-                            f"{len(doc.records)} spectral records · XAR v{doc.layout.header.version}")
+                            f"{len(doc.records)} spectral records · {doc.jp_version} · XAR v{doc.layout.header.version}")
 
     def add_parameter(self):
         name, ok = QInputDialog.getText(self, "Add parameter", "Parameter name")
@@ -965,6 +1002,7 @@ class ArchiveWindow(QMainWindow):
         self._last_match_report = None
         self._archive_document = None
         self._archive_inventory = None
+        self._set_jp_version(DEFAULT_JP_VERSION)
         self.parameter_button.setText("No reference loaded")
         self.parameter_button.setToolTip("No reference loaded.")
         self.save_details.hide()
@@ -1712,6 +1750,10 @@ class ArchiveWindow(QMainWindow):
             return
         self.status.setText(f"已恢复 {len(entries)} 个 SME 和 REF.xlsx · {target}")
 
+    def _set_jp_version(self, version):
+        self._jp_version = version
+        self.jp_version_label.setText(f"Output · {version}")
+
     def build_archive(self, checked_only=False):
         entries, blockers = self._collect_entries(checked_only)
         if not entries:
@@ -1729,12 +1771,15 @@ class ArchiveWindow(QMainWindow):
             if not answer:
                 return
         names = self._selected_parameters()
-        config = ArchiveConfigDialog(names, self)
+        source_version = self._archive_document.jp_version if self._archive_document else None
+        config = ArchiveConfigDialog(names, self, jp_version=self._jp_version,
+                                     source_jp_version=source_version)
         if config.exec() != QDialog.DialogCode.Accepted:
             return
+        jp_version = config.jp_version
         suggested = f"{config.file_stem}.xar"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Archive", suggested, "Archive files (*.xar);;All files (*)"
+            self, f"Save Archive · {jp_version}", suggested, "Archive files (*.xar);;All files (*)"
         )
         if not path:
             return
@@ -1756,12 +1801,15 @@ class ArchiveWindow(QMainWindow):
             multi = any(len(entry.channels) > 1 for entry in entries if entry.channels)
             template = (self._archive_document.layout if self._archive_document else
                         load_multi_template() if multi else load_template())
-            summary = archive_task(self, "Writing and verifying archive…",
-                                   lambda: write_archive(path, entries, template, parameter_names=names, split=True if self._split else None))
+            summary = archive_task(
+                self, f"Writing and verifying {jp_version} archive…",
+                lambda: write_archive(path, entries, template, parameter_names=names,
+                                      split=True if self._split else None, jp_version=jp_version))
         except (ArchiveError, OSError, ValueError, struct.error) as error:
             _notice(self, "Cannot write archive", str(error))
             self.status.setText(f"Failed: {error}")
             return
+        self._set_jp_version(summary.jp_version)
         if (not checked_only and not blockers and config.mode == "alldata"
                 and len(names) == len(self._parameter_columns)
                 and all(a.isChecked() for a in self.channel_menu.actions())):
@@ -1784,7 +1832,7 @@ class ArchiveWindow(QMainWindow):
                 for index, count, cut in blank_report
             ) + "."
         self.status.setText(
-            f"✓ Saved {summary.path.name}: {summary.record_count} records, "
+            f"✓ Saved {summary.path.name} · {jp_version}: {summary.record_count} records, "
             f"{summary.size_bytes:,} bytes, {summary.train_count} training / "
             f"{summary.test_count} testing, Ref Type {ref_text}, "
             f"{len(names)} parameter column(s), {empties} empty value(s)."

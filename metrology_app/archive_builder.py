@@ -9,12 +9,19 @@ import os
 import re
 import struct
 import tempfile
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 
+
+# First revision per JP release is the default for newly built archives.
+# Editing an existing document keeps its exact revision.
+JP_REVISIONS = {"JP6.1": (7, 8), "JP5.2": (5,)}
+JP_VERSIONS = tuple(JP_REVISIONS)
+DEFAULT_JP_VERSION = JP_VERSIONS[0]
 
 N_WL = 903               # historical template assumption, not a format rule
 N_CH = 16
@@ -358,6 +365,7 @@ class ArchiveSummary:
     sha256: str
     parameter_names: tuple[str, ...] = ()
     parameter_means: tuple[float, ...] = ()
+    jp_version: str = DEFAULT_JP_VERSION
 
     @property
     def column_count(self) -> int:
@@ -389,12 +397,13 @@ def build_archive_bytes(
     parameter_name: str | None = None,
     parameter_names: Sequence[str] | None = None,
     split: bool | None = None,
+    jp_version: str | None = None,
 ) -> tuple[bytes, int, float]:
     """Encode a uniform sequence of samples, with one REF row per sample."""
     from .archive_codec import emit
     names = _parameter_names(parameter_name, parameter_names)
     buffer = io.BytesIO()
-    _, means = emit(buffer, entries, template, names, split)
+    _, means = emit(buffer, entries, template, names, split, jp_version)
     return buffer.getvalue(), len(entries), means[0]
 
 
@@ -458,13 +467,17 @@ class ArchiveDocument:
     parameter_names: tuple[str, ...] = ()
     layout: Any = None
 
-    def save_as(self, path, *, entries=None, parameter_names=None, split=None):
+    @property
+    def jp_version(self) -> str:
+        return self.layout.header.jp_version
+
+    def save_as(self, path, *, entries=None, parameter_names=None, split=None, jp_version=None):
         """Export an edited copy, preserving the source layout and unknown fields."""
         if self.path.name and Path(path).resolve() == self.path.resolve():
             raise ArchiveError("Choose a different file to preserve the source archive")
         return write_archive(path, self.entries() if entries is None else entries,
                              self.layout, parameter_names=self.columns if parameter_names is None
-                             else parameter_names, split=split)
+                             else parameter_names, split=split, jp_version=jp_version)
 
     def entries(self):
         """Return editable labels and flags with shared, read-only spectral arrays."""
@@ -601,6 +614,7 @@ def write_archive(
     parameter_name: str | None = None,
     parameter_names: Sequence[str] | None = None,
     split: bool | None = None,
+    jp_version: str | None = None,
 ) -> ArchiveSummary:
     """Stream to a sibling file, independently parse and compare before replacement."""
     from .archive_codec import emit, verify
@@ -611,32 +625,43 @@ def write_archive(
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".xar-", delete=False) as stream:
             temporary = Path(stream.name)
-            header, means = emit(stream, entries, template, names, split)
+            header, means = emit(stream, entries, template, names, split, jp_version)
             stream.flush()
             os.fsync(stream.fileno())
-        data = temporary.read_bytes()
-        document = parse_archive_bytes(data)
-        verify(document, entries, names, header)
-        digest = hashlib.sha256(data).hexdigest()
+        # Keep large files mapped only through verification. On Windows even
+        # an exception's local NumPy views can prevent deleting the temp file.
+        try:
+            verify(read_archive(temporary), entries, names, header)
+        except Exception as error:
+            traceback.clear_frames(error.__traceback__)
+            raise
+        size = temporary.stat().st_size
+        hasher = hashlib.sha256()
+        with temporary.open("rb") as check:
+            for chunk in iter(lambda: check.read(1024 * 1024), b""):
+                hasher.update(chunk)
         os.replace(temporary, target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return ArchiveSummary(
         path=target,
-        size_bytes=len(data),
+        size_bytes=size,
         record_count=sum(len(entry.channels) or 1 for entry in entries),
         parameter_name=names[0],
         parameter_mean=means[0] if means else 0.0,
         train_count=sum(1 for entry in entries if int(entry.test_flag) == 1),
         test_count=sum(1 for entry in entries if int(entry.test_flag) == 0),
-        sha256=digest,
+        sha256=hasher.hexdigest(),
+        jp_version=header.jp_version,
         parameter_names=names,
         parameter_means=means,
     )
 
 
 __all__ = [
+    "DEFAULT_JP_VERSION",
+    "JP_VERSIONS",
     "ArchiveChannel",
     "ArchiveDocument",
     "ArchiveEntry",

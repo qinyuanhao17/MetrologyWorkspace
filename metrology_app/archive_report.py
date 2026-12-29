@@ -8,7 +8,7 @@ import tempfile
 def archive_report(summary, entries, *, mode, blank_report=(), skipped=0):
     names = summary.parameter_names
     lines = [
-        f"Archive  |  {summary.path.name}",
+        f"Archive  |  {summary.path.name}  |  {summary.jp_version}",
         f"保存时间  {datetime.now():%Y-%m-%d %H:%M:%S}",
         f"导出方式  {mode}    跳过不可用样本 {skipped}",
         f"光谱样本 {len(entries)}    通道记录 {summary.record_count}    参数 {len(names)}",
