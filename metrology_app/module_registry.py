@@ -131,6 +131,29 @@ def create_default_registry():
         "Consolidate NOVA, PMISH, KLA, or CDSEM1 reference exports with checks and provenance.",
         "Reference tools", create_reference_summary,
     ))
+
+    def create_archive_writer():
+        from .archive_window import ArchiveWindow
+        return ArchiveWindow()
+
+    registry.register(ComponentSpec(
+        "archive_writer", "Archive Builder",
+        "Pair SME spectra with reference parameters, mark training and testing rows, "
+        "and export a .xar archive.",
+        "Archive tools", create_archive_writer,
+    ))
+
+    def create_spm_toolbox():
+        from .spm_toolbox_window import SPMToolboxWindow
+        return SPMToolboxWindow()
+
+    registry.register(ComponentSpec(
+        "spm_toolbox", "SPMToolBOX",
+        "Generate SPM flag conditions from sigma band bounds, validate measured values, "
+        "and copy the condition text into the target system.",
+        "SPM tools", create_spm_toolbox,
+    ))
+
     return registry
 
 

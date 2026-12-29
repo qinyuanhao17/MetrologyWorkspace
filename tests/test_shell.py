@@ -249,6 +249,23 @@ class ShellTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "did not create"):
             registry.create("invalid")
 
+    def test_send_selected_measurement_to_independent_archive(self):
+        from pathlib import Path
+        shell = MainWindow()
+        try:
+            reference = shell.open_component("reference_summary")
+            with patch("metrology_app.archive_window.ArchiveWindow.preset_reference", return_value=True) as load:
+                reference.summary_output_picker.addItem("REF.csv", "REF.csv")
+                reference.summary_output_picker.setCurrentIndex(0)
+                reference._update_output_actions()
+                reference.archive_button.click()
+                load.assert_called_once_with([Path("REF.csv")])
+            reference.close()
+            APP.processEvents()
+            self.assertEqual(shell.instance_count("archive_writer"), 1)
+        finally:
+            shell.close()
+
     def test_match_workbook_is_the_first_available_tool(self):
         registry = create_default_registry()
 
@@ -262,6 +279,8 @@ class ShellTests(unittest.TestCase):
                 "dynamic_analysis",
                 "auto_weighting_writer",
                 "reference_summary",
+                "archive_writer",
+                "spm_toolbox",
             ],
         )
 
@@ -285,7 +304,7 @@ class ShellTests(unittest.TestCase):
         shell = MainWindow()
         try:
             self.assertEqual(shell.loaded_component_ids, ())
-            self.assertEqual(len(shell.module_buttons), 7)
+            self.assertEqual(len(shell.module_buttons), 9)
             first = shell.open_component("wafer_map")
             second = shell.open_component("wafer_map")
             APP.processEvents()

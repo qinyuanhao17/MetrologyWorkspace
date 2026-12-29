@@ -195,6 +195,7 @@ def _prepare_analysis_backend(_request, _cancelled):
 class ReferenceSummaryWindow(QMainWindow):
     """Select vendor exports, run in the background, and review a compact report."""
 
+    archive_requested = pyqtSignal(object)
     workspace_type = "reference_summary"
     ANALYSIS_TAB_TITLES = ('4. Ref Data', '5. Raw Data', '6. Correlation',
                            '7. Trend', '8. Ref WaferMap', '9. Ref Radius Plot')
@@ -637,6 +638,7 @@ class ReferenceSummaryWindow(QMainWindow):
         if directory is None and self.report is not None:
             directory = self.report.result.output_dir
         self.open_folder_button.setEnabled(directory is not None)
+        self.archive_button.setEnabled(path is not None)
         self.result_path.setText(str(directory) if directory else '')
         self.result_path.setCursorPosition(0)
         self.result_path.setToolTip(self.result_path.text())
@@ -827,6 +829,11 @@ class ReferenceSummaryWindow(QMainWindow):
         self.open_folder_button = QPushButton('Open folder', objectName='link')
         self.open_folder_button.clicked.connect(self.open_output_folder)
         file_actions.addWidget(self.open_folder_button)
+        self.archive_button = QPushButton("Archive Builder…", objectName="link")
+        self.archive_button.setToolTip("Open the selected measurement CSV in Archive Builder")
+        self.archive_button.setEnabled(False)
+        self.archive_button.clicked.connect(self.send_to_archive)
+        file_actions.addWidget(self.archive_button)
         layout.addLayout(file_actions)
         self.output_list = QListWidget(objectName='referenceOutputList')
         self.output_list.setMinimumHeight(76)
@@ -1026,6 +1033,12 @@ class ReferenceSummaryWindow(QMainWindow):
         if self.worker is not None:
             self.status.setText("Cancelling after the current parse step…")
             self.worker.requestInterruption()
+
+    def send_to_archive(self):
+        path = self._selected_output_file()
+        if path is None:
+            return
+        self.archive_requested.emit(path)
 
     def open_output_folder(self):
         if directory := self.result_path.text():

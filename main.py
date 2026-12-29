@@ -67,12 +67,20 @@ def main():
         writer = window.open_component("auto_weighting_writer")
         spectra = window.open_component("spectra_viewer")
         reference = window.open_component("reference_summary")
+        archive = window.open_component("archive_writer")
+        spm = window.open_component("spm_toolbox")
+        from metrology_app.archive_builder import load_template
+        from metrology_app.archive_multi import load_multi_template
+        from metrology_app.spm_export import export_spm
+        templates_ready = bool(load_template().tail) and load_multi_template().channel_count == 2
         app.processEvents()
         from metrology_app.auto_weighting_ocr import local_self_test
         valid = (wafer.tabs.count() == 3 and correlation.tabs.count() == 5
                  and matching.mode_tabs.count() == 2 and dynamic.tabs.count() == 3
                  and writer.tabs.count() == 2 and spectra.tree.columnCount() > 0
-                 and reference.vendor.count() == 4 and local_self_test())
+                 and reference.vendor.count() == 4 and archive.isVisible()
+                 and spm.tabs.count() == 3 and callable(export_spm)
+                 and templates_ready and local_self_test())
         window.unload_all_components()
         window.close()
         app.processEvents()
